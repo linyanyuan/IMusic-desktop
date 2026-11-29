@@ -462,13 +462,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const prev = useCallback(() => {
     const { queue: q, currentIndex: idx } = stateRef.current
     if (q.length === 0) return
-    // 播放超 3s 按「上一首」先回开头（主流播放器习惯）
-    if (getAudio().currentTime > 3) {
-      getAudio().currentTime = 0
-      return
-    }
+    // 对齐 Dart playPreviousTrack：始终切队列前一首（首项回绕末项），不看播放进度。
+    // 别再在这里加「播放超 N 秒先回开头」—— 那会让全局热键「上一首」变成重播当前曲。
     stepTo((idx - 1 + q.length) % q.length)
-  }, [getAudio, stepTo])
+  }, [stepTo])
 
   const seek = useCallback(
     (seconds: number) => {
