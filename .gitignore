@@ -78,6 +78,8 @@ IMPLEMENTATION_SUMMARY.md
 INTEGRATION_REVIEW.md
 TESTING_GUIDE.md
 UI_INTEGRATION_SUMMARY.md
+# Agent/code-review 输出（根目录），不属于源码
+/result.json
 
 # Local design/generation scratch assets
 figma_imusic_preview.png
