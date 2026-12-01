@@ -49,6 +49,16 @@ function intValue(value: unknown): number {
   return /^[+-]?\d+$/.test(text.trim()) ? Number.parseInt(text.trim(), 10) : 0
 }
 
+/** 返回第一个非 null/undefined 且 trim 后非空的字符串，全为空时返回 '' */
+function firstNonEmpty(...values: unknown[]): string {
+  for (const value of values) {
+    if (value == null) continue
+    const text = String(value).trim()
+    if (text !== '') return text
+  }
+  return ''
+}
+
 function unsupported(message: string): Error {
   const err = new Error(message)
   err.name = 'UnsupportedError'
@@ -239,12 +249,12 @@ export class MetingMusicProvider implements MusicProvider {
     const existing = item['coverUrl']?.toString().trim() ?? ''
     if (existing !== '') return item
 
-    const vendor =
-      item['source']?.toString().trim() ??
-      MetingMusicProvider.vendorFromId(item['id']?.toString() ?? '')
-    // Dart 语义：字段存在（即使 trim 后为空）就短路，不再回退下一字段
-    const rawField = item['picUrl'] ?? item['pic'] ?? item['pic_id']
-    const raw = rawField != null ? rawField.toString().trim() : ''
+    const vendor = firstNonEmpty(
+      item['source'],
+      MetingMusicProvider.vendorFromId(item['id']?.toString() ?? ''),
+    )
+    // 跳过 null/undefined/空白串，依次回退 picUrl → pic → pic_id
+    const raw = firstNonEmpty(item['picUrl'], item['pic'], item['pic_id'])
     if (raw === '') return item
 
     let cover: string
@@ -271,7 +281,8 @@ export class MetingMusicProvider implements MusicProvider {
       case 'tencent':
         return `https://y.gtimg.cn/music/photo_new/T002R300x300M000${picId}.jpg`
       case 'netease':
-        return `https://p2.music.126.net/${picId}.jpg`
+        // 网易云 CDN 需要加密哈希路径段，裸 pic_id 拼出的地址必然 404，仅接受完整 http(s) URL
+        return ''
       case 'kuwo':
         return `https://img1.kwcdn.kuwo.cn/star/albumcover/${picId}`
       case 'kugou':

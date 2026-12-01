@@ -16,6 +16,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import {
   CHKSZ_KEY_MISSING,
   getSearchState,
+  mapSearchError,
   resetSearch,
   runSearch,
   setSearchTab,
@@ -24,6 +25,7 @@ import {
   type SearchRunner,
   type SearchState,
 } from '../src/state/searchState'
+import { ChkszApiKeyMissingError } from '../src/services/chksz'
 import { MusicSearchScope, type Song } from '../src/services/models'
 import type { MusicSearchScope as Scope } from '../src/services/models'
 
@@ -78,6 +80,7 @@ test('成功搜索：关键词 trim、结果/页码/加载态正确，订阅者�
   assert.equal(state.loading, false)
   assert.equal(state.loadingMore, false)
   assert.equal(state.error, null)
+  assert.equal(state.loadMoreError, null)
 
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0], { query: '周杰伦', page: 1, scope: MusicSearchScope.ChkszSongs })
@@ -134,9 +137,10 @@ test('追加分页：append=true 拼接结果并推进页码', async () => {
   assert.equal(state.loadingMore, false)
   assert.equal(state.loading, false)
   assert.equal(state.error, null)
+  assert.equal(state.loadMoreError, null)
 })
 
-test('追加失败：保留已有结果，只设置 error', async () => {
+test('追加失败：保留已有结果与 error=null，只设置 loadMoreError 且页码不推进', async () => {
   await runSearch(async () => [song('1'), song('2')], 'x', MusicSearchScope.All, 1, false)
   await runSearch(
     async () => {
@@ -150,9 +154,78 @@ test('追加失败：保留已有结果，只设置 error', async () => {
 
   const state = getSearchState()
   assert.deepEqual(ids(), ['1', '2'], '加载更多失败不应清空已有结果')
-  assert.equal(state.error, '网络错误')
+  assert.equal(state.error, null, '加载更多失败不得写入首屏 error')
+  assert.equal(state.loadMoreError, '网络错误')
   assert.equal(state.loadingMore, false)
   assert.equal(state.page, 1, '失败时页码不推进')
+})
+
+test('loadMoreError 归零：加载更多重试成功 / 新搜索 / 空关键词 / resetSearch 后清空', async () => {
+  const failLoadMore = async () => {
+    await runSearch(async () => [song('1'), song('2')], 'x', MusicSearchScope.All, 1, false)
+    await runSearch(
+      async () => {
+        throw new Error('临时失败')
+      },
+      'x',
+      MusicSearchScope.All,
+      2,
+      true,
+    )
+    assert.equal(getSearchState().loadMoreError, '临时失败')
+  }
+
+  // 1) 加载更多重试：启动时先清 loadMoreError，成功后保持为 null 且页码推进
+  await failLoadMore()
+  let resolveRetry!: (songs: Song[]) => void
+  const retryPromise = runSearch(
+    () =>
+      new Promise<Song[]>((resolve) => {
+        resolveRetry = resolve
+      }),
+    'x',
+    MusicSearchScope.All,
+    2,
+    true,
+  )
+  assert.equal(getSearchState().loadingMore, true)
+  assert.equal(getSearchState().loadMoreError, null, '发起重试时应先清空 loadMoreError')
+  resolveRetry([song('3')])
+  await retryPromise
+  assert.equal(getSearchState().loadMoreError, null)
+  assert.equal(getSearchState().error, null)
+  assert.equal(getSearchState().page, 2)
+  assert.deepEqual(ids(), ['1', '2', '3'])
+
+  // 2) 新搜索（成功与失败）均归零 loadMoreError
+  await failLoadMore()
+  await runSearch(async () => [song('9')], 'y', MusicSearchScope.All, 1, false)
+  assert.equal(getSearchState().loadMoreError, null)
+  assert.equal(getSearchState().error, null)
+
+  await failLoadMore()
+  await runSearch(
+    async () => {
+      throw new Error('首屏失败')
+    },
+    'y',
+    MusicSearchScope.All,
+    1,
+    false,
+  )
+  assert.equal(getSearchState().error, '首屏失败')
+  assert.equal(getSearchState().loadMoreError, null, '新搜索失败时 loadMoreError 也应归零')
+
+  // 3) 空关键词归零 loadMoreError
+  await failLoadMore()
+  await runSearch(async () => [], '   ', MusicSearchScope.All, 1, false)
+  assert.equal(getSearchState().loadMoreError, null)
+
+  // 4) resetSearch 归零 loadMoreError
+  await failLoadMore()
+  resetSearch()
+  assert.equal(getSearchState().loadMoreError, null)
+  assert.equal(getSearchState().error, null)
 })
 
 test('空关键词：不发请求、状态清空，但 scope 仍被更新', async () => {
@@ -249,41 +322,52 @@ test('空关键词 + append=true：也走完整复位（清空结果、页码回
   assert.equal(state.query, '')
 })
 
-test('错误映射：ChKSz / api key → CHKSZ_KEY_MISSING，其余原样', async () => {
-  await runSearch(
-    async () => {
-      throw new Error('ChKSz 未配置 API Key')
-    },
-    'x',
-    MusicSearchScope.All,
-    1,
-    false,
-  )
-  assert.equal(getSearchState().error, CHKSZ_KEY_MISSING)
-  assert.equal(getSearchState().loading, false)
-  assert.deepEqual(getSearchState().results, [])
+test('错误映射：仅 ChKSz 密钥/未启用/未授权映射为 CHKSZ_KEY_MISSING，网络/限流/超时等原样保留', async () => {
+  const keyErrors: unknown[] = [
+    new ChkszApiKeyMissingError(),
+    new Error('ChKSz 未配置 API Key'),
+    new Error('ChKSz 未启用'),
+    new Error('ChKSz API 密钥无效或未授权，请在设置中检查'),
+    new Error('Invalid API Key provided'),
+  ]
+  for (const err of keyErrors) {
+    assert.equal(mapSearchError(err), CHKSZ_KEY_MISSING)
+    await runSearch(
+      async () => {
+        throw err
+      },
+      'x',
+      MusicSearchScope.All,
+      1,
+      false,
+    )
+    assert.equal(getSearchState().error, CHKSZ_KEY_MISSING)
+    assert.equal(getSearchState().loadMoreError, null)
+    assert.equal(getSearchState().loading, false)
+    assert.deepEqual(getSearchState().results, [])
+  }
 
-  await runSearch(
-    async () => {
-      throw new Error('Invalid API Key provided')
-    },
-    'x',
-    MusicSearchScope.All,
-    1,
-    false,
-  )
-  assert.equal(getSearchState().error, CHKSZ_KEY_MISSING, '大小写不敏感')
-
-  await runSearch(
-    async () => {
-      throw new Error('搜索接口 500')
-    },
-    'x',
-    MusicSearchScope.All,
-    1,
-    false,
-  )
-  assert.equal(getSearchState().error, '搜索接口 500', '其它错误原样保留')
+  const nonKeyErrors = [
+    'ChKSz 请求失败 (HTTP 502)',
+    'ChKSz 请求过于频繁，请稍后重试（HTTP 429）',
+    'ChKSz 请求超时 (12000ms)',
+    'ChKSz 请求失败 (HTTP 连接错误)',
+    '搜索接口 500',
+  ]
+  for (const msg of nonKeyErrors) {
+    assert.equal(mapSearchError(new Error(msg)), msg)
+    await runSearch(
+      async () => {
+        throw new Error(msg)
+      },
+      'x',
+      MusicSearchScope.All,
+      1,
+      false,
+    )
+    assert.equal(getSearchState().error, msg, `非密钥错误不应被误判: ${msg}`)
+    assert.equal(getSearchState().loadMoreError, null)
+  }
 
   await runSearch(
     async () => {
@@ -295,6 +379,21 @@ test('错误映射：ChKSz / api key → CHKSZ_KEY_MISSING，其余原样', asyn
     false,
   )
   assert.equal(getSearchState().error, 'plain string failure', '非 Error 也要转成字符串')
+
+  // 加载更多遇到 ChkszApiKeyMissingError 时写入 loadMoreError，保持首屏结果与 error=null
+  await runSearch(async () => [song('1')], 'x', MusicSearchScope.All, 1, false)
+  await runSearch(
+    async () => {
+      throw new ChkszApiKeyMissingError()
+    },
+    'x',
+    MusicSearchScope.All,
+    2,
+    true,
+  )
+  assert.deepEqual(ids(), ['1'])
+  assert.equal(getSearchState().error, null)
+  assert.equal(getSearchState().loadMoreError, CHKSZ_KEY_MISSING)
 })
 
 test('setSearchTab：同值不发布；resetSearch 保留 tab/scope 并让在途响应失效', async () => {

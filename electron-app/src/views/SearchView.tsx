@@ -363,7 +363,31 @@ export function SearchView() {
           {resultsBody}
 
           {!search.loading && visible.length > 0 && (
-            <div className="mt-6 flex justify-center">
+            <div className="mt-6 flex flex-col items-center gap-3">
+              {search.loadMoreError === CHKSZ_KEY_MISSING && (
+                <div
+                  data-testid="search-load-more-error"
+                  className="flex w-full flex-wrap items-center gap-3 rounded-xl border border-accent/20 bg-accent/[0.05] px-4 py-2.5 text-[12.5px] text-primary"
+                >
+                  <KeyRound size={15} strokeWidth={1.75} className="shrink-0 text-accent" />
+                  <span>ChKSz 音源密钥未配置或无效 —— 请在设置中检查。</span>
+                  <button
+                    type="button"
+                    onClick={() => route.go(DeskRoute.Settings)}
+                    className="ml-auto rounded-lg bg-accent px-3 py-1 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
+                  >
+                    去设置填写密钥
+                  </button>
+                </div>
+              )}
+              {search.loadMoreError != null && search.loadMoreError !== CHKSZ_KEY_MISSING && (
+                <div
+                  data-testid="search-load-more-error"
+                  className="w-full rounded-xl border border-subtle px-4 py-2.5 text-center text-[12.5px] text-secondary"
+                >
+                  加载更多失败：{search.loadMoreError}
+                </div>
+              )}
               <button
                 type="button"
                 disabled={search.loadingMore}
@@ -372,7 +396,11 @@ export function SearchView() {
                 }
                 className="rounded-full bg-fill px-5 py-2 text-[13px] text-primary transition-colors hover:bg-hover disabled:opacity-50"
               >
-                {search.loadingMore ? '加载中…' : '加载更多'}
+                {search.loadingMore
+                  ? '加载中…'
+                  : search.loadMoreError != null
+                    ? '重试加载更多'
+                    : '加载更多'}
               </button>
             </div>
           )}

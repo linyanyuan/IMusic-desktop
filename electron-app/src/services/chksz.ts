@@ -22,7 +22,7 @@ export class ChkszApiKeyMissingError extends Error {
   }
 }
 
-/** ChKSz 业务错误（HTTP 200 但 `code != 200`）或 HTTP 层错误 */
+/** ChKSz 业务错误（HTTP 200 但 `code != 200`）或 HTTP 4xx 客户端/鉴权错误 */
 export class ChkszApiError extends Error {
   /**
    * 失效状态码：**仅** HTTP 401/403/429（由 httpError 带上）。
@@ -38,6 +38,20 @@ export class ChkszApiError extends Error {
   constructor(message: string, status?: number) {
     super(message)
     this.name = 'ChkszApiError'
+    this.status = status
+  }
+}
+
+/**
+ * ChKSz 传输层/上游服务端瞬时错误（网络断连或 HTTP 5xx）。
+ * 不继承 ChkszApiError：既不会触发 Key 池冷却换 key，也不会阻断音质降级与 Hybrid 的 B 站回退。
+ */
+export class ChkszTransportError extends Error {
+  readonly status?: number
+
+  constructor(message: string, status?: number) {
+    super(message)
+    this.name = 'ChkszTransportError'
     this.status = status
   }
 }
@@ -107,7 +121,7 @@ export class ChkszMusicClient {
   /** 单次取链探测上限，慢源不能拖死播放（毫秒） */
   static readonly urlAttemptTimeout = 5000
 
-  /** B 站回退整体预算（与移动端一致，~12s，毫秒） */
+  /** B 站标题回退解析阶段（`resolveBilibiliPlaybackId`）超时上限（毫秒），不含前序音质探测与后续 B 站取链 */
   static readonly fallbackTimeout = 12000
 
   /** searchSongs 页大小；与搜索 UI 的每页提示对齐，保证 load-more 分页对齐 */
@@ -336,7 +350,7 @@ export class ChkszMusicClient {
         id: songId,
         title: rawData['name']?.toString() ?? '',
         artist: artistText(rawData['artist']),
-        album: rawData['album']?.toString() ?? '',
+        album: albumName(rawData['album']),
         coverUrl: toHttps(rawData['picUrl']?.toString().trim() ?? ''),
         resultType: 'song',
         source: 'chksz',
@@ -373,9 +387,9 @@ export class ChkszMusicClient {
     const data = await this.getJson('/api/163_lyric', { id: neteaseId })
     const rawData = data['data']
     if (!isRecord(rawData)) return ''
-    const lrc = rawData['lrc']?.toString().trim() ?? ''
+    const lrc = lyricText(rawData['lrc'])
     if (lrc !== '' && lrc !== 'null') return lrc
-    const tlyric = rawData['tlyric']?.toString().trim() ?? ''
+    const tlyric = lyricText(rawData['tlyric'])
     if (tlyric === '' || tlyric === 'null') return ''
     return tlyric
   }
@@ -389,7 +403,7 @@ export class ChkszMusicClient {
       throw new Error(`invalid chksz playlist id: ${playlistId}`)
     }
     const data = await this.getJson('/api/163_playlist', { id: neteaseId })
-    const playlist = ChkszMusicClient.mapPlaylist(data['data'])
+    const playlist = ChkszMusicClient.mapPlaylist(data['data'], neteaseId)
     // 歌单接口没有部分加载参数；本地切片
     if (limit != null && limit > 0) {
       const songs = playlist['songs']
@@ -401,7 +415,7 @@ export class ChkszMusicClient {
     return playlist
   }
 
-  static mapPlaylist(raw: unknown): RawSong {
+  static mapPlaylist(raw: unknown, fallbackId = ''): RawSong {
     if (!isRecord(raw)) return { resultType: 'playlist' }
 
     const tracks: unknown[] = [
@@ -409,17 +423,23 @@ export class ChkszMusicClient {
       ...(Array.isArray(raw['tracks']) ? (raw['tracks'] as unknown[]) : []),
     ]
     const songs: RawSong[] = []
+    const seen = new Set<string>()
     for (const track of tracks) {
       if (!isRecord(track)) continue
       const mapped = ChkszMusicClient.mapSearchItem(track)
-      if (mapped != null) songs.push(mapped)
+      if (mapped == null) continue
+      const id = mapped['id']?.toString() ?? ''
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      songs.push(mapped)
     }
 
     const creator = raw['creator']
     const coverUrl = picUrlOf(raw)
+    const rawId = ChkszMusicClient.neteaseIdOf(raw).trim() || fallbackId.trim()
 
     return {
-      id: ChkszMusicClient.buildPlaylistId(ChkszMusicClient.neteaseIdOf(raw)),
+      id: ChkszMusicClient.buildPlaylistId(rawId),
       title: raw['name']?.toString() ?? '',
       artist: isRecord(creator) ? (creator['nickname']?.toString() ?? '') : '',
       songs,
@@ -524,13 +544,19 @@ export class ChkszMusicClient {
         throw new Error(`ChKSz 请求超时 (${timeoutMs}ms)`)
       }
       // 网络层失败（无响应）——对应 DioException 无 response 的分支
-      throw new ChkszApiError('ChKSz 请求失败 (HTTP 连接错误)')
+      throw new ChkszTransportError('ChKSz 请求失败 (HTTP 连接错误)')
     } finally {
       clearTimeout(timer)
     }
 
-    // HTTP 401/403 → 可读鉴权错误；其他 HTTP 失败保留状态码
+    // HTTP 5xx 属于上游瞬时故障 → ChkszTransportError；4xx 保留状态码供 Key 池判定
     if (!response.ok) {
+      if (response.status >= 500) {
+        throw new ChkszTransportError(
+          `ChKSz 请求失败 (HTTP ${response.status})`,
+          response.status,
+        )
+      }
       throw httpError(response.status)
     }
 
@@ -543,8 +569,14 @@ export class ChkszMusicClient {
     if (!isRecord(data)) {
       throw new ChkszApiError('ChKSz 响应格式错误')
     }
-    const code = data['code']
-    if (typeof code === 'number' && code !== 200) {
+    const rawCode = data['code']
+    let code: number | null = null
+    if (typeof rawCode === 'number') {
+      code = rawCode
+    } else if (typeof rawCode === 'string' && /^[+-]?\d+$/.test(rawCode.trim())) {
+      code = Number.parseInt(rawCode.trim(), 10)
+    }
+    if (code !== null && code !== 200) {
       // 业务错误只带 message，不传 status（见 ChkszApiError.status 的说明）
       throw new ChkszApiError(data['msg']?.toString() ?? `ChKSz 业务错误 (code=${code})`)
     }
@@ -597,8 +629,15 @@ function singleArtistName(raw: unknown): string {
 }
 
 function albumName(raw: unknown): string {
-  if (!isRecord(raw)) return ''
-  return raw['name']?.toString().trim() ?? ''
+  if (typeof raw === 'string') return raw.trim()
+  if (isRecord(raw)) return raw['name']?.toString().trim() ?? ''
+  return ''
+}
+
+function lyricText(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim()
+  if (isRecord(raw)) return raw['lyric']?.toString().trim() ?? ''
+  return ''
 }
 
 function picUrlOf(raw: unknown): string | null {
@@ -614,15 +653,29 @@ function toHttps(url: string): string {
   return url
 }
 
-/** 网易云时长（`dt`）是毫秒；兼容秒 */
+/** 网易云时长（`dt`）是毫秒；兼容秒（>1000 按毫秒，避免误伤 1~10s 短音轨） */
 function dtMs(value: unknown): number {
   if (value == null) return 0
-  if (typeof value === 'number') {
-    return value > 10000 ? Math.round(value) : Math.round(value * 1000)
+  const n =
+    typeof value === 'number'
+      ? value
+      : Number.parseFloat(value.toString().trim())
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n > 1000 ? Math.round(n) : Math.round(n * 1000)
+}
+
+/** 用 patch 中的非空字段覆盖 base，不让空串抹掉已有缓存值 */
+export function mergeNonEmptySongFields(
+  base: RawSong | undefined,
+  patch: RawSong,
+): RawSong {
+  const merged: RawSong = { ...(base ?? {}) }
+  for (const [key, value] of Object.entries(patch)) {
+    if (value == null) continue
+    if (typeof value === 'string' && value.trim() === '') continue
+    merged[key] = value
   }
-  const n = Number.parseInt(value.toString().trim(), 10)
-  if (Number.isNaN(n)) return 0
-  return n > 10000 ? n : n * 1000
+  return merged
 }
 
 // ================= Provider =================
@@ -691,13 +744,14 @@ export class ChkszMusicProvider implements MusicProvider {
     try {
       const detail = await this.client.getSongDetail(id)
       if ((detail['title']?.toString().trim() ?? '') !== '') {
-        this.cache.set(id, { ...(cached ?? {}), ...detail })
-        return detail
+        const merged = mergeNonEmptySongFields(cached, detail)
+        this.cache.set(id, merged)
+        return merged
       }
     } catch {
       /* ignore */
     }
-    return { id }
+    return cached ?? { id }
   }
 
   getPlaylist(id: string, limit?: number): Promise<RawSong> {

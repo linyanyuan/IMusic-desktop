@@ -20,6 +20,7 @@
  */
 
 import { useSyncExternalStore } from 'react'
+import { ChkszApiKeyMissingError } from '../services/chksz'
 import { MusicSearchScope, type MusicSearchScope as Scope, type Song } from '../services/models'
 
 export type SearchTabId = 'song' | 'playlist'
@@ -31,6 +32,7 @@ export interface SearchState {
   results: Song[]
   page: number
   error: string | null
+  loadMoreError: string | null
   loading: boolean
   loadingMore: boolean
 }
@@ -45,6 +47,7 @@ const INITIAL_STATE: SearchState = {
   results: [],
   page: 1,
   error: null,
+  loadMoreError: null,
   loading: false,
   loadingMore: false,
 }
@@ -101,6 +104,7 @@ export function resetSearch(): void {
     results: [],
     page: 1,
     error: null,
+    loadMoreError: null,
     loading: false,
     loadingMore: false,
   })
@@ -109,18 +113,21 @@ export function resetSearch(): void {
 /** ChKSz 未配置 key 的哨兵值：SearchView 据此渲染「去设置填写密钥」提示，两边必须共用本常量 */
 export const CHKSZ_KEY_MISSING = 'CHKSZ_KEY_MISSING'
 
-/** ChKSz 未配置 key 时给出明确提示（视图据此渲染「去设置填写密钥」），而不是空列表 */
-function mapSearchError(message: string): string {
-  return message.includes('ChKSz') || message.toLowerCase().includes('api key')
-    ? CHKSZ_KEY_MISSING
-    : message
+const KEY_CONFIG_ERROR_RE =
+  /未配置.*(?:密钥|api\s*key)|ChKSz\s*未启用|密钥无效|未授权|invalid\s*api\s*key|api\s*key/i
+
+/** 仅在明确属于 ChKSz 密钥/未启用/未授权配置问题时映射为哨兵值，其余错误原样展示 */
+export function mapSearchError(error: unknown): string {
+  if (error instanceof ChkszApiKeyMissingError) return CHKSZ_KEY_MISSING
+  const message = error instanceof Error ? error.message : String(error)
+  return KEY_CONFIG_ERROR_RE.test(message) ? CHKSZ_KEY_MISSING : message
 }
 
 /**
  * 执行一次搜索。
  *
- * - `append=true` 为「加载更多」：结果拼接、页码推进、别的字段不动；
- * - `append=false` 为新搜索：先清空结果并置 loading；
+ * - `append=true` 为「加载更多」：结果拼接、页码推进、仅写 `loadMoreError`（不覆盖首屏结果）；
+ * - `append=false` 为新搜索：先清空结果并置 loading，同时清空 `error` 与 `loadMoreError`；
  * - 空关键词不发请求，只把状态清干净（scope 仍更新）；
  * - 过期响应（期间又发起了新搜索，或用户清了空）直接丢弃，不写状态。
  *
@@ -147,15 +154,16 @@ export async function runSearch(
       results: [],
       page: 1,
       error: null,
+      loadMoreError: null,
       loading: false,
       loadingMore: false,
     })
     return
   }
 
-  // 先发布意图：scope 永远更新；append 走 loadingMore，新搜索清空结果并走 loading
+  // 先发布意图：scope 永远更新；append 走 loadingMore（清 loadMoreError、保留 results 与 error），新搜索清空结果并走 loading
   if (append) {
-    publish({ ...state, scope, loadingMore: true, error: null })
+    publish({ ...state, scope, loadingMore: true, loadMoreError: null })
   } else {
     publish({
       ...state,
@@ -165,6 +173,7 @@ export async function runSearch(
       results: [],
       page: 1,
       error: null,
+      loadMoreError: null,
     })
   }
 
@@ -176,18 +185,30 @@ export async function runSearch(
       results: append ? [...state.results, ...songs] : songs,
       page,
       error: null,
+      loadMoreError: null,
       loading: false,
       loadingMore: false,
     })
   } catch (e) {
     if (id !== requestId) return
-    const message = e instanceof Error ? e.message : String(e)
-    publish({
-      ...state,
-      error: mapSearchError(message),
-      results: append ? state.results : [],
-      loading: false,
-      loadingMore: false,
-    })
+    const mapped = mapSearchError(e)
+    if (append) {
+      publish({
+        ...state,
+        error: null,
+        loadMoreError: mapped,
+        loading: false,
+        loadingMore: false,
+      })
+    } else {
+      publish({
+        ...state,
+        error: mapped,
+        loadMoreError: null,
+        results: [],
+        loading: false,
+        loadingMore: false,
+      })
+    }
   }
 }

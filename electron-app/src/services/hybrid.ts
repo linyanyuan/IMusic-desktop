@@ -30,6 +30,7 @@ import {
   ChkszMusicClient,
   ChkszApiKeyMissingError,
   ChkszApiError,
+  mergeNonEmptySongFields,
   type ChkszResolver,
 } from './chksz'
 
@@ -409,7 +410,18 @@ export class HybridMusicProvider implements MusicProvider {
         }
         console.log(`[Hybrid] ChKSz 取链失败，回退 B 站: ${e}`)
       }
-      const cached = this.songCache.get(id) ?? { id }
+      let cached = this.songCache.get(id) ?? { id }
+      if ((cached['title']?.toString().trim() ?? '') === '') {
+        try {
+          const detail = await this.chksz.getSongDetail(id)
+          cached = mergeNonEmptySongFields(cached, detail)
+          if ((detail['title']?.toString().trim() ?? '') !== '') {
+            this.cacheSongs([cached])
+          }
+        } catch {
+          /* ignore */
+        }
+      }
       try {
         const resolvedId = await withTimeout(
           this.resolveBilibiliPlaybackId(cached),
