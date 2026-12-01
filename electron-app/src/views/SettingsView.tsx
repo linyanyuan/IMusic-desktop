@@ -8,7 +8,7 @@ import type { ReactNode } from 'react'
 import { Check, LogOut, RefreshCw, Trash2, Loader2, PlugZap, AlertCircle, Camera, Sun, Moon, Monitor } from 'lucide-react'
 import { UserAvatar } from '../components/UserAvatar'
 import { TasteGenreChips } from '../components/TasteGenreChips'
-import { useAuth, useLibrary, useSettings, useTastePreferences } from '../state/hooks'
+import { useAuth, useLibrary, useSettings, useTastePreferences, useTasteSync } from '../state/hooks'
 import { MAX_TASTE_GENRES } from '../state/genres'
 import { SettingsShortcuts } from '../components/SettingsShortcuts'
 import { verifyChkszKey, type ChkszKeyCheck } from '../services/chksz'
@@ -101,12 +101,14 @@ function Button({
   variant = 'default',
   disabled,
   ariaLabel,
+  dataTestId,
 }: {
   children: ReactNode
   onClick: () => void
   variant?: 'default' | 'primary' | 'danger'
   disabled?: boolean
   ariaLabel?: string
+  dataTestId?: string
 }) {
   const tone =
     variant === 'primary'
@@ -118,6 +120,7 @@ function Button({
     <button
       type="button"
       aria-label={ariaLabel}
+      data-testid={dataTestId}
       disabled={disabled}
       onClick={onClick}
       className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12.5px] font-medium transition-colors disabled:opacity-40 ${tone}`}
@@ -135,6 +138,13 @@ export function SettingsView() {
   // 音乐口味偏好（localStorage）：实时读取，改动即时生效
   const taste = useTastePreferences()
   const tastePrefs = taste.get()
+  // 音乐口味同步（按账号）：游客 / 同步中 / 已同步 / 失败由服务快照驱动
+  const tasteSync = useTasteSync()
+  const tasteSyncState = tasteSync.getSnapshot()
+  // 重试同步：服务保证失败不抛到 UI（内部转成 error 状态再通知订阅者）
+  const retryTasteSync = useCallback(() => {
+    void tasteSync.retry()
+  }, [tasteSync])
 
   // ---- 账号 ----
   const [mode, setMode] = useState<'login' | 'register'>('login')
@@ -363,6 +373,22 @@ export function SettingsView() {
     chkszStatusText = '池为空，当前使用构建期内置 Key'
   } else {
     chkszStatusText = '未配置（网易云音源已关闭）'
+  }
+
+  // 同步状态文案：pending 表示「本地已保存、还没传上去」，不能显示成「已同步」。
+  let tasteSyncText: string
+  if (tasteSyncState.status === 'guest') {
+    tasteSyncText = '登录后同步到账号'
+  } else if (tasteSyncState.status === 'syncing') {
+    tasteSyncText = '正在同步到账号…'
+  } else if (tasteSyncState.status === 'error') {
+    tasteSyncText = tasteSyncState.pending
+      ? `${tasteSyncState.error ?? '同步失败'}（本地已保存，待同步）`
+      : tasteSyncState.error ?? '同步失败'
+  } else if (tasteSyncState.pending) {
+    tasteSyncText = '已保存到本地，待同步到账号'
+  } else {
+    tasteSyncText = '已同步到账号'
   }
 
   return (
@@ -759,6 +785,29 @@ export function SettingsView() {
             <Button ariaLabel="清除音乐口味" onClick={() => taste.clear()}>
               <Trash2 size={14} strokeWidth={1.75} />
               清除
+            </Button>
+          )}
+        </div>
+        {/* 账号同步状态：本地优先，失败只影响同步、不影响已保存的选择 */}
+        <div className="flex flex-wrap items-center gap-3 border-t border-subtle pt-3">
+          <span
+            data-testid="taste-sync-status"
+            data-status={tasteSyncState.status}
+            data-pending={tasteSyncState.pending ? 'true' : 'false'}
+            className={`text-[12px] ${
+              tasteSyncState.status === 'error' ? 'text-accent' : 'text-secondary'
+            }`}
+          >
+            {tasteSyncText}
+          </span>
+          {tasteSyncState.status === 'error' && (
+            <Button
+              ariaLabel="重试同步音乐口味"
+              dataTestId="taste-sync-retry"
+              onClick={retryTasteSync}
+            >
+              <RefreshCw size={14} strokeWidth={1.75} />
+              重试
             </Button>
           )}
         </div>

@@ -9,6 +9,7 @@ import type { AuthService } from '../services/auth'
 import type { AppSettings } from '../services/appSettings'
 import type { TastePreferencesStore } from '../services/tastePreferences'
 import { tastePreferences } from '../services/tastePreferences'
+import type { TasteSyncService } from '../services/tasteSync'
 import { getServices } from '../services/runtime'
 
 function useSubscription<T>(target: T & { subscribe?: (fn: () => void) => () => void }): T {
@@ -38,4 +39,12 @@ export function useSettings(): AppSettings {
 /** 音乐口味偏好（localStorage）：store 变更时自动重渲染，用 get() 取当前值 */
 export function useTastePreferences(): TastePreferencesStore {
   return useSubscription(tastePreferences)
+}
+
+/**
+ * 音乐口味同步状态（按账号）：服务变更时自动重渲染，用 getSnapshot() 取当前值。
+ * retry() 失败不会抛到 UI（服务内部兜底成 error 状态），UI 只读快照。
+ */
+export function useTasteSync(): TasteSyncService {
+  return useSubscription(getServices().tasteSync)
 }

@@ -123,6 +123,12 @@ export class AuthService {
   private readonly onAccountLibraryCleared?: () => void
 
   private state: AuthState = { user: null, token: null, isLoading: false }
+  /**
+   * 会话代次（非敏感）：成功登录/注册/登出各 +1，用于隔离跨账号（以及同账号同 token
+   * 的新会话）的在飞请求响应。与移动端 AuthService.sessionVersion 对齐，口味同步等
+   * 长驻服务据此丢弃迟到响应。
+   */
+  private sessionGeneration = 0
   private readonly listeners = new Set<AuthListener>()
 
   constructor(deps: AuthServiceDeps = {}) {
@@ -151,6 +157,11 @@ export class AuthService {
     return this.state.token ?? ''
   }
 
+  /** 非敏感会话标识：只递增的整数，不含 token 内容，可安全订阅/记录 */
+  get sessionVersion(): number {
+    return this.sessionGeneration
+  }
+
   subscribe(listener: AuthListener): () => void {
     this.listeners.add(listener)
     return () => {
@@ -162,10 +173,15 @@ export class AuthService {
   async restoreStoredAuth(): Promise<void> {
     const token = this.storage.getString(AUTH_TOKEN_KEY)
     if (token == null || token === '') return
+    // 会话代次快照：构造时与 App Bootstrap 都会调本方法，/me 可能在用户手动登录/登出
+    // 之后才返回。没有这道 guard 会把旧会话「复活」到新账号上（甚至删掉新 token）。
+    const generation = this.sessionGeneration
     try {
       const user = await this.getMe(token)
+      if (this.sessionGeneration !== generation) return
       this.setState({ user, token, isLoading: false })
     } catch {
+      if (this.sessionGeneration !== generation) return
       this.storage.remove(AUTH_TOKEN_KEY)
     }
   }
@@ -175,6 +191,7 @@ export class AuthService {
     try {
       const result = await this.loginRequest(username, password)
       this.storage.setString(AUTH_TOKEN_KEY, result.token)
+      this.sessionGeneration += 1
       this.setState({ user: result.user, token: result.token, isLoading: false })
       if (result.library != null) {
         try {
@@ -194,6 +211,7 @@ export class AuthService {
     try {
       const result = await this.registerRequest(username, password, nickname)
       this.storage.setString(AUTH_TOKEN_KEY, result.token)
+      this.sessionGeneration += 1
       this.setState({ user: result.user, token: result.token, isLoading: false })
       if (result.library != null) {
         try {
@@ -218,6 +236,7 @@ export class AuthService {
       }
     }
     this.storage.remove(AUTH_TOKEN_KEY)
+    this.sessionGeneration += 1
     try {
       this.onAccountLibraryCleared?.()
     } catch {

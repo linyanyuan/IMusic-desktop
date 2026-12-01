@@ -29,7 +29,8 @@ interface ResolvedPlaylist {
   name: string
   coverUrl: string | null
   songs: Song[]
-  /** 自建歌单才允许增删（远端歌单是只读的） */
+  /** 自建歌单才允许「删除歌单 / 从歌单移除歌曲」（远端歌单与收藏来的歌单是只读的）。
+   *  注意：**「添加到歌单」不受这个开关限制** —— 详见下面 SongTable 那段注释。 */
   editable: boolean
   /** 远端来源标识（bilibili / netease / …）；收藏时一并存进库里 */
   source: string
@@ -278,7 +279,11 @@ export function PlaylistDetailView() {
           const index = songs.findIndex((s) => s.id === song.id)
           player.playSong(queue[index >= 0 ? index : 0], queue)
         }}
-        onAddToPlaylist={editable ? (song) => setAddTarget(song) : undefined}
+        // 「添加到歌单」与当前歌单的编辑权限无关：收藏来的歌单、远端歌单、我喜欢的音乐
+        // 里的歌同样要能加进自建歌单（来源歌单本身不动）。Dart 基准
+        // lib/desktop/screens/desktop_playlist_detail_screen.dart 1021~1107 的更多菜单里，
+        // 添加入口常显，只有「从歌单移除」才判 canRemoveFromPlaylist。
+        onAddToPlaylist={(song) => setAddTarget(song)}
         onRemove={editable ? (song) => void library.removeSongsFromPlaylist(id, new Set([song.id])) : undefined}
         removeLabel="从歌单移除"
         emptyText={editable ? '歌单还是空的 —— 在歌曲上点「…→ 添加到歌单」' : '这个合集没有可播放的曲目'}
