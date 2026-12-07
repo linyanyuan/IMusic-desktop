@@ -274,6 +274,7 @@ export function PlaylistDetailView() {
 
       <SongTable
         songs={songs}
+        selectionScopeKey={id}
         onPlay={(song) => {
           const queue = songs.map((s) => s.extra)
           const index = songs.findIndex((s) => s.id === song.id)
@@ -286,6 +287,12 @@ export function PlaylistDetailView() {
         onAddToPlaylist={(song) => setAddTarget(song)}
         onRemove={editable ? (song) => void library.removeSongsFromPlaylist(id, new Set([song.id])) : undefined}
         removeLabel="从歌单移除"
+        onBatchRemove={
+          editable
+            ? (list) => void library.removeSongsFromPlaylist(id, new Set(list.map((s) => s.id)))
+            : undefined
+        }
+        batchRemoveLabel="从歌单移除"
         emptyText={editable ? '歌单还是空的 —— 在歌曲上点「…→ 添加到歌单」' : '这个合集没有可播放的曲目'}
       />
 

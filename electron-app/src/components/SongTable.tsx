@@ -1,19 +1,31 @@
 /**
- * 极简歌曲表格 —— 收藏/歌单详情/历史共用。
- * 列：#序号或播放动效、喜欢、封面+标题、歌手、专辑、时长（+可选相对时间）
+ * 极简歌曲表格 —— 收藏/歌单详情/历史/分类/歌手/搜索共用。
+ * 列：#序号（或播放动效 / 多选复选框）、喜欢、封面+标题、歌手、专辑、时长（+可选相对时间）、更多
  */
 
-import { useState, type ReactNode } from 'react'
-import { Heart, Play, Pause, MoreHorizontal, Trash2, Download, Loader2 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Check, Heart, Minus, MoreHorizontal, Pause, Play } from 'lucide-react'
 import type { Song } from '../services/models'
-import { Cover } from './Cover'
 import { usePlayer } from '../contexts/PlayerContext'
-import { PlayingIndicator } from './PlayingIndicator'
+import {
+  isAllVisibleSelected,
+  resolveSelectedSongs,
+  selectRangeIds,
+  toggleSelectAllVisible,
+  toggleSelectionId,
+} from '../state/batchSelection'
 import { useAuth, useLibrary } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
-import { cacheSong } from '../state/offlineCache'
 import { showNotice } from '../state/notice'
+import { cacheSongsSequentially } from '../state/offlineCache'
+import { useRoute } from '../state/route'
 import { durationSeconds, formatTime, songCover } from '../state/songUtils'
+import { AddToPlaylistModal } from './AddToPlaylistModal'
+import { BatchActionBar } from './BatchActionBar'
+import { Cover } from './Cover'
+import { PlayingIndicator } from './PlayingIndicator'
+import { SongContextMenu } from './SongContextMenu'
+import { SongInfoModal } from './SongInfoModal'
 
 export interface SongTableProps {
   songs: Song[]
@@ -27,14 +39,43 @@ export interface SongTableProps {
   emptyText?: string
   /** 将歌曲加入自建歌单 */
   onAddToPlaylist?: (song: Song) => void
+  /** 是否开启桌面级多选（默认 true） */
+  selectable?: boolean
+  /** 多选模式下的批量移除回调 */
+  onBatchRemove?: (songs: Song[]) => void
+  /** 批量移除按钮文案 */
+  batchRemoveLabel?: string
+  /** 选区作用域 key：变化时自动退出多选并清空选区 */
+  selectionScopeKey?: string
 }
+
+interface ContextMenuState {
+  song: Song
+  index: number
+  x: number
+  y: number
+}
+
+interface PlaylistModalState {
+  songs: Song[]
+  exitOnComplete: boolean
+}
+
+const CONTEXT_MENU_WIDTH = 220
 
 // 最后一列 28px 是「更多」按钮的独立列：不这么做时按钮会挤在时长右侧，
 // 把数值往左推、右边缘与表头的「时长」对不齐。
-// 列：#序号（或播放动效）、喜欢、封面+标题、歌手、专辑、时长、更多
+// 列：#序号（或播放动效 / 多选复选框）、喜欢、封面+标题、歌手、专辑、时长、更多
 // 「喜欢」紧跟序号、贴在标题左侧（对齐 Flutter：搜索页/歌单详情行的 IconButton 都在标题左边）
 const GRID_WITH_ALBUM = 'grid-cols-[40px_32px_minmax(0,2.4fr)_minmax(0,1.4fr)_minmax(0,1.6fr)_64px_28px]'
 const GRID_NO_ALBUM = 'grid-cols-[40px_32px_minmax(0,3fr)_minmax(0,1.6fr)_64px_28px]'
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return target.isContentEditable
+}
 
 export function SongTable({
   songs,
@@ -45,133 +86,190 @@ export function SongTable({
   removeLabel = '从歌单移除',
   emptyText = '这里还没有歌曲',
   onAddToPlaylist,
+  selectable = true,
+  onBatchRemove,
+  batchRemoveLabel,
+  selectionScopeKey,
 }: SongTableProps) {
   const player = usePlayer()
   const library = useLibrary()
   const auth = useAuth()
-  const [menuFor, setMenuFor] = useState<string | null>(null)
-  // 单曲缓存的探测状态：只对当前展开的行有效（key 与 menuFor 同款）
-  const [cacheProbe, setCacheProbe] = useState<{ key: string; cached: boolean; busy: boolean } | null>(null)
+  const route = useRoute()
+
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const [infoSong, setInfoSong] = useState<Song | null>(null)
+  const [playlistModal, setPlaylistModal] = useState<PlaylistModalState | null>(null)
+
+  const [selectionMode, setSelectionMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [batchBusy, setBatchBusy] = useState(false)
+  const anchorIdRef = useRef<string | null>(null)
 
   const currentId = player.currentSong?.['id']?.toString() ?? null
   const grid = showAlbum ? GRID_WITH_ALBUM : GRID_NO_ALBUM
   const canCache = typeof window !== 'undefined' && window.imusicAPI != null
-  // 单曲缓存入口和删除/加入歌单共用一个「更多」菜单
-  const hasMenu = onRemove != null || onAddToPlaylist != null || canCache
 
-  /** 展开/收起某一行的「更多」菜单，并顺带探测该曲是否已在本地缓存 */
-  function openMenu(key: string, song: Song): void {
-    if (menuFor === key) {
-      setMenuFor(null)
+  const exitSelection = useCallback(() => {
+    setSelectionMode(false)
+    setSelectedIds(new Set())
+    anchorIdRef.current = null
+  }, [])
+
+  // 作用域切换或禁用多选时，重置选区与右键菜单，防止跨页残留
+  useEffect(() => {
+    exitSelection()
+    setContextMenu(null)
+  }, [selectionScopeKey, selectable, exitSelection])
+
+  const selectedSongs = useMemo(
+    () => resolveSelectedSongs(selectedIds, songs),
+    [selectedIds, songs],
+  )
+  const allSelected = useMemo(
+    () => isAllVisibleSelected(selectedIds, songs),
+    [selectedIds, songs],
+  )
+  const someSelected = selectedSongs.length > 0 && !allSelected
+
+  // 多选态键盘支持：Escape 退出，Ctrl/Cmd + A 全选当前可见歌曲
+  useEffect(() => {
+    if (!selectionMode || !selectable) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (contextMenu != null || infoSong != null || playlistModal != null) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        exitSelection()
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a') {
+        if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return
+        e.preventDefault()
+        setSelectedIds(toggleSelectAllVisible(new Set(), songs))
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [selectionMode, selectable, songs, exitSelection, contextMenu, infoSong, playlistModal])
+
+  const enterMultiSelectWith = (song: Song) => {
+    if (!selectable) return
+    const id = song.id.trim()
+    setSelectionMode(true)
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (id !== '') next.add(id)
+      return next
+    })
+    anchorIdRef.current = id !== '' ? id : null
+  }
+
+  const handleHeaderSelectClick = () => {
+    if (!selectable) return
+    if (!selectionMode) {
+      setSelectionMode(true)
+      setSelectedIds(toggleSelectAllVisible(new Set(), songs))
+      anchorIdRef.current = songs[0]?.id.trim() || null
       return
     }
-    setMenuFor(key)
-    probeCache(key, song)
+    setSelectedIds((prev) => toggleSelectAllVisible(prev, songs))
   }
 
-  /** await 之后的探测结果统一从这里写回：期间用户已换行（key 变了）就丢弃，避免顶掉新行的状态 */
-  function applyProbe(key: string, next: { key: string; cached: boolean; busy: boolean }): void {
-    setCacheProbe(prev => (prev?.key === key ? next : prev))
-  }
-
-  /** 展开某行菜单时探测该曲是否已在本地缓存（未配置主进程 API 时跳过） */
-  function probeCache(key: string, song: Song): void {
-    if (!canCache) return
-    setCacheProbe({ key, cached: false, busy: true })
-    void (async () => {
-      let hit: { url: string; bytes: number } | null = null
-      try {
-        hit = (await window.imusicAPI?.cacheLookup(song.id)) ?? null
-      } catch {
-        // 探测失败按未缓存处理（真点下去缓存会给出真正的错误提示）
-        hit = null
+  const handleRowClick = (e: React.MouseEvent<HTMLDivElement>, song: Song) => {
+    if (!selectable) return
+    const id = song.id.trim()
+    if (!selectionMode) {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault()
+        setSelectionMode(true)
+        setSelectedIds(toggleSelectionId(new Set(), song.id))
+        anchorIdRef.current = id !== '' ? id : null
+        return
       }
-      applyProbe(key, { key, cached: hit != null, busy: false })
-    })()
-  }
-
-  /**
-   * 执行一次缓存动作（缓存 / 删除缓存）。
-   * `nextCached` 是成功后的目标态：true=已缓存，false=已删除。
-   * busy 与失败回滚都用 `!nextCached` 作为「之前的已知状态」。
-   * 写入一律走 applyProbe —— await 之后必须带 key 守卫。
-   */
-  function runCacheAction(
-    key: string,
-    action: () => Promise<void>,
-    nextCached: boolean,
-    successMsg: string,
-    failurePrefix: string,
-  ): void {
-    setMenuFor(null)
-    setCacheProbe({ key, cached: !nextCached, busy: true })
-    void (async () => {
-      try {
-        await action()
-        applyProbe(key, { key, cached: nextCached, busy: false })
-        showNotice(successMsg)
-      } catch (e) {
-        applyProbe(key, { key, cached: !nextCached, busy: false })
-        showNotice(`${failurePrefix}：${e instanceof Error ? e.message : String(e)}`)
+      if (e.shiftKey) {
+        e.preventDefault()
+        setSelectionMode(true)
+        setSelectedIds((prev) => selectRangeIds(prev, songs, anchorIdRef.current, song.id, true))
+        anchorIdRef.current = id !== '' ? id : null
+        return
       }
-    })()
+      // 普通单击记录锚点，后续直接 Shift+Click 即可从此处区间连选
+      anchorIdRef.current = id !== '' ? id : null
+      return
+    }
+
+    if (e.shiftKey) {
+      e.preventDefault()
+      setSelectedIds((prev) => selectRangeIds(prev, songs, anchorIdRef.current, song.id, true))
+    } else {
+      setSelectedIds((prev) => toggleSelectionId(prev, song.id))
+    }
+    anchorIdRef.current = id !== '' ? id : null
   }
 
-  /** 菜单里的缓存项：探测中 / 已缓存（删除缓存）/ 未缓存（缓存到本地）；用 early return 代替嵌套三元 */
-  function cacheMenuItem(song: Song, key: string): ReactNode {
-    if (!canCache || cacheProbe?.key !== key) return null
-    if (cacheProbe.busy) {
-      return (
-        <div className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-secondary opacity-60">
-          <Loader2 size={14} className="animate-spin" />
-          读取缓存状态…
-        </div>
-      )
+  const handleBatchPlayNext = () => {
+    if (selectedSongs.length === 0) return
+    player.enqueueNextBatch(selectedSongs.map((s) => s.extra))
+    showNotice(`已将 ${selectedSongs.length} 首添加到下一首播放`)
+    exitSelection()
+  }
+
+  const handleBatchAddToQueue = () => {
+    if (selectedSongs.length === 0) return
+    player.enqueueBatch(selectedSongs.map((s) => s.extra))
+    showNotice(`已将 ${selectedSongs.length} 首添加到播放队列`)
+    exitSelection()
+  }
+
+  const handleBatchAddToPlaylist = () => {
+    if (selectedSongs.length === 0) return
+    setPlaylistModal({ songs: selectedSongs, exitOnComplete: true })
+  }
+
+  const handleBatchLike = () => {
+    if (selectedSongs.length === 0 || batchBusy) return
+    if (!auth.isLoggedIn) {
+      showNotice('请先登录')
+      return
     }
-    if (cacheProbe.cached) {
-      return (
-        <button
-          type="button"
-          data-testid="song-cache-remove"
-          onClick={() =>
-            runCacheAction(
-              key,
-              async () => {
-                await window.imusicAPI?.cacheRemove(song.id)
-              },
-              false,
-              `已删除《${song.title}》的本地缓存`,
-              '删除缓存失败',
-            )
-          }
-          className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-accent hover:bg-accent/10"
-        >
-          <Trash2 size={14} strokeWidth={1.75} />
-          删除缓存
-        </button>
-      )
-    }
-    return (
-      <button
-        type="button"
-        data-testid="song-cache-add"
-        onClick={() =>
-          runCacheAction(
-            key,
-            async () => {
-              await cacheSong(song)
-            },
-            true,
-            `已缓存《${song.title}》`,
-            '缓存失败',
-          )
-        }
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-primary hover:bg-hover"
-      >
-        <Download size={14} strokeWidth={1.75} />
-        缓存到本地
-      </button>
-    )
+    setBatchBusy(true)
+    void library
+      .addSongsToLiked(selectedSongs)
+      .then((added) => {
+        showNotice(added > 0 ? `已喜欢 ${added} 首歌曲` : '所选歌曲均已在「我喜欢的音乐」中')
+        exitSelection()
+      })
+      .catch((e: unknown) => {
+        showNotice(`批量喜欢失败：${e instanceof Error ? e.message : String(e)}`)
+      })
+      .finally(() => {
+        setBatchBusy(false)
+      })
+  }
+
+  const handleBatchCache = () => {
+    if (selectedSongs.length === 0 || batchBusy || !canCache) return
+    const targets = [...selectedSongs]
+    setBatchBusy(true)
+    showNotice(`开始缓存 ${targets.length} 首歌曲…`)
+    void cacheSongsSequentially(targets, () => {})
+      .then((result) => {
+        const failedText =
+          result.failed.length > 0 ? `，失败 ${result.failed.length} 首` : ''
+        showNotice(`批量缓存完成：成功 ${result.ok} 首${failedText}`)
+        exitSelection()
+      })
+      .catch((e: unknown) => {
+        showNotice(`批量缓存失败：${e instanceof Error ? e.message : String(e)}`)
+      })
+      .finally(() => {
+        setBatchBusy(false)
+      })
+  }
+
+  const handleBatchRemove = () => {
+    if (selectedSongs.length === 0 || onBatchRemove == null) return
+    onBatchRemove(selectedSongs)
+    exitSelection()
   }
 
   if (songs.length === 0) {
@@ -184,9 +282,47 @@ export function SongTable({
     <div className="pb-2">
       {/* 表头 */}
       <div
-        className={`sticky top-0 z-10 grid ${grid} gap-4 border-b border-subtle bg-card/85 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-secondary backdrop-blur-xl`}
+        className={`sticky top-0 z-10 grid ${grid} items-center gap-4 border-b border-subtle bg-card/85 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-secondary backdrop-blur-xl`}
       >
-        <div className="text-center">#</div>
+        <div className="flex items-center justify-center">
+          {selectable ? (
+            <button
+              type="button"
+              data-testid="song-table-select-all"
+              aria-label={
+                selectionMode ? (allSelected ? '取消全选' : '全选') : '进入批量选择'
+              }
+              title={selectionMode ? (allSelected ? '取消全选' : '全选') : '批量选择'}
+              onClick={handleHeaderSelectClick}
+              className="group/select flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover"
+            >
+              {selectionMode ? (
+                <span
+                  className={`flex h-4 w-4 items-center justify-center rounded border transition-colors ${
+                    allSelected
+                      ? 'border-accent bg-accent text-white'
+                      : someSelected
+                        ? 'border-accent bg-accent/15 text-accent'
+                        : 'border-subtle bg-card/70 text-transparent'
+                  }`}
+                >
+                  {allSelected ? (
+                    <Check size={11} strokeWidth={2.5} />
+                  ) : someSelected ? (
+                    <Minus size={11} strokeWidth={2.5} />
+                  ) : null}
+                </span>
+              ) : (
+                <>
+                  <span className="group-hover/select:hidden">#</span>
+                  <span className="hidden h-4 w-4 items-center justify-center rounded border border-subtle bg-card/70 group-hover/select:flex" />
+                </>
+              )}
+            </button>
+          ) : (
+            <div className="text-center">#</div>
+          )}
+        </div>
         {/* 「喜欢」列表头：心形图标（与行内的喜欢按钮同列，保持列宽固定） */}
         <div className="text-center">
           <Heart size={13} strokeWidth={1.75} className="mx-auto" />
@@ -203,20 +339,47 @@ export function SongTable({
         const isCurrent = currentId != null && song.id === currentId
         const liked = library.isLiked(song)
         const seconds = durationSeconds(song)
+        const normalizedId = song.id.trim()
+        const isSelected = selectionMode && normalizedId !== '' && selectedIds.has(normalizedId)
 
         return (
           <div
             key={`${song.id}-${index}`}
-            onDoubleClick={() => onPlay(song, index)}
-            className={`group grid ${grid} items-center gap-4 rounded-xl px-3 py-2 transition-colors hover:bg-hover ${isCurrent ? 'bg-accent/[0.06]' : ''}`}
+            data-testid="song-row"
+            data-selected={isSelected ? 'true' : 'false'}
+            onClick={(e) => handleRowClick(e, song)}
+            onDoubleClick={() => {
+              if (!selectionMode) onPlay(song, index)
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              setContextMenu({ song, index, x: e.clientX, y: e.clientY })
+            }}
+            className={`group grid ${grid} items-center gap-4 rounded-xl px-3 py-2 transition-colors hover:bg-hover ${
+              isSelected ? 'bg-accent/[0.08]' : isCurrent ? 'bg-accent/[0.06]' : ''
+            } ${selectionMode ? 'cursor-pointer' : ''}`}
           >
-            {/* 序号 / 播放态：正在播放显示跳动音柱，悬停变成暂停（Apple Music 行为） */}
+            {/* 序号 / 播放态 / 多选复选框 */}
             <div className="flex h-8 items-center justify-center">
-              {isCurrent && player.isPlaying ? (
+              {selectionMode && selectable ? (
+                <span
+                  aria-hidden="true"
+                  className={`flex h-4 w-4 items-center justify-center rounded border transition-colors ${
+                    isSelected
+                      ? 'border-accent bg-accent text-white'
+                      : 'border-subtle bg-card/70 group-hover:border-accent/60'
+                  }`}
+                >
+                  {isSelected && <Check size={11} strokeWidth={2.5} />}
+                </span>
+              ) : isCurrent && player.isPlaying ? (
                 <button
                   type="button"
                   aria-label="暂停"
-                  onClick={() => player.togglePlay()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    player.togglePlay()
+                  }}
                   className="group/cell flex h-full w-full items-center justify-center"
                 >
                   <PlayingIndicator size={14} className="group-hover/cell:hidden" />
@@ -232,7 +395,10 @@ export function SongTable({
                   <button
                     type="button"
                     aria-label="播放"
-                    onClick={() => onPlay(song, index)}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onPlay(song, index)
+                    }}
                     className="hidden text-primary group-hover:block"
                   >
                     <Play size={14} strokeWidth={2} fill="currentColor" />
@@ -247,7 +413,10 @@ export function SongTable({
                 type="button"
                 data-testid="song-like"
                 aria-label={liked ? '取消喜欢' : '喜欢'}
-                onClick={() => toggleLikeGuarded(auth, library, song)}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  toggleLikeGuarded(auth, library, song)
+                }}
                 className={`transition-transform active:scale-90 ${
                   liked ? 'text-accent' : 'text-secondary'
                 }`}
@@ -285,61 +454,109 @@ export function SongTable({
             </div>
 
             {/* 更多按钮（独立列，右边缘与表头对齐） */}
-            <div className="relative flex items-center justify-end">
-              {hasMenu && (
-                <>
-                  <button
-                    type="button"
-                    aria-label="更多"
-                    onClick={() => openMenu(`${song.id}-${index}`, song)}
-                    className="rounded-md p-0.5 text-secondary opacity-0 transition-opacity hover:bg-hover group-hover:opacity-100"
-                  >
-                    <MoreHorizontal size={15} strokeWidth={1.75} />
-                  </button>
-                  {menuFor === `${song.id}-${index}` && (
-                    <>
-                      <div
-                        className="fixed inset-0 z-20"
-                        onClick={() => setMenuFor(null)}
-                        aria-hidden="true"
-                      />
-                      <div className="absolute right-0 top-7 z-30 w-[168px] overflow-hidden rounded-xl border border-subtle bg-card/95 py-1 shadow-[0_12px_32px_rgba(0,0,0,0.12)] backdrop-blur-xl">
-                        {onAddToPlaylist != null && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuFor(null)
-                              onAddToPlaylist(song)
-                            }}
-                            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-primary hover:bg-hover"
-                          >
-                            <MoreHorizontal size={14} strokeWidth={1.75} />
-                            添加到歌单
-                          </button>
-                        )}
-                        {cacheMenuItem(song, `${song.id}-${index}`)}
-                        {onRemove != null && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuFor(null)
-                              onRemove(song)
-                            }}
-                            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] text-accent hover:bg-accent/10"
-                          >
-                            <Trash2 size={14} strokeWidth={1.75} />
-                            {removeLabel}
-                          </button>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </>
-              )}
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                aria-label="更多"
+                data-testid="song-more-button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  setContextMenu({
+                    song,
+                    index,
+                    x: rect.right - CONTEXT_MENU_WIDTH,
+                    y: rect.bottom + 4,
+                  })
+                }}
+                className="rounded-md p-0.5 text-secondary opacity-0 transition-opacity hover:bg-hover group-hover:opacity-100 focus-visible:opacity-100"
+              >
+                <MoreHorizontal size={15} strokeWidth={1.75} />
+              </button>
             </div>
           </div>
         )
       })}
+
+      {/* 统一右键 / 更多菜单 */}
+      <SongContextMenu
+        open={contextMenu != null}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        song={contextMenu?.song ?? null}
+        liked={contextMenu != null ? library.isLiked(contextMenu.song) : false}
+        onClose={() => setContextMenu(null)}
+        onPlay={(song) => {
+          const idx =
+            contextMenu?.song.id === song.id
+              ? contextMenu.index
+              : songs.findIndex((s) => s.id === song.id)
+          onPlay(song, idx >= 0 ? idx : 0)
+        }}
+        onPlayNext={(song) => {
+          player.enqueueNext(song.extra)
+          showNotice('已添加到下一首播放')
+        }}
+        onAddToQueue={(song) => {
+          player.enqueue(song.extra)
+          showNotice('已添加到播放队列')
+        }}
+        onToggleLike={(song) => {
+          toggleLikeGuarded(auth, library, song)
+        }}
+        onAddToPlaylist={(song) => {
+          if (onAddToPlaylist != null) {
+            onAddToPlaylist(song)
+          } else {
+            setPlaylistModal({ songs: [song], exitOnComplete: false })
+          }
+        }}
+        onShowInfo={(song) => setInfoSong(song)}
+        onSearchArtist={(artist) => route.openSearch(artist)}
+        onEnterMultiSelect={selectable ? enterMultiSelectWith : undefined}
+        onRemove={onRemove}
+        removeLabel={removeLabel}
+      />
+
+      {/* 歌曲信息弹窗 */}
+      <SongInfoModal
+        open={infoSong != null}
+        song={infoSong}
+        onClose={() => setInfoSong(null)}
+        onPlay={(song) => {
+          const idx = songs.findIndex((s) => s.id === song.id)
+          onPlay(song, idx >= 0 ? idx : 0)
+        }}
+      />
+
+      {/* 内置加入歌单弹窗（多选批量添加 & 未传外部 onAddToPlaylist 时的单曲添加） */}
+      <AddToPlaylistModal
+        songs={playlistModal?.songs}
+        open={playlistModal != null}
+        onClose={() => setPlaylistModal(null)}
+        onCompleted={() => {
+          if (playlistModal?.exitOnComplete) exitSelection()
+        }}
+      />
+
+      {/* 底部批量操作栏 */}
+      <BatchActionBar
+        visible={selectable && selectionMode}
+        selectedCount={selectedSongs.length}
+        allSelected={allSelected}
+        onToggleSelectAll={() =>
+          setSelectedIds((prev) => toggleSelectAllVisible(prev, songs))
+        }
+        onPlayNext={handleBatchPlayNext}
+        onAddToQueue={handleBatchAddToQueue}
+        onAddToPlaylist={handleBatchAddToPlaylist}
+        onBatchLike={handleBatchLike}
+        onBatchCache={canCache ? handleBatchCache : undefined}
+        onBatchRemove={onBatchRemove != null ? handleBatchRemove : undefined}
+        removeLabel={batchRemoveLabel}
+        busy={batchBusy}
+        onExit={exitSelection}
+      />
     </div>
   )
 }

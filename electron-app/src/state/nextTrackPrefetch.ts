@@ -10,6 +10,9 @@
  */
 
 import type { PlayMode, PlaybackUrl, Song } from '../services/models'
+import { computeNextIndex, queueKey } from './playbackQueue'
+
+export { queueKey }
 
 /** 预解析直链在内存中的最大保鲜时间（5 分钟，远小于主流音频直链签名有效期） */
 export const NEXT_TRACK_PREFETCH_TTL_MS = 5 * 60 * 1000
@@ -17,25 +20,6 @@ export const NEXT_TRACK_PREFETCH_TTL_MS = 5 * 60 * 1000
 export const NEXT_TRACK_PREFETCH_LEAD_SECONDS = 25
 /** 曲目总时长低于该阈值（短音效/时长未知）时不触发预解析 */
 export const NEXT_TRACK_PREFETCH_MIN_DURATION_SECONDS = 30
-
-/**
- * 队列条目的身份键（id + 音源小写归一）。
- * 同一首歌从不同音源解析出的播放链接不同，不能只按 id 命中预解析槽位。
- */
-export function queueKey(song: { id: string; source?: string }): string {
-  const id = typeof song.id === 'string' ? song.id.trim() : String(song.id ?? '').trim()
-  if (id === '') return ''
-  const source = typeof song.source === 'string' ? song.source.trim().toLowerCase() : ''
-  return `${id}@${source}`
-}
-
-/** 顺序播放（list）自动推进的下一首下标（末尾回绕到 0） */
-function computeSequentialNextIndex(index: number, length: number): number {
-  if (length < 2 || !Number.isFinite(index)) return -1
-  const current = Math.trunc(index)
-  if (current < 0 || current >= length) return -1
-  return (current + 1) % length
-}
 
 export interface NextTrackPrefetchCheck {
   playMode: PlayMode
@@ -71,7 +55,12 @@ export function selectNextTrackToPrefetch(input: NextTrackPrefetchCheck): number
   const remaining = input.duration - input.currentTime
   if (remaining <= 0 || remaining > NEXT_TRACK_PREFETCH_LEAD_SECONDS) return -1
 
-  const nextIndex = computeSequentialNextIndex(input.currentIndex, input.queueLength)
+  const nextIndex = computeNextIndex({
+    index: input.currentIndex,
+    length: input.queueLength,
+    mode: input.playMode,
+    auto: true,
+  })
   if (nextIndex < 0 || nextIndex === input.currentIndex || nextIndex >= input.queueLength) {
     return -1
   }

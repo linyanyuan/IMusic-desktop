@@ -373,6 +373,7 @@ export function CategoryView() {
           ) : (
             <SongTable
               songs={songs}
+              selectionScopeKey={`category:${categoryKey}:${songPage}`}
               onPlay={(song) => playQueue(songs, songs.findIndex((s) => s.id === song.id))}
               onAddToPlaylist={(song) => setAddTarget(song)}
               emptyText="该分类暂无热门单曲"

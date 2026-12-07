@@ -1,28 +1,38 @@
 /**
- * 搜索视图 —— 空关键词显示分类浏览 + 最近搜索；有关键词显示结果 Tabs。
- * 注：我们的后端返回 resultType = song | playlist，故结果 Tab 为「单曲 / 歌单」。
+ * 搜索视图 —— 空关键词显示最近搜索 + 36 分类（4 维度胶囊筛选）；
+ * 有关键词显示结果 Tabs（全源聚合下为「全部 / 单曲 / 歌单」，指定单源下为「单曲 / 歌单」）。
  * 「音源范围」选择器内嵌在搜索框右侧（SearchScopeSelector 紧凑下拉），对应 MusicSearchScope。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Search, X, Play, Heart, Loader2, KeyRound } from 'lucide-react'
+import { Search, X, Play, Loader2, KeyRound, ChevronRight } from 'lucide-react'
 import { Cover } from '../components/Cover'
+import { SongTable } from '../components/SongTable'
 import { usePlayer } from '../contexts/PlayerContext'
-import { useAuth, useLibrary } from '../state/hooks'
-import { toggleLikeGuarded } from '../state/likeAction'
 import { getServices } from '../services/runtime'
-import type { MusicSearchScope as Scope } from '../services/models'
+import {
+  MusicSearchScope,
+  type MusicSearchScope as Scope,
+  type Song,
+} from '../services/models'
 import { planScopeChange, SearchScopeSelector } from '../components/SearchScopeSelector'
 import { DeskRoute, useRoute } from '../state/route'
-import { toSongs, durationSeconds, formatTime, songCover } from '../state/songUtils'
-import { GENRES } from '../state/genres'
+import { usePlayPlaylist } from '../state/playPlaylist'
+import { toSongs, songCover } from '../state/songUtils'
+import {
+  BROWSE_CATEGORIES,
+  BROWSE_CATEGORY_GROUPS,
+  type BrowseCategoryGroup,
+} from '../state/genres'
 import {
   CHKSZ_KEY_MISSING,
+  effectiveSearchScope,
   runSearch,
   resetSearch,
   setSearchTab,
   useSearchState,
   type SearchRunner,
+  type SearchTabId,
 } from '../state/searchState'
 import {
   clearRecentSearches,
@@ -30,13 +40,69 @@ import {
   pushRecentSearch,
   removeRecentSearch,
 } from '../state/recentSearches'
-import type { Song } from '../services/models'
+
+type BrowseGroupFilter = 'all' | BrowseCategoryGroup
+
+const BROWSE_GROUP_TABS: readonly { key: BrowseGroupFilter; label: string }[] = [
+  { key: 'all', label: '全部' },
+  ...BROWSE_CATEGORY_GROUPS,
+]
+
+/** 搜索结果歌单卡 —— 封面微放大 + 悬停右下角整单播放（与 CategoryPlaylistCard 结构一致，无嵌套 button） */
+function SearchPlaylistCard({ playlist }: { playlist: Song }) {
+  const route = useRoute()
+  const { resolving, playAll } = usePlayPlaylist(playlist)
+  const open = () => route.go(DeskRoute.PlaylistDetail, { playlistId: playlist.id })
+  const count =
+    playlist.songCount > 0
+      ? playlist.songCount
+      : Number(playlist.extra['songCount'] ?? playlist.extra['song_count'] ?? 0)
+
+  return (
+    <div className="group relative text-left">
+      <div className="relative overflow-hidden rounded-xl shadow-[0_4px_16px_rgba(0,0,0,0.05)] transition-shadow duration-300 group-hover:shadow-[0_8px_24px_rgba(0,0,0,0.12)]">
+        <Cover
+          src={songCover(playlist)}
+          size={0}
+          radius="rounded-xl"
+          className="!h-auto aspect-square w-full transition-transform duration-500 group-hover:scale-105"
+          seed={playlist.title}
+        />
+        <button
+          type="button"
+          aria-label={`播放歌单 ${playlist.title}`}
+          disabled={resolving}
+          onClick={() => void playAll()}
+          className="pointer-events-none absolute bottom-2 right-2 z-10 flex h-9 w-9 translate-y-1 items-center justify-center rounded-full bg-card/85 text-accent opacity-0 shadow-md backdrop-blur-md transition-all duration-300 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 disabled:opacity-100"
+        >
+          {resolving ? (
+            <Loader2 size={15} strokeWidth={2} className="animate-spin" />
+          ) : (
+            <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
+          )}
+        </button>
+      </div>
+      <div className="mt-2 line-clamp-2 text-[13.5px] font-medium leading-snug text-primary">
+        {playlist.title}
+      </div>
+      <div className="truncate text-[12px] text-secondary">
+        {playlist.artist}
+        {count > 0 ? ` · ${count} 首` : ''}
+      </div>
+      <button
+        type="button"
+        data-testid="search-playlist-card"
+        aria-label={`查看歌单 ${playlist.title}`}
+        onClick={open}
+        className="absolute inset-0 rounded-xl"
+      />
+    </div>
+  )
+}
 
 export function SearchView() {
   const route = useRoute()
   const player = usePlayer()
-  const library = useLibrary()
-  const auth = useAuth()
 
   // 搜索结果状态走模块级 store：路由切换（前进/后退、进出专注模式）会卸载重建
   // SearchView，状态放组件内会丢 —— 对齐 Dart 的模块级 Riverpod provider。
@@ -44,12 +110,42 @@ export function SearchView() {
   const search = useSearchState()
   const [input, setInput] = useState(route.searchSeed !== '' ? route.searchSeed : search.query)
   const [recent, setRecent] = useState<string[]>(() => loadRecentSearches())
+  const [browseGroup, setBrowseGroup] = useState<BrowseGroupFilter>('all')
   const inputRef = useRef<HTMLInputElement>(null)
 
-  const runner = useCallback<SearchRunner>(
-    async (q, p, sc) => toSongs(await getServices().music.searchSongs(q, p, sc)),
+  const isAllScope = search.scope === MusicSearchScope.All
+  const activeTab: SearchTabId = !isAllScope && search.tab === 'all' ? 'song' : search.tab
+
+  // 实际请求按 effectiveSearchScope(targetTab, selectedScope) 下发，
+  // 但传给 runSearch 的 scope 始终保持用户的 selectedScope（如 All），
+  // 从而让 SearchScopeSelector 稳定显示「全源聚合」不漂移，并复用 hybrid.ts 120s 单源缓存。
+  const executeSearch = useCallback(
+    (
+      q: string,
+      selectedScope: Scope,
+      targetTab: SearchTabId,
+      page: number,
+      append: boolean,
+    ) => {
+      const actualScope = effectiveSearchScope(targetTab, selectedScope)
+      const runner: SearchRunner = async (query, p) =>
+        toSongs(await getServices().music.searchSongs(query, p, actualScope))
+      return runSearch(runner, q, selectedScope, page, append)
+    },
     [],
   )
+
+  // 监听 Ctrl+K / 快捷聚焦事件：聚焦并全选已有输入，便于一键重搜
+  useEffect(() => {
+    const onFocusSearch = () => {
+      const el = inputRef.current
+      if (el == null) return
+      el.focus()
+      el.select()
+    }
+    window.addEventListener('imusic:focus-search', onFocusSearch)
+    return () => window.removeEventListener('imusic:focus-search', onFocusSearch)
+  }, [])
 
   // 路由带来的预填关键词
   useEffect(() => {
@@ -57,7 +153,7 @@ export function SearchView() {
     setInput(route.searchSeed)
     // 已有同一关键词的结果 → 直接恢复（后退/专注模式回来不重复请求）
     if (route.searchSeed.trim() === search.query.trim()) return
-    void runSearch(runner, route.searchSeed, search.scope, 1, false)
+    void executeSearch(route.searchSeed, search.scope, activeTab, 1, false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.searchSeed])
 
@@ -68,8 +164,21 @@ export function SearchView() {
     // 否则后退/进出专注模式重挂载时，路由里的旧 seed 与 store 的 query 发散，
     // 会拿旧关键词重搜一次，把本该保留的结果冲掉。
     route.replaceSearchSeed(q.trim())
-    void runSearch(runner, q, search.scope, 1, false)
+    void executeSearch(q, search.scope, activeTab, 1, false)
   }
+
+  // 已在搜索页时，侧边栏提交相同关键词经此事件同步触发
+  const submitRef = useRef<(q: string) => void>(submit)
+  submitRef.current = submit
+  useEffect(() => {
+    const onSubmitSearch = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail
+      if (typeof detail !== 'string') return
+      submitRef.current(detail)
+    }
+    window.addEventListener('imusic:submit-search', onSubmitSearch)
+    return () => window.removeEventListener('imusic:submit-search', onSubmitSearch)
+  }, [])
 
   // 音源范围切换：语义与旧 chip 行一致（输入框有未提交文本就用它，否则用已提交关键词），
   // 但用未提交文本发起搜索时必须同步路由 seed（不写最近搜索）—— 否则后退/进出专注模式
@@ -78,29 +187,70 @@ export function SearchView() {
     const plan = planScopeChange(search.scope, next, input, search.query)
     if (plan == null) return // 重选当前范围：不重复请求
     if (plan.usesUnsubmittedInput) route.replaceSearchSeed(plan.query)
-    void runSearch(runner, plan.query, next, 1, false)
+    const nextTab: SearchTabId =
+      next !== MusicSearchScope.All && search.tab === 'all' ? 'song' : search.tab
+    void executeSearch(plan.query, next, nextTab, 1, false)
   }
 
-  const songs = useMemo(
-    () => search.results.filter((s) => s.resultType !== 'playlist'),
+  const handleTabChange = (nextTab: SearchTabId) => {
+    if (nextTab === activeTab) return
+    setSearchTab(nextTab)
+    // 全源聚合模式下，不同 Tab 对应不同的有效聚合 scope，需按 effectiveSearchScope 切源；
+    // 指定具体单源时同一份结果内本地过滤即可，不重复发请求。
+    if (search.scope === MusicSearchScope.All && search.query.trim() !== '') {
+      void executeSearch(search.query, search.scope, nextTab, 1, false)
+    }
+  }
+
+  const artists = useMemo(
+    () => search.results.filter((s) => s.resultType === 'artist'),
     [search.results],
   )
   const playlists = useMemo(
     () => search.results.filter((s) => s.resultType === 'playlist'),
     [search.results],
   )
-  const visible = search.tab === 'song' ? songs : playlists
+  const songs = useMemo(
+    () => search.results.filter((s) => s.resultType !== 'artist' && s.resultType !== 'playlist'),
+    [search.results],
+  )
+
+  const visibleCategories = useMemo(
+    () =>
+      browseGroup === 'all'
+        ? BROWSE_CATEGORIES
+        : BROWSE_CATEGORIES.filter((c) => c.group === browseGroup),
+    [browseGroup],
+  )
 
   const playFrom = (song: Song, index: number) => {
     const raw = songs.map((s) => s.extra)
     player.playSong(raw[index] ?? song.extra, raw)
   }
 
-  const openPlaylist = (playlist: Song): void => {
-    route.go(DeskRoute.PlaylistDetail, { playlistId: playlist.id })
-  }
+  const tabs: ReadonlyArray<readonly [SearchTabId, string]> = isAllScope
+    ? [
+        ['all', '全部'],
+        ['song', activeTab === 'song' && !search.loading && songs.length > 0 ? `单曲 ${songs.length}` : '单曲'],
+        [
+          'playlist',
+          activeTab === 'playlist' && !search.loading && playlists.length > 0
+            ? `歌单 ${playlists.length}`
+            : '歌单',
+        ],
+      ]
+    : [
+        ['song', `单曲 ${songs.length}`],
+        ['playlist', `歌单 ${playlists.length}`],
+      ]
 
-  // 结果区的分支用 if/else 先算好，避免 JSX 里的 6 级嵌套三元
+  const canLoadMore =
+    !search.loading &&
+    activeTab !== 'all' &&
+    ((activeTab === 'song' && songs.length > 0) ||
+      (activeTab === 'playlist' && playlists.length > 0))
+
+  // 结果区的分支用 if/else 先算好，避免 JSX 里的多层嵌套三元
   let resultsBody: ReactNode
   if (search.error === CHKSZ_KEY_MISSING) {
     resultsBody = (
@@ -128,90 +278,135 @@ export function SearchView() {
         <Loader2 size={16} className="animate-spin" /> 搜索中…
       </div>
     )
-  } else if (visible.length === 0) {
+  } else if (activeTab === 'all') {
+    if (artists.length === 0 && songs.length === 0 && playlists.length === 0) {
+      resultsBody = (
+        <div className="py-16 text-center text-[13px] text-secondary">
+          没有找到匹配的内容
+        </div>
+      )
+    } else {
+      const featuredSongs = songs.slice(0, 8)
+      const featuredPlaylists = playlists.slice(0, 4)
+      resultsBody = (
+        <div className="space-y-8">
+          {artists.length > 0 && (
+            <section>
+              <div className="mb-3 flex items-baseline gap-2">
+                <h2 className="text-[16px] font-semibold text-primary">歌手</h2>
+                <span className="text-[12px] tabular-nums text-secondary">{artists.length}</span>
+              </div>
+              <div className="grid grid-cols-3 gap-4 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                {artists.map((artist, i) => {
+                  const name = artist.title || artist.artist
+                  return (
+                    <button
+                      key={`${artist.id}-${i}`}
+                      type="button"
+                      data-testid="search-artist-card"
+                      onClick={() => route.openArtist(artist.id)}
+                      className="group flex flex-col items-center rounded-2xl p-3 text-center transition-colors hover:bg-hover"
+                    >
+                      <Cover
+                        src={songCover(artist)}
+                        size={0}
+                        radius="rounded-full"
+                        className="!h-auto aspect-square w-full max-w-[120px] shadow-[0_4px_16px_rgba(0,0,0,0.06)]"
+                        seed={name}
+                      />
+                      <div className="mt-2.5 w-full truncate text-[13.5px] font-medium text-primary">
+                        {name}
+                      </div>
+                      <div className="text-[12px] text-secondary">歌手</div>
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
+          {songs.length > 0 && (
+            <section>
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <div className="flex items-baseline gap-2">
+                  <h2 className="text-[16px] font-semibold text-primary">歌曲</h2>
+                  <span className="text-[12px] tabular-nums text-secondary">{songs.length}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => playFrom(songs[0], 0)}
+                  className="flex items-center gap-1.5 rounded-full bg-accent/10 px-3.5 py-1.5 text-[12.5px] font-medium text-accent transition-colors hover:bg-accent/15"
+                >
+                  <Play size={13} strokeWidth={2} fill="currentColor" />
+                  播放全部
+                </button>
+              </div>
+              <SongTable songs={featuredSongs} showAlbum={false} onPlay={playFrom} />
+              {songs.length > 8 && (
+                <div className="mt-3 flex justify-center">
+                  <button
+                    type="button"
+                    data-testid="search-view-all-songs"
+                    onClick={() => handleTabChange('song')}
+                    className="flex items-center gap-1 rounded-full bg-fill px-4 py-1.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover"
+                  >
+                    查看全部歌曲
+                    <ChevronRight size={14} strokeWidth={2} />
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+
+          {playlists.length > 0 && (
+            <section>
+              <div className="mb-3 flex items-baseline gap-2">
+                <h2 className="text-[16px] font-semibold text-primary">歌单</h2>
+                <span className="text-[12px] tabular-nums text-secondary">{playlists.length}</span>
+              </div>
+              <div className="grid grid-cols-3 gap-5 lg:grid-cols-4">
+                {featuredPlaylists.map((pl, i) => (
+                  <SearchPlaylistCard key={`${pl.id}-${i}`} playlist={pl} />
+                ))}
+              </div>
+              {playlists.length > 4 && (
+                <div className="mt-4 flex justify-center">
+                  <button
+                    type="button"
+                    data-testid="search-view-all-playlists"
+                    onClick={() => handleTabChange('playlist')}
+                    className="flex items-center gap-1 rounded-full bg-fill px-4 py-1.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover"
+                  >
+                    查看全部歌单
+                    <ChevronRight size={14} strokeWidth={2} />
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )
+    }
+  } else if (activeTab === 'song') {
+    resultsBody = (
+      <SongTable
+        songs={songs}
+        showAlbum={false}
+        onPlay={playFrom}
+        emptyText="没有找到匹配的歌曲"
+      />
+    )
+  } else if (playlists.length === 0) {
     resultsBody = (
       <div className="py-16 text-center text-[13px] text-secondary">
-        没有找到匹配的{search.tab === 'song' ? '歌曲' : '歌单'}
-      </div>
-    )
-  } else if (search.tab === 'song') {
-    resultsBody = (
-      <div className="space-y-0.5">
-        {songs.map((song, i) => {
-          const liked = library.isLiked(song)
-          const isCurrent = player.currentSong?.['id']?.toString() === song.id
-          return (
-            <div
-              key={`${song.id}-${i}`}
-              onDoubleClick={() => playFrom(song, i)}
-              className={`group flex items-center gap-4 rounded-xl px-3 py-2 transition-colors hover:bg-hover ${isCurrent ? 'bg-accent/[0.06]' : ''}`}
-            >
-              <span className="w-5 text-center text-[12px] tabular-nums text-secondary">
-                {i + 1}
-              </span>
-              <Cover src={songCover(song)} size={40} radius="rounded-lg" iconSize={15} seed={song.title} />
-              <div className="min-w-0 flex-1">
-                <div
-                  className={`truncate text-[13.5px] font-medium ${isCurrent ? 'text-accent' : 'text-primary'}`}
-                >
-                  {song.title}
-                </div>
-                <div className="truncate text-[12px] text-secondary">{song.artist}</div>
-              </div>
-              <span className="text-[12px] text-secondary">
-                {song.extra['source']?.toString() ?? ''}
-              </span>
-              <span className="w-10 text-right text-[12px] tabular-nums text-secondary">
-                {formatTime(durationSeconds(song))}
-              </span>
-              <button
-                type="button"
-                aria-label={liked ? '取消喜欢' : '喜欢'}
-                onClick={() => toggleLikeGuarded(auth, library, song)}
-                className={`transition-transform active:scale-90 ${
-                  liked ? 'text-accent' : 'text-secondary opacity-0 group-hover:opacity-100'
-                }`}
-              >
-                <Heart size={15} strokeWidth={1.75} fill={liked ? 'currentColor' : 'none'} />
-              </button>
-              <button
-                type="button"
-                aria-label="播放"
-                onClick={() => playFrom(song, i)}
-                className="text-primary opacity-0 transition-opacity group-hover:opacity-100"
-              >
-                <Play size={15} strokeWidth={2} fill="currentColor" />
-              </button>
-            </div>
-          )
-        })}
+        没有找到匹配的歌单
       </div>
     )
   } else {
     resultsBody = (
-      <div className="grid grid-cols-4 gap-5">
+      <div className="grid grid-cols-3 gap-5 lg:grid-cols-4">
         {playlists.map((pl, i) => (
-          <button
-            key={`${pl.id}-${i}`}
-            type="button"
-            data-testid="search-playlist-card"
-            onClick={() => openPlaylist(pl)}
-            className="group text-left"
-          >
-            <Cover
-              src={songCover(pl)}
-              size={0}
-              radius="rounded-xl"
-              className="!h-auto aspect-square w-full shadow-[0_4px_16px_rgba(0,0,0,0.05)]"
-            />
-            <div className="mt-2 truncate text-[13.5px] font-medium text-primary">
-              {pl.title}
-            </div>
-            <div className="truncate text-[12px] text-secondary">
-              {pl.artist}
-              {pl.songCount > 0 ? ` · ${pl.songCount} 首` : ''}
-            </div>
-          </button>
+          <SearchPlaylistCard key={`${pl.id}-${i}`} playlist={pl} />
         ))}
       </div>
     )
@@ -230,10 +425,6 @@ export function SearchView() {
       <div
         className="flex items-center gap-2 rounded-xl border border-subtle bg-card py-3 pl-4 pr-3 transition-colors focus-within:border-accent/40"
         onMouseDown={(e) => {
-          // 只认「左键 + 落在外框自身」：图标 pointer-events-none，点图标/padding 时 target
-          // 就是外框 → 聚焦输入框（旧布局整条都是 input，点哪儿都能直接打字）；点到清空按钮/
-          // 音源触发器/菜单/遮罩时 target 是子元素，一律不插手 —— 否则会抢它们的焦点或吃掉 click。
-          // preventDefault 是为了不让默认的「点非可聚焦元素 → 焦点丢到 body」清掉输入框光标/选区。
           if (e.button !== 0 || e.target !== e.currentTarget) return
           e.preventDefault()
           inputRef.current?.focus()
@@ -270,7 +461,7 @@ export function SearchView() {
         <SearchScopeSelector scope={search.scope} onSelect={handleScopeSelect} />
       </div>
 
-      {/* 空状态：最近搜索 + 分类（判定源与结果区一致，都用已提交的关键词 —— 对齐 Dart 的 searchQueryProvider） */}
+      {/* 空状态：最近搜索 + 36 分类（判定源与结果区一致，都用已提交的关键词 —— 对齐 Dart 的 searchQueryProvider） */}
       {search.query.trim() === '' && (
         <div className="space-y-8">
           {recent.length > 0 && (
@@ -313,18 +504,41 @@ export function SearchView() {
               </div>
             </div>
           )}
+
           <div>
-            <h2 className="mb-4 text-[15px] font-semibold text-primary">热门分类浏览</h2>
-            {/* 分类卡改走「分类详情」（真实分类歌单/单曲），不再当关键词去搜
-                —— 旧行为会搜出「标题含分类名」的歌，语义是错的 */}
-            <div className="grid grid-cols-3 gap-4">
-              {GENRES.map((c) => (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-[15px] font-semibold text-primary">浏览分类</h2>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {BROWSE_GROUP_TABS.map(({ key, label }) => {
+                  const pressed = browseGroup === key
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      data-testid={`browse-group-${key}`}
+                      aria-pressed={pressed}
+                      onClick={() => setBrowseGroup(key)}
+                      className={`rounded-full px-3 py-1 text-[12.5px] transition-colors ${
+                        pressed
+                          ? 'bg-accent font-medium text-white'
+                          : 'bg-fill text-secondary hover:bg-hover hover:text-primary'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            {/* 分类卡走「分类详情」（真实分类歌单/单曲），不当关键词去搜 */}
+            <div className="grid grid-cols-3 gap-3.5 lg:grid-cols-4 xl:grid-cols-5">
+              {visibleCategories.map((c) => (
                 <button
                   key={c.key}
                   type="button"
                   data-testid={`category-card-${c.key}`}
                   onClick={() => route.go(DeskRoute.Category, { categoryKey: c.key })}
-                  className="h-[92px] overflow-hidden rounded-2xl p-4 text-left text-[15px] font-semibold text-white shadow-[0_8px_24px_rgba(0,0,0,0.06)] transition-transform hover:scale-[1.02]"
+                  className="h-[88px] overflow-hidden rounded-2xl p-4 text-left text-[15px] font-semibold text-white shadow-[0_8px_24px_rgba(0,0,0,0.06)] transition-transform hover:scale-[1.02]"
                   style={{ background: `linear-gradient(135deg, ${c.from}, ${c.to})` }}
                 >
                   {c.label}
@@ -338,19 +552,17 @@ export function SearchView() {
       {/* 结果 */}
       {search.query.trim() !== '' && (
         <div>
-          <div className="mb-4 flex items-center gap-6 border-b border-subtle">
-            {(
-              [
-                ['song', `单曲 ${songs.length}`],
-                ['playlist', `歌单 ${playlists.length}`],
-              ] as const
-            ).map(([key, label]) => (
+          <div role="tablist" className="mb-4 flex items-center gap-6 border-b border-subtle">
+            {tabs.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
-                onClick={() => setSearchTab(key)}
+                role="tab"
+                aria-selected={activeTab === key}
+                data-testid={`search-tab-${key}`}
+                onClick={() => handleTabChange(key)}
                 className={`-mb-px border-b-2 pb-2 text-[13.5px] transition-colors ${
-                  search.tab === key
+                  activeTab === key
                     ? 'border-accent font-medium text-accent'
                     : 'border-transparent text-secondary hover:text-primary'
                 }`}
@@ -362,7 +574,7 @@ export function SearchView() {
 
           {resultsBody}
 
-          {!search.loading && visible.length > 0 && (
+          {canLoadMore && (
             <div className="mt-6 flex flex-col items-center gap-3">
               {search.loadMoreError === CHKSZ_KEY_MISSING && (
                 <div
@@ -392,7 +604,7 @@ export function SearchView() {
                 type="button"
                 disabled={search.loadingMore}
                 onClick={() =>
-                  void runSearch(runner, search.query, search.scope, search.page + 1, true)
+                  void executeSearch(search.query, search.scope, activeTab, search.page + 1, true)
                 }
                 className="rounded-full bg-fill px-5 py-2 text-[13px] text-primary transition-colors hover:bg-hover disabled:opacity-50"
               >

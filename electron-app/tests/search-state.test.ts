@@ -15,6 +15,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   CHKSZ_KEY_MISSING,
+  effectiveSearchScope,
   getSearchState,
   mapSearchError,
   resetSearch,
@@ -24,6 +25,7 @@ import {
   useSearchState,
   type SearchRunner,
   type SearchState,
+  type SearchTabId,
 } from '../src/state/searchState'
 import { ChkszApiKeyMissingError } from '../src/services/chksz'
 import { MusicSearchScope, type Song } from '../src/services/models'
@@ -48,14 +50,71 @@ function ids(): string[] {
   return getSearchState().results.map((s) => s.id)
 }
 
+/** 在任何 beforeEach 修改状态前捕获模块初始 tab，验证默认落在 'all' */
+const INITIAL_TAB_SNAPSHOT = getSearchState().tab
+
 /** 用空关键词跑一次，把 scope 也复位（resetSearch 按语义保留 scope） */
 function resetStore(): void {
   void runSearch(async () => [], '', MusicSearchScope.All, 1, false)
-  setSearchTab('song')
+  setSearchTab('all')
   resetSearch()
 }
 
 beforeEach(resetStore)
+
+test('默认初始 Tab 为 all，且支持在 all / song / playlist 之间切换', () => {
+  assert.equal(INITIAL_TAB_SNAPSHOT, 'all')
+  assert.equal(getSearchState().tab, 'all')
+
+  let notifications = 0
+  const unsubscribe = subscribeSearch(() => {
+    notifications += 1
+  })
+
+  setSearchTab('all')
+  assert.equal(notifications, 0, '切到当前已选的 all Tab 不得重复发布')
+
+  setSearchTab('song')
+  assert.equal(getSearchState().tab, 'song')
+  assert.equal(notifications, 1)
+
+  setSearchTab('playlist')
+  assert.equal(getSearchState().tab, 'playlist')
+  assert.equal(notifications, 2)
+
+  setSearchTab('all')
+  assert.equal(getSearchState().tab, 'all')
+  assert.equal(notifications, 3)
+
+  unsubscribe()
+})
+
+test('effectiveSearchScope：全源聚合下按 Tab 自动映射 scope，指定具体音源时保持不变', () => {
+  assert.equal(effectiveSearchScope('all', MusicSearchScope.All), MusicSearchScope.All)
+  assert.equal(effectiveSearchScope('song', MusicSearchScope.All), MusicSearchScope.MetadataSongs)
+  assert.equal(
+    effectiveSearchScope('playlist', MusicSearchScope.All),
+    MusicSearchScope.BilibiliPlaylists,
+  )
+
+  const specificScopes: Scope[] = [
+    MusicSearchScope.MetadataSongs,
+    MusicSearchScope.BilibiliPlaylists,
+    MusicSearchScope.ChkszSongs,
+    MusicSearchScope.ChkszQqSongs,
+    MusicSearchScope.ChkszKugouSongs,
+  ]
+  const tabs: SearchTabId[] = ['all', 'song', 'playlist']
+  for (const selected of specificScopes) {
+    for (const tab of tabs) {
+      assert.equal(
+        effectiveSearchScope(tab, selected),
+        selected,
+        `指定音源 ${selected} 在 ${tab} Tab 下应保持原值`,
+      )
+    }
+  }
+})
 
 test('成功搜索：关键词 trim、结果/页码/加载态正确，订阅者被通知', async () => {
   const calls: Array<{ query: string; page: number; scope: Scope }> = []

@@ -17,6 +17,7 @@ import { FavoritesView } from './views/FavoritesView'
 import { HistoryView } from './views/HistoryView'
 import { PlaylistDetailView } from './views/PlaylistDetailView'
 import { CategoryView } from './views/CategoryView'
+import { ArtistView } from './views/ArtistView'
 import { LibraryView } from './views/LibraryView'
 import { FocusView } from './views/FocusView'
 import { ProfileView } from './views/ProfileView'
@@ -47,7 +48,12 @@ function MainContent() {
           包含块，反而让遮罩错位。 */}
       <AnimatePresence mode="wait" initial={false}>
         <motion.div
-          key={route.route + (route.playlistId ?? '') + (route.categoryKey ?? '')}
+          key={
+            route.route +
+            (route.playlistId ?? '') +
+            (route.categoryKey ?? '') +
+            (route.artistId ?? '')
+          }
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -60,6 +66,7 @@ function MainContent() {
           {route.route === DeskRoute.History && <HistoryView />}
           {route.route === DeskRoute.PlaylistDetail && <PlaylistDetailView />}
           {route.route === DeskRoute.Category && <CategoryView />}
+          {route.route === DeskRoute.Artist && <ArtistView />}
           {route.route === DeskRoute.Profile && <ProfileView />}
           {route.route === DeskRoute.Settings && <SettingsView />}
         </motion.div>

@@ -31,6 +31,7 @@ export const DeskRoute = {
   History: 'history',
   PlaylistDetail: 'playlistDetail',
   Category: 'category',
+  Artist: 'artist',
   Focus: 'focus',
   Profile: 'profile',
   Settings: 'settings',
@@ -43,6 +44,8 @@ export interface RouteState {
   playlistId: string | null
   /** Category 时选中的分类 key（genres.ts 的 Genre.key） */
   categoryKey: string | null
+  /** Artist 时选中的歌手 id（如 meting-artist:...） */
+  artistId: string | null
   /** 搜索页预填关键词 */
   searchSeed: string
 }
@@ -50,9 +53,10 @@ export interface RouteState {
 export interface RouteApi extends RouteState {
   go: (
     route: DeskRoute,
-    opts?: { playlistId?: string; categoryKey?: string; searchSeed?: string },
+    opts?: { playlistId?: string; categoryKey?: string; artistId?: string; searchSeed?: string },
   ) => void
   openSearch: (seed: string) => void
+  openArtist: (artistId: string) => void
   /**
    * 就地回填当前搜索条目的 seed（不产生历史条目、不动前进/后退栈）。
    * 搜索页提交 / 清空关键词时调用：后退或进出专注模式重挂载 SearchView 时，
@@ -76,6 +80,7 @@ function sameRouteState(a: RouteState, b: RouteState): boolean {
     a.route === b.route &&
     a.playlistId === b.playlistId &&
     a.categoryKey === b.categoryKey &&
+    a.artistId === b.artistId &&
     a.searchSeed === b.searchSeed
   )
 }
@@ -84,6 +89,7 @@ const HOME_STATE: RouteState = {
   route: DeskRoute.Home,
   playlistId: null,
   categoryKey: null,
+  artistId: null,
   searchSeed: '',
 }
 
@@ -102,6 +108,7 @@ export function RouteProvider({ children }: { children: ReactNode }) {
           route: DeskRoute.Focus,
           playlistId: null,
           categoryKey: null,
+          artistId: null,
           searchSeed: '',
         })
       })
@@ -111,6 +118,7 @@ export function RouteProvider({ children }: { children: ReactNode }) {
       route,
       playlistId: opts?.playlistId ?? null,
       categoryKey: opts?.categoryKey ?? null,
+      artistId: opts?.artistId ?? null,
       searchSeed: opts?.searchSeed ?? '',
     }
     setHistory((h) => navigateTo(h, next, sameRouteState))
@@ -120,7 +128,19 @@ export function RouteProvider({ children }: { children: ReactNode }) {
     setHistory((h) =>
       navigateTo(
         h,
-        { route: DeskRoute.Search, playlistId: null, categoryKey: null, searchSeed: seed },
+        { route: DeskRoute.Search, playlistId: null, categoryKey: null, artistId: null, searchSeed: seed },
+        sameRouteState,
+      ),
+    )
+  }, [])
+
+  const openArtist = useCallback<RouteApi['openArtist']>((artistId) => {
+    const trimmed = artistId.trim()
+    if (trimmed === '') return
+    setHistory((h) =>
+      navigateTo(
+        h,
+        { route: DeskRoute.Artist, playlistId: null, categoryKey: null, artistId: trimmed, searchSeed: '' },
         sameRouteState,
       ),
     )
@@ -147,6 +167,7 @@ export function RouteProvider({ children }: { children: ReactNode }) {
         route: DeskRoute.Focus,
         playlistId: null,
         categoryKey: null,
+        artistId: null,
         searchSeed: '',
       })
     })
@@ -174,6 +195,7 @@ export function RouteProvider({ children }: { children: ReactNode }) {
       ...state,
       go,
       openSearch,
+      openArtist,
       replaceSearchSeed,
       toggleFocus,
       back,
@@ -181,7 +203,7 @@ export function RouteProvider({ children }: { children: ReactNode }) {
       canGoBack: historyCanGoBack(history),
       canGoForward: historyCanGoForward(history),
     }),
-    [state, history, go, openSearch, replaceSearchSeed, toggleFocus, back, forward],
+    [state, history, go, openSearch, openArtist, replaceSearchSeed, toggleFocus, back, forward],
   )
   return <RouteContext.Provider value={value}>{children}</RouteContext.Provider>
 }

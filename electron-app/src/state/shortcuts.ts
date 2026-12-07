@@ -13,7 +13,7 @@
 import { useEffect, useRef } from 'react'
 import { usePlayer } from '../contexts/PlayerContext'
 import { useSettings } from './hooks'
-import { useRoute } from './route'
+import { DeskRoute, useRoute } from './route'
 import {
   domKeyFor,
   globalAccelerators,
@@ -87,12 +87,43 @@ export function useShortcuts(): void {
   const settingsRef = useRef<ShortcutSettings>(settings.shortcutSettings)
   settingsRef.current = settings.shortcutSettings
 
+  const focusSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const focusSearchRef = useRef<() => void>(() => {})
+  focusSearchRef.current = () => {
+    const alreadyOnSearch = route.route === DeskRoute.Search
+    if (!alreadyOnSearch) {
+      route.go(DeskRoute.Search)
+    }
+    if (focusSearchTimerRef.current != null) {
+      clearTimeout(focusSearchTimerRef.current)
+    }
+    // 挂钟定时器派发（遵守不依赖纯 rAF 约束）：跨路由切页时等 SearchView 挂载完成
+    focusSearchTimerRef.current = setTimeout(
+      () => {
+        focusSearchTimerRef.current = null
+        window.dispatchEvent(new CustomEvent('imusic:focus-search'))
+      },
+      alreadyOnSearch ? 0 : 60,
+    )
+  }
+
   // ---- 应用内快捷键 ----
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat) return
       // 设置页正在录制新键位：此期间不执行任何应用内快捷键
       if (isShortcutCaptureActive()) return
+      // Ctrl+K / Meta+K 快捷搜索：即使当前焦点在输入框内也一键跳转并聚焦搜索框
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'k'
+      ) {
+        event.preventDefault()
+        focusSearchRef.current()
+        return
+      }
       if (isEditableTarget(event.target)) return
       const active = settingsRef.current
       for (const def of shortcutDefinitions) {
@@ -108,7 +139,13 @@ export function useShortcuts(): void {
       }
     }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      if (focusSearchTimerRef.current != null) {
+        clearTimeout(focusSearchTimerRef.current)
+        focusSearchTimerRef.current = null
+      }
+    }
   }, [])
 
   // ---- 全局热键：推给主进程注册，并接收回传动作 ----

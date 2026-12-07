@@ -24,10 +24,21 @@ import { isUsableLyric } from '../services/lyricText'
 import { getServices } from '../services/runtime'
 import {
   createNextTrackPrefetchCache,
-  queueKey,
   selectNextTrackToPrefetch,
   type NextTrackPrefetchCache,
 } from '../state/nextTrackPrefetch'
+import {
+  computeNextIndex,
+  pushShuffleHistory,
+  queueKey,
+  resolvePrevious,
+} from '../state/playbackQueue'
+import {
+  clearQueueKeepingCurrent,
+  insertQueueNextEntries,
+  moveQueueEntry,
+  removeQueueEntry,
+} from '../state/queueTransitions'
 import { toSong } from '../state/songUtils'
 
 // ---------------- 断点记忆 ----------------
@@ -350,6 +361,20 @@ export interface PlayerActions {
   playSong: (song: RawSong, queue?: RawSong[]) => void
   /** 跳到队列中指定下标（播放队列抽屉用） */
   playAt: (index: number) => void
+  /** 追加到队尾 */
+  enqueue: (song: RawSong) => void
+  /** 按顺序批量追加到队尾 */
+  enqueueBatch: (songs: readonly RawSong[]) => void
+  /** 插入当前曲之后，不切歌；空队列时插队首 */
+  enqueueNext: (song: RawSong) => void
+  /** 批量按顺序插到当前曲之后，不切歌 */
+  enqueueNextBatch: (songs: readonly RawSong[]) => void
+  /** 从队列移除指定项 */
+  removeAt: (index: number) => void
+  /** 清空队列但保留当前曲继续播放；无当前曲则清空 */
+  clearQueue: () => void
+  /** 拖拽排序，同步修正 currentIndex 与 shuffleHistory */
+  moveInQueue: (from: number, to: number) => void
   togglePlay: () => void
   next: () => void
   prev: () => void
@@ -409,6 +434,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     nextTrackPrefetchRef.current = createNextTrackPrefetchCache()
   }
   const lastPrefetchAttemptTagRef = useRef('')
+  /** 随机播放历史栈（记录离开的队列下标，按上一首时回溯真正播过的曲目） */
+  const shuffleHistoryRef = useRef<number[]>([])
 
   const [currentSong, setCurrentSong] = useState<RawSong | null>(null)
   const [queue, setQueue] = useState<RawSong[]>([])
@@ -779,14 +806,54 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   // ---------- 公开动作 ----------
 
-  const playSong = useCallback(
-    (song: RawSong, newQueue?: RawSong[]) => {
+  const stopAndResetPlayback = useCallback(() => {
+    const audio = getAudio()
+    sourceCtlRef.current?.abort()
+    sourceCtlRef.current = null
+    trackSerialRef.current += 1
+    lyricsSerialRef.current += 1
+    fadeCancelRef.current?.()
+    fadeCancelRef.current = null
+    clearStallWatchdog()
+    clearNextTrackPrefetch()
+    recoverCountRef.current = 0
+    shuffleHistoryRef.current = []
+
+    stateRef.current.queue = []
+    stateRef.current.currentIndex = -1
+    stateRef.current.currentSong = null
+    stateRef.current.isPlaying = false
+    stateRef.current.isLoading = false
+    stateRef.current.lyrics = ''
+
+    audio.pause()
+    audio.removeAttribute('src')
+    audio.load()
+
+    setQueue([])
+    setCurrentIndex(-1)
+    setCurrentSong(null)
+    setIsPlaying(false)
+    setIsLoading(false)
+    setCurrentTime(0)
+    setDuration(0)
+    setLyrics('')
+    setLyricsStatus('idle')
+    setLyricsEstimated(false)
+    setLyricsNote('')
+    setError(null)
+  }, [clearNextTrackPrefetch, clearStallWatchdog, getAudio])
+
+  const startTrackInQueue = useCallback(
+    (song: RawSong, q: RawSong[], resolvedIdx: number, sameQueue: boolean) => {
       const audio = getAudio()
       const id = songKey(song)
-      const q = newQueue ?? [song]
-      const idx = q.findIndex((s) => songKey(s) === id)
-      const sameQueue = newQueue != null && newQueue === stateRef.current.queue
       const targetIdentity = rawSongIdentity(song)
+
+      // 换新队列时清空随机历史栈
+      if (!sameQueue) {
+        shuffleHistoryRef.current = []
+      }
 
       // 换队列或切到非预解析目标曲时立刻清空预解析槽位；顺序切到已预解析的下一首时保留给 startSource 消费即焚
       lastPrefetchAttemptTagRef.current = ''
@@ -797,8 +864,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       fadeCancelRef.current?.()
       clearStallWatchdog()
       recoverCountRef.current = 0
+
+      stateRef.current.queue = q
+      stateRef.current.currentIndex = resolvedIdx
+      stateRef.current.currentSong = song
+      stateRef.current.lyrics = ''
+
       setQueue(q)
-      setCurrentIndex(idx >= 0 ? idx : 0)
+      setCurrentIndex(resolvedIdx)
       setCurrentSong(song)
       setCurrentTime(0)
       // 立即清空上一首歌词与状态，并作废仍在途的歌词请求
@@ -822,6 +895,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [clearStallWatchdog, getAudio, startSource],
   )
 
+  const playSong = useCallback(
+    (song: RawSong, newQueue?: RawSong[]) => {
+      const q = newQueue ?? [song]
+      const sameQueue = newQueue != null && newQueue === stateRef.current.queue
+      const targetIdentity = rawSongIdentity(song)
+      const fallbackId = songKey(song)
+      let idx =
+        targetIdentity !== ''
+          ? q.findIndex((s) => rawSongIdentity(s) === targetIdentity)
+          : q.findIndex((s) => songKey(s) === fallbackId)
+      if (idx < 0) idx = 0
+      startTrackInQueue(song, q, idx, sameQueue)
+    },
+    [startTrackInQueue],
+  )
+
   const togglePlay = useCallback(() => {
     const audio = getAudio()
     const { currentSong: song } = stateRef.current
@@ -841,13 +930,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [getAudio])
 
   const stepTo = useCallback(
-    (nextIndex: number) => {
-      const { queue: q } = stateRef.current
+    (nextIndex: number, options?: { recordHistory?: boolean }) => {
+      const { queue: q, currentIndex: idx, playMode: mode } = stateRef.current
       if (q.length === 0) return
+      if (nextIndex < 0 || nextIndex >= q.length) return
       const song = q[nextIndex]
-      if (song != null) playSong(song, q)
+      if (song == null) return
+      if (
+        options?.recordHistory !== false &&
+        mode === PlayMode.Shuffle &&
+        idx >= 0 &&
+        idx !== nextIndex
+      ) {
+        shuffleHistoryRef.current = pushShuffleHistory(shuffleHistoryRef.current, idx)
+      }
+      startTrackInQueue(song, q, nextIndex, true)
     },
-    [playSong],
+    [startTrackInQueue],
   )
 
   /** 跳到队列中指定下标（播放队列抽屉用） */
@@ -858,24 +957,157 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [stepTo],
   )
 
+  const enqueueBatch = useCallback(
+    (songs: readonly RawSong[]) => {
+      if (songs.length === 0) return
+      clearNextTrackPrefetch()
+      const nextQueue = [...stateRef.current.queue, ...songs]
+      stateRef.current.queue = nextQueue
+      setQueue(nextQueue)
+    },
+    [clearNextTrackPrefetch],
+  )
+
+  const enqueue = useCallback(
+    (song: RawSong) => {
+      enqueueBatch([song])
+    },
+    [enqueueBatch],
+  )
+
+  const enqueueNextBatch = useCallback(
+    (songs: readonly RawSong[]) => {
+      if (songs.length === 0) return
+      clearNextTrackPrefetch()
+      const { queue: q, currentIndex: idx } = stateRef.current
+      const patch = insertQueueNextEntries({
+        queue: q,
+        index: idx,
+        history: shuffleHistoryRef.current,
+        songs,
+      })
+      shuffleHistoryRef.current = patch.history
+      stateRef.current.queue = patch.queue
+      stateRef.current.currentIndex = patch.index
+      setQueue(patch.queue)
+      setCurrentIndex(patch.index)
+    },
+    [clearNextTrackPrefetch],
+  )
+
+  const enqueueNext = useCallback(
+    (song: RawSong) => {
+      enqueueNextBatch([song])
+    },
+    [enqueueNextBatch],
+  )
+
+  const removeAt = useCallback(
+    (index: number) => {
+      const { queue: q, currentIndex: idx, playMode: mode } = stateRef.current
+      const result = removeQueueEntry({
+        queue: q,
+        index: idx,
+        history: shuffleHistoryRef.current,
+        target: index,
+        mode,
+      })
+      if (result == null) return
+
+      clearNextTrackPrefetch()
+      shuffleHistoryRef.current = result.history
+
+      if (result.queue.length === 0) {
+        stopAndResetPlayback()
+        return
+      }
+
+      if (result.restartPlayback && result.index >= 0) {
+        const nextSong = result.queue[result.index]
+        if (nextSong != null) {
+          startTrackInQueue(nextSong, result.queue, result.index, true)
+          return
+        }
+      }
+
+      stateRef.current.queue = result.queue
+      stateRef.current.currentIndex = result.index
+      setQueue(result.queue)
+      setCurrentIndex(result.index)
+    },
+    [clearNextTrackPrefetch, startTrackInQueue, stopAndResetPlayback],
+  )
+
+  const clearQueue = useCallback(() => {
+    const { queue: q, currentIndex: idx } = stateRef.current
+    if (q.length === 0) return
+    clearNextTrackPrefetch()
+    const patch = clearQueueKeepingCurrent({
+      queue: q,
+      index: idx,
+      history: shuffleHistoryRef.current,
+    })
+    if (patch.queue.length === 0) {
+      stopAndResetPlayback()
+      return
+    }
+    shuffleHistoryRef.current = patch.history
+    stateRef.current.queue = patch.queue
+    stateRef.current.currentIndex = patch.index
+    setQueue(patch.queue)
+    setCurrentIndex(patch.index)
+  }, [clearNextTrackPrefetch, stopAndResetPlayback])
+
+  const moveInQueue = useCallback(
+    (from: number, to: number) => {
+      const { queue: q, currentIndex: idx } = stateRef.current
+      const patch = moveQueueEntry({
+        queue: q,
+        index: idx,
+        history: shuffleHistoryRef.current,
+        from,
+        to,
+      })
+      if (patch == null) return
+      clearNextTrackPrefetch()
+      shuffleHistoryRef.current = patch.history
+      stateRef.current.queue = patch.queue
+      stateRef.current.currentIndex = patch.index
+      setQueue(patch.queue)
+      setCurrentIndex(patch.index)
+    },
+    [clearNextTrackPrefetch],
+  )
+
   const next = useCallback(() => {
     const { queue: q, currentIndex: idx, playMode: mode } = stateRef.current
     if (q.length === 0) return
-    if (mode === PlayMode.Shuffle) {
-      let r = Math.floor(Math.random() * q.length)
-      if (q.length > 1 && r === idx) r = (r + 1) % q.length
-      stepTo(r)
-      return
-    }
-    stepTo((idx + 1) % q.length)
+    const target = computeNextIndex({
+      index: idx,
+      length: q.length,
+      mode,
+      auto: false,
+    })
+    if (target >= 0) stepTo(target)
   }, [stepTo])
 
   const prev = useCallback(() => {
-    const { queue: q, currentIndex: idx } = stateRef.current
+    const { queue: q, currentIndex: idx, playMode: mode } = stateRef.current
     if (q.length === 0) return
+    if (mode === 'shuffle') {
+      const { target, history } = resolvePrevious({
+        index: idx,
+        length: q.length,
+        mode,
+        shuffleHistory: shuffleHistoryRef.current,
+      })
+      shuffleHistoryRef.current = history
+      if (target >= 0) stepTo(target, { recordHistory: false })
+      return
+    }
     // 对齐 Dart playPreviousTrack：始终切队列前一首（首项回绕末项），不看播放进度。
     // 别再在这里加「播放超 N 秒先回开头」—— 那会让全局热键「上一首」变成重播当前曲。
-    stepTo((idx - 1 + q.length) % q.length)
+    stepTo(idx < 0 ? 0 : (idx - 1 + q.length) % q.length)
   }, [stepTo])
 
   const seek = useCallback(
@@ -1043,22 +1275,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const onStalled = () => armStallWatchdog()
     const onError = () => recoverRef.current('audio error event')
     const onEnded = () => {
-      const { currentSong: song, playMode: mode } = stateRef.current
+      const { currentSong: song, queue: q, currentIndex: idx, playMode: mode } = stateRef.current
       if (song != null) clearBookmark(songKey(song))
+      if (q.length === 0) return
       if (mode === PlayMode.Single) {
         audio.currentTime = 0
         void audio.play().catch(() => {})
         return
       }
-      // list: 顺序推进（到尾停）；shuffle: 随机
-      const { queue: q, currentIndex: idx } = stateRef.current
-      if (q.length === 0) return
-      if (mode === PlayMode.Shuffle) {
-        stepTo(Math.floor(Math.random() * q.length))
-        return
-      }
-      if (idx + 1 < q.length) {
-        stepTo(idx + 1)
+      const nextIdx = computeNextIndex({
+        index: idx,
+        length: q.length,
+        mode,
+        auto: true,
+      })
+      if (nextIdx >= 0) {
+        stepTo(nextIdx)
       } else {
         setIsPlaying(false)
       }
@@ -1114,6 +1346,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       error,
       playSong,
       playAt,
+      enqueue,
+      enqueueBatch,
+      enqueueNext,
+      enqueueNextBatch,
+      removeAt,
+      clearQueue,
+      moveInQueue,
       togglePlay,
       next,
       prev,
@@ -1140,6 +1379,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       error,
       playSong,
       playAt,
+      enqueue,
+      enqueueBatch,
+      enqueueNext,
+      enqueueNextBatch,
+      removeAt,
+      clearQueue,
+      moveInQueue,
       togglePlay,
       next,
       prev,

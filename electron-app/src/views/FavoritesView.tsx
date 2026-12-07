@@ -69,6 +69,7 @@ export function FavoritesView() {
 
       <SongTable
         songs={songs}
+        selectionScopeKey="favorites"
         onPlay={(song) => {
           const queue = songs.map((s) => s.extra)
           const index = songs.findIndex((s) => s.id === song.id)
@@ -77,6 +78,10 @@ export function FavoritesView() {
         onAddToPlaylist={(song) => setAddTarget(song)}
         onRemove={(song) => toggleLikeGuarded(auth, library, song)}
         removeLabel="取消喜欢"
+        onBatchRemove={(list) =>
+          void library.removeSongsFromLiked(new Set(list.map((s) => s.id)))
+        }
+        batchRemoveLabel="取消喜欢"
         emptyText="还没有喜欢的歌曲 —— 在任意歌曲上点 ♥ 即可收藏"
       />
 

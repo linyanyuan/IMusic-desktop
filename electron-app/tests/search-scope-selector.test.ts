@@ -1,8 +1,8 @@
 // 音源范围选择器（src/components/SearchScopeSelector.tsx）的回归测试 —— 纯逻辑 + 契约，不渲染 DOM。
 //
 // 锚点：
-//   - 四项名称/顺序/hint 固定（全部音源 / 元数据歌曲 / B站歌单 / ChKSz），key 与
-//     MusicSearchScope 一一对应；「B站歌单」有意偏离 Dart：同时收 B站单曲与歌单，hint 必须体现；
+//   - 四项精简聚合选项按 2 组排列（主推荐 'auto'：全源聚合；二级 'specific'：B站歌单 /
+//     ChKSz 网易云 / ChKSz QQ音乐），key 与 MusicSearchScope 一一对应且不重复；
 //   - planScopeChange：重选当前范围返回 null（不重复请求）；未提交输入非空时用它做关键词并
 //     标记 usesUnsubmittedInput（调用方须 route.replaceSearchSeed，且不写最近搜索），否则回退
 //     已提交关键词；两者皆空 → query ''（store 对空关键词只更新 scope 不发请求，见 search-state 测试）；
@@ -27,23 +27,32 @@ const closed = { open: false, activeIndex: 0 }
 const opened = (activeIndex: number) => ({ open: true, activeIndex })
 const LAST = SCOPE_OPTIONS.length - 1
 
-test('SCOPE_OPTIONS：四项固定名称与顺序，hint 齐全，key 与 MusicSearchScope 一一对应且不重复', () => {
+test('SCOPE_OPTIONS：四项精简聚合选项与分组固定，hint 齐全，key 与 MusicSearchScope 一一对应且不重复', () => {
   assert.deepEqual(
     SCOPE_OPTIONS.map((o) => o.label),
-    ['全部音源', '元数据歌曲', 'B站歌单', 'ChKSz'],
+    ['全源聚合', 'B站歌单', 'ChKSz 网易云', 'ChKSz QQ音乐'],
   )
   assert.deepEqual(SCOPE_OPTIONS.map((o) => o.key), [
     MusicSearchScope.All,
-    MusicSearchScope.MetadataSongs,
     MusicSearchScope.BilibiliPlaylists,
     MusicSearchScope.ChkszSongs,
+    MusicSearchScope.ChkszQqSongs,
   ])
+  assert.deepEqual(SCOPE_OPTIONS.map((o) => o.group), ['auto', 'specific', 'specific', 'specific'])
   assert.equal(new Set(SCOPE_OPTIONS.map((o) => o.key)).size, 4, 'key 不得重复')
   for (const o of SCOPE_OPTIONS) assert.ok(o.hint.length > 0, `${o.label} 缺 hint`)
 
-  // 「B站歌单」范围有意偏离 Dart：同时收 B站单曲与歌单，hint 必须体现
+  const all = SCOPE_OPTIONS.find((o) => o.key === MusicSearchScope.All)
+  assert.ok(all != null && all.hint.includes('聚合'), '全源聚合 hint 应说明自动聚合')
+
+  // 「B站歌单」范围同时收 B站单曲与歌单，hint 必须体现
   const bili = SCOPE_OPTIONS.find((o) => o.key === MusicSearchScope.BilibiliPlaylists)
   assert.ok(bili != null && bili.hint.includes('单曲'), 'B站歌单 hint 应说明同时包含单曲')
+
+  const chksz163 = SCOPE_OPTIONS.find((o) => o.key === MusicSearchScope.ChkszSongs)
+  const chkszQq = SCOPE_OPTIONS.find((o) => o.key === MusicSearchScope.ChkszQqSongs)
+  assert.ok(chksz163 != null && chksz163.hint.includes('Key'), 'ChKSz 网易云 hint 应说明需配置 Key')
+  assert.ok(chkszQq != null && chkszQq.hint.includes('Key'), 'ChKSz QQ音乐 hint 应说明需配置 Key')
 })
 
 test('planScopeChange：重选当前范围返回 null（不重复请求），即使输入框有新文本', () => {

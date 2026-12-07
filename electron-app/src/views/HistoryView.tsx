@@ -36,6 +36,7 @@ export function HistoryView() {
 
       <SongTable
         songs={songs}
+        selectionScopeKey="history"
         showAlbum={false}
         onPlay={(song) => {
           const queue = songs.map((s) => s.extra)

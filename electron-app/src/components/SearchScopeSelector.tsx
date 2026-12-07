@@ -28,26 +28,49 @@
  */
 
 import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react'
-import { Check, ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { MusicSearchScope, type MusicSearchScope as Scope } from '../services/models'
+
+export type ScopeOptionGroup = 'auto' | 'specific'
 
 export interface ScopeOption {
   key: Scope
   label: string
   hint: string
+  group: ScopeOptionGroup
 }
 
 /**
- * 音源范围 —— 对应 MusicSearchScope；四项名称固定（用户指定），顺序即菜单顺序，
+ * 音源范围 —— 对应 MusicSearchScope，分为 2 组（主推荐「全源聚合」+ 二级「指定音源」），
+ * 仍保持扁平顺序数组以驱动键盘上下循环导航。
  * hint 在菜单项里常显、在触发器上作悬停提示（title）。
- * 「B站歌单」范围按用户要求同时返回 B站歌曲与歌单（有意偏离 Dart，见
- * hybrid.ts searchBilibiliPlaylists）。元组类型即「恰好四项」的契约。
+ * 元组类型即「恰好四项」的契约。
  */
 export const SCOPE_OPTIONS: readonly [ScopeOption, ScopeOption, ScopeOption, ScopeOption] = [
-  { key: MusicSearchScope.All, label: '全部音源', hint: '元数据单曲 + B站单曲 / 歌单 / 合集（综合搜索）' },
-  { key: MusicSearchScope.MetadataSongs, label: '元数据歌曲', hint: '仅元数据音源（GDStudio / Meting），不含 B站' },
-  { key: MusicSearchScope.BilibiliPlaylists, label: 'B站歌单', hint: 'B站歌单 + B站单曲' },
-  { key: MusicSearchScope.ChkszSongs, label: 'ChKSz', hint: 'ChKSz 网易云，仅单曲；需先在设置里填 API Key' },
+  {
+    key: MusicSearchScope.All,
+    label: '全源聚合',
+    hint: '自动聚合网易云、腾讯/酷狗与 B 站，按需补全',
+    group: 'auto',
+  },
+  {
+    key: MusicSearchScope.BilibiliPlaylists,
+    label: 'B站歌单',
+    hint: 'B站单曲与歌单（含合集）',
+    group: 'specific',
+  },
+  {
+    key: MusicSearchScope.ChkszSongs,
+    label: 'ChKSz 网易云',
+    hint: '直链网易云曲库（需配置 Key）',
+    group: 'specific',
+  },
+  {
+    key: MusicSearchScope.ChkszQqSongs,
+    label: 'ChKSz QQ音乐',
+    hint: '直链 QQ 音乐曲库（需配置 Key）',
+    group: 'specific',
+  },
 ]
 
 export interface ScopeChangePlan {
@@ -191,6 +214,7 @@ export function SearchScopeSelector({ scope, onSelect }: SearchScopeSelectorProp
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   const current = SCOPE_OPTIONS.find((o) => o.key === scope) ?? SCOPE_OPTIONS[0]
+  const isSpecific = current.group === 'specific'
 
   const openMenu = () => {
     // 打开时高亮对齐当前范围（aria-checked 与视觉选中一致），焦点随之进入菜单
@@ -257,15 +281,22 @@ export function SearchScopeSelector({ scope, onSelect }: SearchScopeSelectorProp
         aria-label={`音源范围：${current.label}（${current.hint}）`}
         title={current.hint}
         onClick={() => (open ? setOpen(false) : openMenu())}
-        className={`flex items-center gap-1 rounded-md bg-fill px-2 py-1 text-[12px] leading-5 text-primary transition-colors hover:bg-hover ${
-          open ? 'relative z-30' : ''
-        }`}
+        className={`flex items-center gap-1 rounded-md px-2 py-1 text-[12px] leading-5 transition-colors ${
+          isSpecific
+            ? 'bg-accent/10 font-medium text-accent hover:bg-accent/15'
+            : 'bg-fill text-secondary hover:bg-hover hover:text-primary'
+        } ${open ? 'relative z-30' : ''}`}
       >
+        {isSpecific ? (
+          <SlidersHorizontal size={11} strokeWidth={2} className="shrink-0" />
+        ) : (
+          <Sparkles size={11} strokeWidth={1.8} className="shrink-0" />
+        )}
         {current.label}
         <ChevronDown
           size={12}
           strokeWidth={2}
-          className={`text-secondary transition-transform ${open ? 'rotate-180' : ''}`}
+          className={`transition-transform ${isSpecific ? 'text-accent' : 'text-secondary'} ${open ? 'rotate-180' : ''}`}
         />
       </button>
       {open && (
@@ -276,37 +307,47 @@ export function SearchScopeSelector({ scope, onSelect }: SearchScopeSelectorProp
           <div
             role="menu"
             aria-label="音源范围"
-            className="absolute right-0 top-full z-30 mt-2 w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-subtle bg-card py-1 shadow-[0_12px_32px_rgba(0,0,0,0.12)]"
+            className="absolute right-0 top-full z-30 mt-2 w-68 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-subtle bg-card py-1 shadow-[0_12px_32px_rgba(0,0,0,0.12)]"
           >
             {SCOPE_OPTIONS.map((o, i) => {
               const selected = o.key === scope
+              const startsSpecificGroup = i > 0 && o.group === 'specific' && SCOPE_OPTIONS[i - 1].group !== 'specific'
               return (
-                <button
-                  key={o.key}
-                  ref={(el) => {
-                    itemRefs.current[i] = el
-                  }}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  tabIndex={-1}
-                  data-testid={`search-scope-${o.key}`}
-                  title={o.hint}
-                  onClick={() => choose(o.key)}
-                  className="flex w-full items-start gap-2 px-3 py-2 text-left outline-none focus:bg-hover"
-                >
-                  <span className="w-4 shrink-0 pt-0.5">
-                    {selected && <Check size={13} strokeWidth={2.5} className="text-accent" />}
-                  </span>
-                  <span className="min-w-0">
-                    <span
-                      className={`block text-[13px] ${selected ? 'font-medium text-accent' : 'text-primary'}`}
+                <div key={o.key} role="none">
+                  {startsSpecificGroup && (
+                    <div
+                      role="presentation"
+                      className="my-1 border-t border-subtle px-3 pb-1 pt-2 text-[11px] font-medium text-secondary"
                     >
-                      {o.label}
+                      指定音源
+                    </div>
+                  )}
+                  <button
+                    ref={(el) => {
+                      itemRefs.current[i] = el
+                    }}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    tabIndex={-1}
+                    data-testid={`search-scope-${o.key}`}
+                    title={o.hint}
+                    onClick={() => choose(o.key)}
+                    className="flex w-full items-start gap-2 px-3 py-2 text-left outline-none focus:bg-hover"
+                  >
+                    <span className="w-4 shrink-0 pt-0.5">
+                      {selected && <Check size={13} strokeWidth={2.5} className="text-accent" />}
                     </span>
-                    <span className="block text-[11.5px] leading-4 text-secondary">{o.hint}</span>
-                  </span>
-                </button>
+                    <span className="min-w-0">
+                      <span
+                        className={`block text-[13px] ${selected ? 'font-medium text-accent' : 'text-primary'}`}
+                      >
+                        {o.label}
+                      </span>
+                      <span className="block text-[11.5px] leading-4 text-secondary">{o.hint}</span>
+                    </span>
+                  </button>
+                </div>
               )
             })}
           </div>

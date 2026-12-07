@@ -17,6 +17,7 @@ import path from 'node:path'
 import test from 'node:test'
 import vm from 'node:vm'
 import type * as TS from 'typescript'
+import { resolvePrevious, type PlayMode } from '../src/state/playbackQueue'
 
 // 测试先被 esbuild 打成 tests/dist/*.cjs，import.meta.url 不可用，按包根（npm test 的 cwd）定位
 const PACKAGE_ROOT = process.cwd()
@@ -80,6 +81,10 @@ const PREV_SOURCE = readPrevCallbackSource()
 interface RunResult {
   /** stepTo 收到的下标（空数组 = 根本没切歌） */
   steppedTo: number[]
+  /** stepTo 收到的 options（用于验证 shuffle 回溯传 recordHistory: false） */
+  stepOptions: Array<{ recordHistory?: boolean } | undefined>
+  /** 执行后随机历史栈的状态 */
+  shuffleHistory: number[]
   /** 对 audio.currentTime 的写入（旧实现靠把进度置 0 冒充切歌） */
   progressWrites: number[]
 }
@@ -90,8 +95,11 @@ function runPrev(options: {
   currentIndex: number
   currentTime: number
   paused?: boolean
+  playMode?: PlayMode | 0
+  shuffleHistory?: number[]
 }): RunResult {
   const steppedTo: number[] = []
+  const stepOptions: Array<{ recordHistory?: boolean } | undefined> = []
   const progressWrites: number[] = []
   let position = options.currentTime
 
@@ -111,15 +119,21 @@ function runPrev(options: {
     current: {
       queue: options.queue.map((id) => ({ id })),
       currentIndex: options.currentIndex,
-      playMode: 0,
+      playMode: options.playMode ?? 0,
       volume: 1,
     },
+  }
+  const shuffleHistoryRef = {
+    current: [...(options.shuffleHistory ?? [])],
   }
 
   const context = {
     stateRef,
-    stepTo: (index: number) => {
+    shuffleHistoryRef,
+    resolvePrevious,
+    stepTo: (index: number, opts?: { recordHistory?: boolean }) => {
       steppedTo.push(index)
+      stepOptions.push(opts == null ? undefined : { recordHistory: opts.recordHistory })
     },
     // 旧实现（播放超 3s 先回开头）依赖它：给一个语义真实的桩，让红测试失败在断言上，
     // 而不是失败在 ReferenceError 上
@@ -129,7 +143,12 @@ function runPrev(options: {
   const prev = vm.runInNewContext(PREV_SOURCE, context) as () => void
   assert.equal(typeof prev, 'function', '必须能从源码中取到 prev 回调')
   prev()
-  return { steppedTo, progressWrites }
+  return {
+    steppedTo,
+    stepOptions,
+    shuffleHistory: shuffleHistoryRef.current,
+    progressWrites,
+  }
 }
 
 const QUEUE = ['a', 'b', 'c', 'd']
@@ -179,4 +198,67 @@ test('暂停态按上一首同样切歌（不能只把进度拉回 0）', () => 
   })
   assert.deepEqual(steppedTo, [2])
   assert.deepEqual(progressWrites, [])
+})
+
+test('随机模式按上一首从历史栈回溯真正播过的曲目，且不反向压栈', () => {
+  const step1 = runPrev({
+    queue: QUEUE,
+    currentIndex: 2,
+    currentTime: 55,
+    playMode: 'shuffle',
+    shuffleHistory: [0, 3, 1],
+  })
+  assert.deepEqual(step1.steppedTo, [1])
+  assert.deepEqual(step1.stepOptions, [{ recordHistory: false }])
+  assert.deepEqual(step1.shuffleHistory, [0, 3])
+  assert.deepEqual(step1.progressWrites, [])
+
+  // 连续回溯：从 1 再回溯到 3，再回溯到 0
+  const step2 = runPrev({
+    queue: QUEUE,
+    currentIndex: 1,
+    currentTime: 10,
+    playMode: 'shuffle',
+    shuffleHistory: step1.shuffleHistory,
+  })
+  assert.deepEqual(step2.steppedTo, [3])
+  assert.deepEqual(step2.shuffleHistory, [0])
+
+  const step3 = runPrev({
+    queue: QUEUE,
+    currentIndex: 3,
+    currentTime: 10,
+    playMode: 'shuffle',
+    shuffleHistory: step2.shuffleHistory,
+  })
+  assert.deepEqual(step3.steppedTo, [0])
+  assert.deepEqual(step3.shuffleHistory, [])
+})
+
+test('随机模式回溯跳过栈顶失效项（越界 / 等于当前曲）并一并清理', () => {
+  const res = runPrev({
+    queue: QUEUE,
+    currentIndex: 2,
+    currentTime: 30,
+    playMode: 'shuffle',
+    shuffleHistory: [0, 99, 2],
+  })
+  assert.deepEqual(res.steppedTo, [0])
+  assert.deepEqual(res.shuffleHistory, [])
+  assert.deepEqual(res.progressWrites, [])
+})
+
+test('随机模式历史栈为空时退回随机另一首（永不等于当前曲，不改进度）', () => {
+  const res = runPrev({
+    queue: QUEUE,
+    currentIndex: 1,
+    currentTime: 40,
+    playMode: 'shuffle',
+    shuffleHistory: [],
+  })
+  assert.equal(res.steppedTo.length, 1)
+  assert.notEqual(res.steppedTo[0], 1)
+  assert.ok(res.steppedTo[0] >= 0 && res.steppedTo[0] < QUEUE.length)
+  assert.deepEqual(res.stepOptions, [{ recordHistory: false }])
+  assert.deepEqual(res.progressWrites, [])
 })

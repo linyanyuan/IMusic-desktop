@@ -57,6 +57,7 @@ export function Sidebar() {
   const library = useLibrary()
   const auth = useAuth()
   const [query, setQuery] = useState('')
+  const [searchFocused, setSearchFocused] = useState(false)
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -90,12 +91,32 @@ export function Sidebar() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') route.openSearch(query)
+              if (e.key !== 'Enter') return
+              const trimmed = query.trim()
+              if (route.route === DeskRoute.Search) {
+                if (trimmed === '') {
+                  window.dispatchEvent(new CustomEvent('imusic:focus-search'))
+                } else if (trimmed === route.searchSeed.trim()) {
+                  window.dispatchEvent(new CustomEvent('imusic:submit-search', { detail: trimmed }))
+                } else {
+                  route.openSearch(trimmed)
+                }
+              } else {
+                route.openSearch(trimmed)
+              }
             }}
-            onFocus={() => route.openSearch(query)}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
             placeholder="搜索歌曲、歌手、歌单"
-            className="w-full rounded-lg border border-transparent bg-hover py-[7px] pl-8 pr-7 text-[13px] text-primary outline-none transition-colors placeholder:text-secondary focus:border-accent/30 focus:bg-card"
+            className={`w-full rounded-lg border border-transparent bg-hover py-[7px] pl-8 text-[13px] text-primary outline-none transition-colors placeholder:text-secondary focus:border-accent/30 focus:bg-card ${
+              query === '' && !searchFocused ? 'pr-14' : 'pr-7'
+            }`}
           />
+          {query === '' && !searchFocused && (
+            <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border border-subtle bg-card/80 px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-secondary">
+              Ctrl K
+            </kbd>
+          )}
           {query !== '' && (
             <button
               type="button"

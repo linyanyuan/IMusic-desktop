@@ -23,7 +23,7 @@ import { useSyncExternalStore } from 'react'
 import { ChkszApiKeyMissingError } from '../services/chksz'
 import { MusicSearchScope, type MusicSearchScope as Scope, type Song } from '../services/models'
 
-export type SearchTabId = 'song' | 'playlist'
+export type SearchTabId = 'all' | 'song' | 'playlist'
 
 export interface SearchState {
   query: string
@@ -43,7 +43,8 @@ export type SearchRunner = (query: string, page: number, scope: Scope) => Promis
 const INITIAL_STATE: SearchState = {
   query: '',
   scope: MusicSearchScope.All,
-  tab: 'song',
+  // 默认落在「全部」最佳结果页（全源聚合下展示 歌手 → 精选歌曲 → 精选歌单）
+  tab: 'all',
   results: [],
   page: 1,
   error: null,
@@ -88,6 +89,26 @@ export function useSearchState(): SearchState {
 export function setSearchTab(tab: SearchTabId): void {
   if (state.tab === tab) return
   publish({ ...state, tab })
+}
+
+/**
+ * 按当前结果 Tab 与用户选择的音源范围，计算实际下发给搜索接口的 scope：
+ * - 当 `selectedScope === MusicSearchScope.All`（默认全源聚合）时：
+ *   - `'all'` → `MusicSearchScope.All`（歌手 → 精选歌曲 → 精选歌单）
+ *   - `'song'` → `MusicSearchScope.MetadataSongs`（聚合三源单曲）
+ *   - `'playlist'` → `MusicSearchScope.BilibiliPlaylists`（歌单 + 网易云歌单兜底）
+ * - 当用户主动指定了具体音源（非 `All`）时，保持用户指定的 `selectedScope`。
+ */
+export function effectiveSearchScope(tab: SearchTabId, selectedScope: Scope): Scope {
+  if (selectedScope !== MusicSearchScope.All) return selectedScope
+  switch (tab) {
+    case 'song':
+      return MusicSearchScope.MetadataSongs
+    case 'playlist':
+      return MusicSearchScope.BilibiliPlaylists
+    case 'all':
+      return MusicSearchScope.All
+  }
 }
 
 /**
