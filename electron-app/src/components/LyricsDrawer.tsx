@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useMemo, useRef, type ReactNode } from 'react'
-import { X } from 'lucide-react'
+import { Loader2, RefreshCw, X } from 'lucide-react'
 import { usePlayer, usePlayerTime } from '../contexts/PlayerContext'
 import { useSettings } from '../state/hooks'
 import { activeLyricIndex, parseLyrics, plainLyricLines } from '../state/lyrics'
@@ -38,10 +38,58 @@ export function LyricsDrawer({ onClose }: { onClose: () => void }) {
   const accent = argbToCss(snapshot.lyricsColorValue)
   const fontSize = snapshot.lyricsFontSize
 
+  const hasLyrics = player.lyrics.trim() !== ''
+
   // 用 if/else 先选分支，避免 JSX 里的嵌套三元（项目约定禁用）
   let body: ReactNode
-  if (player.lyrics.trim() === '') {
+  if (song == null) {
     body = <p className="text-[13px] text-secondary">暂无歌词</p>
+  } else if (player.lyricsStatus === 'loading' && !hasLyrics) {
+    body = (
+      <div
+        data-testid="lyrics-loading"
+        className="flex flex-col items-center justify-center gap-2.5 py-20 text-secondary"
+      >
+        <Loader2 size={20} strokeWidth={1.75} className="animate-spin text-secondary/80" />
+        <p className="text-[13px]">正在匹配歌词…</p>
+      </div>
+    )
+  } else if (player.lyricsStatus === 'timeout' && !hasLyrics) {
+    body = (
+      <div
+        data-testid="lyrics-timeout"
+        className="flex flex-col items-center justify-center gap-3 py-20 text-center"
+      >
+        <p className="text-[13px] text-secondary">歌词加载超时</p>
+        <button
+          type="button"
+          data-testid="lyrics-retry-btn"
+          onClick={player.retryLyrics}
+          className="inline-flex items-center gap-1.5 rounded-full bg-fill px-3.5 py-1.5 text-[12px] text-primary transition-colors hover:bg-hover"
+        >
+          <RefreshCw size={13} strokeWidth={1.75} />
+          重试
+        </button>
+      </div>
+    )
+  } else if (!hasLyrics) {
+    body = (
+      <div
+        data-testid="lyrics-empty"
+        className="flex flex-col items-center justify-center gap-3 py-20 text-center"
+      >
+        <p className="text-[13px] text-secondary">{player.lyricsNote || '暂无歌词'}</p>
+        <button
+          type="button"
+          data-testid="lyrics-retry-btn"
+          onClick={player.retryLyrics}
+          className="inline-flex items-center gap-1.5 rounded-full bg-fill px-3.5 py-1.5 text-[12px] text-primary transition-colors hover:bg-hover"
+        >
+          <RefreshCw size={13} strokeWidth={1.75} />
+          重新匹配
+        </button>
+      </div>
+    )
   } else if (lines.length > 0) {
     body = (
       <div className="flex flex-col gap-1 pb-24 pt-24">
@@ -81,7 +129,18 @@ export function LyricsDrawer({ onClose }: { onClose: () => void }) {
     <>
       <div className="flex items-center justify-between border-b border-subtle/70 px-5 py-3">
         <div className="min-w-0">
-          <h3 className="text-[14px] font-semibold text-primary">歌词</h3>
+          <div className="flex items-center gap-2">
+            <h3 className="text-[14px] font-semibold text-primary">歌词</h3>
+            {player.lyricsStatus === 'loaded' && player.lyricsEstimated && (
+              <span
+                data-testid="lyrics-estimated-badge"
+                title={player.lyricsNote || '歌词时间轴为估算值，可能与音频略有偏差'}
+                className="shrink-0 rounded-full bg-fill px-2 py-0.5 text-[10.5px] font-normal text-secondary"
+              >
+                估算时间轴
+              </span>
+            )}
+          </div>
           {song != null && (
             <p className="truncate text-[11.5px] text-secondary">
               {song.title} · {song.artist}

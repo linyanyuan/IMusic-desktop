@@ -69,6 +69,24 @@ export function songCopyWith(song: Song, patch: Partial<Song>): Song {
   return { ...song, ...patch, extra: patch.extra ?? song.extra }
 }
 
+/**
+ * 运行时判断一个对象是不是已经归一化的 Song（而不是原始 RawSong）。
+ * 依据：Song 必有 `resultType` 与 `extra` 两个字段，且 `extra` 是非数组对象。
+ */
+export function isSong(value: unknown): value is Song {
+  if (value == null || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record['resultType'] === 'string' &&
+    record['extra'] != null &&
+    typeof record['extra'] === 'object' &&
+    !Array.isArray(record['extra'])
+  )
+}
+
+/** 下载音质档位（从高到低依次降级，供下载与直链取链共用） */
+export type DownloadQuality = 'lossless' | 'high' | 'standard'
+
 /** 自建歌单（含服务端同步字段） */
 export interface UserPlaylist {
   id: string
@@ -101,6 +119,21 @@ export function playbackUrl(
   }
 }
 
+/** 歌词结果 —— 普通 provider 只回字符串，B 站等需要区分「估算/精确」的链路回这个结构 */
+export interface LyricsResult {
+  /** LRC 或纯文本；'' 表示暂无歌词 */
+  lyrics: string
+  /** 时间轴为歌曲时长累计估算，或沿用尚未与视频校准的来源 LRC 时间戳 */
+  estimated?: boolean
+  /** UI 展示用的来源/状态说明（如「章节时间轴」「网易云匹配」） */
+  note?: string
+  /**
+   * 仅精确结果提供的曲库回写字段（算法版本、bvid/cid/page 等）。
+   * 估算/部分/空结果必须为空 —— 否则会把不可信歌词永久写进曲库。
+   */
+  cache?: Record<string, unknown>
+}
+
 export interface PlaybackPage {
   songs: Song[]
   hasMore: boolean
@@ -127,7 +160,12 @@ export const MusicSearchScope = {
   All: 'all',
   MetadataSongs: 'metadataSongs',
   BilibiliPlaylists: 'bilibiliPlaylists',
+  /** ChKSz 默认搜索源：网易云 */
   ChkszSongs: 'chkszSongs',
+  /** ChKSz QQ 音乐搜索 */
+  ChkszQqSongs: 'chkszQqSongs',
+  /** ChKSz 酷狗音乐搜索 */
+  ChkszKugouSongs: 'chkszKugouSongs',
 } as const
 export type MusicSearchScope =
   (typeof MusicSearchScope)[keyof typeof MusicSearchScope]

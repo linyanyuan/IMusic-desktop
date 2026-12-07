@@ -41,11 +41,49 @@ const SONG_DETAIL_BATCH_SIZE = 200
 const MAX_PLAYLIST_SONGS = 300
 /** 分类「热门单曲」目标首数 */
 const CATEGORY_SONGS_TARGET = 30
-/** 分类「热门单曲」每批取几个歌单做来源 */
+/** 分类「热门单曲」每批默认取几个歌单做来源 */
 const CATEGORY_PLAYLISTS_PER_PAGE = 3
+/** 分类/首页推荐抽样时单个歌单最多补全的曲目数（避免为取 30 首推荐去拉满 300 首详情） */
+const CATEGORY_MAX_TRACKS_PER_PLAYLIST = 20
+
+/** 明确表示「这首歌没有歌词」的占位词，出现在正文行首才算 */
+const LYRIC_PLACEHOLDER_PREFIX =
+  /^(纯音乐|暂无歌词|无歌词|歌词获取失败|该歌曲没有歌词|此歌曲为没有填词的纯音乐)/
+/** 只有这些标签、没有任何正文行的 LRC 视为空歌词（`[ti:歌名]` 不算歌词） */
+const LYRIC_METADATA_LINE = /^\[[a-zA-Z#]+:[^\]]*\]$/
+/** 时间戳标签（`[00:01.00]`）—— 判占位前先去掉 */
+const LYRIC_TIMESTAMP_TAG = /\[[^\]]*\]/g
+/** 署名行：`作词 : X` / `作曲：X` / `Composer: X` */
+const LYRIC_CREDIT_LINE =
+  /^(作词|作曲|编曲|填词|词曲|词|曲|演唱者?|OP|SP|制作人|监制|混音|录音|母带|出品|发行|和声|吉他|贝斯|鼓|弦乐|录音室|作词人|作曲人|composer|lyricist|arranger|producer|mixing|mastering|guitar|bass|drums|vocals?)\s*[:：]/i
+
+function isUsableLyric(raw: string): boolean {
+  const text = raw.trim()
+  if (text === '') return false
+  if (/^(NULL|null|undefined)$/i.test(text)) return false
+
+  const bodies: string[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed === '' || LYRIC_METADATA_LINE.test(trimmed)) continue
+    const body = trimmed.replace(LYRIC_TIMESTAMP_TAG, '').trim()
+    if (body === '' || LYRIC_CREDIT_LINE.test(body)) continue
+    bodies.push(body)
+  }
+  if (bodies.length === 0) return false
+  return bodies.some((body) => !LYRIC_PLACEHOLDER_PREFIX.test(body))
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** 正整数参数归一化：先向下取整再校验 >= 1，避免 0.5 穿透 >0 后取整为 0 */
+function normalizePositiveInt(value: number | undefined, fallback: number, max?: number): number {
+  if (value == null || !Number.isFinite(value)) return fallback
+  const floored = Math.floor(value)
+  if (floored < 1) return fallback
+  return max != null ? Math.min(max, floored) : floored
 }
 
 function asString(value: unknown): string {
@@ -162,11 +200,33 @@ export interface NeteasePublicClientOptions {
   cacheTtlMs?: number
   /** 时间源，便于测试 TTL */
   now?: () => number
+  /** 请求代理前缀（可选；留空则直连 music.163.com） */
+  proxyPrefix?: string
 }
 
 export interface CategoryPlaylistOptions {
   limit?: number
   offset?: number
+  /** 跳过内存缓存读、强制重新请求（用于「换一批 / 刷新」拿新样本） */
+  fresh?: boolean
+}
+
+/** 单次请求的可选项 —— 主要给歌词调用收紧超时与透传取消信号 */
+export interface NeteaseRequestOptions {
+  /** 本次请求的整体超时（ms）；不传则用客户端构造时的 `timeoutMs` */
+  timeoutMs?: number
+  /** 外部取消；abort 后请求立即结束并抛 AbortError */
+  signal?: AbortSignal
+}
+
+/** `getCategorySongs` 的可选项 */
+export interface CategorySongOptions {
+  /** 跳过内存缓存读（透传给内部的 `getCategoryPlaylists`） */
+  fresh?: boolean
+  /** 本批取几个歌单作为单曲来源；默认 3 */
+  playlistsPerPage?: number
+  /** 单个歌单最多解析/补全多少首；默认 20，不影响完整歌单详情缓存 */
+  maxTracksPerPlaylist?: number
 }
 
 export class NeteasePublicClient {
@@ -176,15 +236,18 @@ export class NeteasePublicClient {
   private readonly timeoutMs: number
   private readonly cacheTtlMs: number
   private readonly now: () => number
+  /** 代理前缀；空串表示直连 music.163.com */
+  private readonly proxyPrefix: string
 
   /** 分类歌单列表 & 歌单详情的内存缓存（TTL 见 cacheTtlMs） */
   private readonly cache = new Map<string, { at: number; value: unknown }>()
 
   constructor(opts: NeteasePublicClientOptions = {}) {
-    this.fetchImpl = opts.fetchImpl ?? ((...args) => fetch(...args))
+    this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init))
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
     this.cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS
     this.now = opts.now ?? (() => Date.now())
+    this.proxyPrefix = (opts.proxyPrefix ?? '').trim().replace(/\/+$/, '')
   }
 
   static buildPlaylistId(rawId: string | number): string {
@@ -207,14 +270,22 @@ export class NeteasePublicClient {
     const name = asString(raw['name']).trim()
     if (mediaId === '' || name === '') return null
 
-    const album = isRecord(raw['al']) ? asString(raw['al']['name']) : ''
-    const picUrl = isRecord(raw['al'])
-      ? normalizeNeteaseCover(httpToHttps(asString(raw['al']['picUrl'])))
+    const albumRaw = raw['al'] ?? raw['album']
+    const album = isRecord(albumRaw) ? asString(albumRaw['name']) : ''
+    const picUrl = isRecord(albumRaw)
+      ? normalizeNeteaseCover(httpToHttps(asString(albumRaw['picUrl'])))
       : ''
-    const artist = artistText(raw['ar'])
+    const artist = artistText(raw['ar'] ?? raw['artists'])
     const durationValue = raw['dt'] ?? raw['duration']
     const duration = Number(durationValue)
     const id = GdStudioMusicClient.buildSongId({ source: 'netease', mediaId })
+    const lyricId = asString(raw['lyric_id']).trim() || mediaId
+    const rawFee = raw['fee']
+    const parsedFee = typeof rawFee === 'number' ? rawFee : Number(rawFee)
+    const neteaseFee =
+      rawFee != null && rawFee !== '' && Number.isFinite(parsedFee) && parsedFee >= 0
+        ? Math.floor(parsedFee)
+        : undefined
 
     return {
       id,
@@ -228,7 +299,8 @@ export class NeteasePublicClient {
       playbackSource: 'netease',
       gdstudioSource: 'netease',
       url_id: mediaId,
-      lyric_id: mediaId,
+      lyric_id: lyricId,
+      ...(neteaseFee !== undefined ? { neteaseFee } : {}),
       ...(picUrl !== '' ? { pic_id: picUrl, coverUrl: picUrl } : {}),
       ...(Number.isFinite(duration) && duration > 0 ? { duration } : {}),
       // 网易云走 GDStudio 的 netease 源直链（无需自定义 header），优先流播
@@ -272,7 +344,7 @@ export class NeteasePublicClient {
     const offset = Math.max(0, Math.floor(opts.offset ?? 0))
     const cacheKey = `list:${category}:${limit}:${offset}`
 
-    const cached = this.readCache<RawSong[]>(cacheKey)
+    const cached = opts.fresh === true ? null : this.readCache<RawSong[]>(cacheKey)
     if (cached != null) return cached
 
     const url = `${API_BASE}/api/playlist/list?cat=${encodeURIComponent(
@@ -287,6 +359,100 @@ export class NeteasePublicClient {
 
     // 空结果不缓存：上游偶发限流会回 200 + 空列表，把空数组写进 30 分钟缓存会让
     // 首页热门歌单 / 分类页在这段时间里一直显示空态（my-music-new 移动端同口径）。
+    if (mapped.length > 0) this.writeCache(cacheKey, mapped)
+    return mapped
+  }
+
+  /**
+   * 搜索单曲（公开接口，免鉴权）。
+   * `/api/search/get?type=1` 网页版单曲搜索，主要用于歌词兜底与轻量单曲检索。
+   */
+  async searchSongs(query: string, page = 1, limit = 10): Promise<RawSong[]> {
+    const keywords = query.trim()
+    if (keywords === '') return []
+    const safePage = Math.max(1, Math.floor(page))
+    const safeLimit = Math.max(1, Math.floor(limit))
+    const cacheKey = `search-song:${keywords}:${safePage}:${safeLimit}`
+
+    const cached = this.readCache<RawSong[]>(cacheKey)
+    if (cached != null) return cached
+
+    const offset = (safePage - 1) * safeLimit
+    const url = `${API_BASE}/api/search/get?s=${encodeURIComponent(
+      keywords,
+    )}&type=1&limit=${safeLimit}&offset=${offset}`
+    const json = await this.fetchJson(url)
+    const result = isRecord(json['result']) ? json['result'] : null
+    const rows = result != null && Array.isArray(result['songs']) ? result['songs'] : []
+    const mapped = rows
+      .filter(isRecord)
+      .map((row) => NeteasePublicClient.mapSong(row))
+      .filter((row): row is RawSong => row != null)
+
+    if (mapped.length > 0) this.writeCache(cacheKey, mapped)
+    return mapped
+  }
+
+  /**
+   * 聚合主搜索用的网易云单曲接口（`/api/cloudsearch/pc?type=1`，免鉴权）。
+   *
+   * 相比 `/api/search/get`，`cloudsearch/pc` 返回完整的 `ar`/`al.picUrl`/`fee`：
+   * - 直接带出高清封面（经 `normalizeNeteaseCover` 归一）；
+   * - 带出真实 `fee` 字段映射到 `neteaseFee`，供播放层按免费/VIP 精确分流；
+   * - 产出标准 `gdstudio:netease:<id>`，与既有收藏/歌单/歌词/缓存完全兼容。
+   */
+  async searchCloudSongs(query: string, page = 1, limit = 20): Promise<RawSong[]> {
+    const keywords = query.trim()
+    if (keywords === '') return []
+    const safePage = Math.max(1, Math.floor(page))
+    const safeLimit = Math.max(1, Math.floor(limit))
+    const cacheKey = `cloudsearch-song:${keywords}:${safePage}:${safeLimit}`
+
+    const cached = this.readCache<RawSong[]>(cacheKey)
+    if (cached != null) return cached
+
+    const offset = (safePage - 1) * safeLimit
+    const url = `${API_BASE}/api/cloudsearch/pc?s=${encodeURIComponent(
+      keywords,
+    )}&type=1&limit=${safeLimit}&offset=${offset}`
+    const json = await this.fetchJson(url)
+    const result = isRecord(json['result']) ? json['result'] : null
+    const rows = result != null && Array.isArray(result['songs']) ? result['songs'] : []
+    const mapped = rows
+      .filter(isRecord)
+      .map((row) => NeteasePublicClient.mapSong(row))
+      .filter((row): row is RawSong => row != null)
+
+    if (mapped.length > 0) this.writeCache(cacheKey, mapped)
+    return mapped
+  }
+
+  /**
+   * 搜索歌单（公开接口，免鉴权）：`/api/search/get?type=1000`。
+   * 返回结构与分类歌单一致，复用 `mapPlaylistRow`，产出 `netease-playlist:` 前缀 id。
+   */
+  async searchPlaylists(query: string, page = 1, limit = 20): Promise<RawSong[]> {
+    const keywords = query.trim()
+    if (keywords === '') return []
+    const safePage = Math.max(1, Math.floor(page))
+    const safeLimit = Math.max(1, Math.floor(limit))
+    const cacheKey = `search-playlist:${keywords}:${safePage}:${safeLimit}`
+
+    const cached = this.readCache<RawSong[]>(cacheKey)
+    if (cached != null) return cached
+
+    const offset = (safePage - 1) * safeLimit
+    const url = `${API_BASE}/api/search/get?s=${encodeURIComponent(
+      keywords,
+    )}&type=1000&limit=${safeLimit}&offset=${offset}`
+    const json = await this.fetchJson(url)
+    const result = isRecord(json['result']) ? json['result'] : null
+    const rows = result != null && Array.isArray(result['playlists']) ? result['playlists'] : []
+    const mapped = rows
+      .filter(isRecord)
+      .map((row) => NeteasePublicClient.mapPlaylistRow(row))
+      .filter((row): row is RawSong => row != null)
+
     if (mapped.length > 0) this.writeCache(cacheKey, mapped)
     return mapped
   }
@@ -309,24 +475,39 @@ export class NeteasePublicClient {
   }
 
   /**
-   * 分类「热门单曲」：取该分类第 page 批热门歌单（每批 3 个）→ 拉详情 →
+   * 分类「热门单曲」：取该分类第 page 批热门歌单（默认每批 3 个）→ 轻量抽样详情 →
    * 轮询交错合并、按 id 与「标题+歌手」去重，返回最多 30 首。
    */
-  async getCategorySongs(cat: string, page = 1): Promise<RawSong[]> {
+  async getCategorySongs(
+    cat: string,
+    page = 1,
+    opts: CategorySongOptions = {},
+  ): Promise<RawSong[]> {
     const category = cat.trim()
     if (category === '') return []
     const safePage = Math.max(1, Math.floor(page))
-    const offset = (safePage - 1) * CATEGORY_PLAYLISTS_PER_PAGE
+    const perPage = normalizePositiveInt(
+      opts.playlistsPerPage,
+      CATEGORY_PLAYLISTS_PER_PAGE,
+      CATEGORY_PLAYLISTS_PER_PAGE * 2,
+    )
+    const maxTracks = normalizePositiveInt(
+      opts.maxTracksPerPlaylist,
+      CATEGORY_MAX_TRACKS_PER_PLAYLIST,
+      MAX_PLAYLIST_SONGS,
+    )
+    const offset = (safePage - 1) * perPage
 
     const playlists = await this.getCategoryPlaylists(category, {
-      limit: CATEGORY_PLAYLISTS_PER_PAGE,
+      limit: perPage,
       offset,
+      ...(opts.fresh === true ? { fresh: true } : {}),
     })
     if (playlists.length === 0) return []
 
     const details = await Promise.all(
       playlists.map((playlist) =>
-        this.getPlaylist(asString(playlist['id'])).catch(() => null),
+        this.getPlaylistSample(asString(playlist['id']), maxTracks).catch(() => null),
       ),
     )
     const lists = details
@@ -337,9 +518,45 @@ export class NeteasePublicClient {
     return lightShuffle(interleaveSongs(lists, CATEGORY_SONGS_TARGET))
   }
 
+  /**
+   * 轻量歌单抽样（供分类/首页推荐）：若已有完整详情缓存直接复用前 maxTracks 首；
+   * 否则单歌单只维护一份按最大已取上限缓存的 `sample:<rawId>`，请求更小上限时直接切片，
+   * 不重复请求也不污染完整 `detail:<id>` 缓存。
+   */
+  private async getPlaylistSample(id: string, maxTracks: number): Promise<RawSong> {
+    const rawId = NeteasePublicClient.rawPlaylistId(id)
+    if (rawId === '') throw new Error(`非法网易云歌单 id: ${id}`)
+
+    const safeCap = normalizePositiveInt(
+      maxTracks,
+      CATEGORY_MAX_TRACKS_PER_PLAYLIST,
+      MAX_PLAYLIST_SONGS,
+    )
+    const fullCached = this.readCache<RawSong>(`detail:${rawId}`)
+    if (fullCached != null && Array.isArray(fullCached['songs'])) {
+      return { ...fullCached, songs: (fullCached['songs'] as RawSong[]).slice(0, safeCap) }
+    }
+
+    const sampleKey = `sample:${rawId}`
+    const sampleCached = this.readCache<{ cap: number; detail: RawSong }>(sampleKey)
+    if (sampleCached != null && sampleCached.cap >= safeCap) {
+      const cachedSongs = Array.isArray(sampleCached.detail['songs'])
+        ? (sampleCached.detail['songs'] as RawSong[])
+        : []
+      return { ...sampleCached.detail, songs: cachedSongs.slice(0, safeCap) }
+    }
+
+    const detail = await this.loadPlaylistDetail(rawId, safeCap)
+    this.writeCache(sampleKey, { cap: safeCap, detail })
+    return detail
+  }
+
   // ---------- 内部实现 ----------
 
-  private async loadPlaylistDetail(rawId: string): Promise<RawSong> {
+  private async loadPlaylistDetail(
+    rawId: string,
+    maxTracks: number = MAX_PLAYLIST_SONGS,
+  ): Promise<RawSong> {
     const json = await this.fetchJson(
       `${API_BASE}/api/v6/playlist/detail?id=${encodeURIComponent(rawId)}&n=1000`,
     )
@@ -361,10 +578,8 @@ export class NeteasePublicClient {
     const orderedIds = trackIds
       .map((entry) => asString(entry['id']).trim())
       .filter((entry) => entry !== '')
-    const ids = (orderedIds.length > 0 ? orderedIds : [...byId.keys()]).slice(
-      0,
-      MAX_PLAYLIST_SONGS,
-    )
+    const cap = Math.max(1, Math.min(MAX_PLAYLIST_SONGS, Math.floor(maxTracks)))
+    const ids = (orderedIds.length > 0 ? orderedIds : [...byId.keys()]).slice(0, cap)
 
     // 未登录时 detail 只给前 10 首 tracks，其余按 trackIds 顺序分批补全
     const missing = ids.filter((songId) => !byId.has(songId))
@@ -428,20 +643,77 @@ export class NeteasePublicClient {
     return songs.filter(isRecord)
   }
 
-  private async fetchJson(url: string): Promise<Record<string, unknown>> {
+  /**
+   * 单曲详情（封面 / 标题 / 时长）。
+   * 失败抛错，由调用方降级。
+   */
+  async getSongDetail(mediaId: string): Promise<RawSong> {
+    const id = mediaId.trim()
+    if (id === '') throw new Error('缺少网易云歌曲 id')
+    const rows = await this.fetchSongDetails([id])
+    const row = rows[0]
+    if (row == null) throw new Error(`网易云歌曲不存在: ${id}`)
+    const mapped = NeteasePublicClient.mapSong(row)
+    if (mapped == null) throw new Error(`网易云歌曲无法解析: ${id}`)
+    return mapped
+  }
+
+  /**
+   * 按网易云歌曲 id 取歌词（免鉴权 web api）。
+   *
+   * 上游明确回答「没有歌词」（`nolyric` / `uncollected` / 空 LRC）时返回 `''`；
+   * 网络/HTTP 失败、以及 HTTP 200 但业务 `code` 非 200 一律抛错，由调用方降级。
+   */
+  async getLyric(mediaId: string, options: NeteaseRequestOptions = {}): Promise<string> {
+    const id = mediaId.trim()
+    if (id === '') throw new Error('缺少网易云歌曲 id')
+    const params = new URLSearchParams({ id, lv: '-1', kv: '-1', tv: '-1' })
+    const json = await this.fetchJson(`${API_BASE}/api/song/lyric?${params.toString()}`, options)
+    const code = json['code']
+    if (code != null && String(code) !== '200') {
+      throw new Error(`网易云歌词接口业务失败: code=${String(code)}`)
+    }
+    if (json['nolyric'] === true || json['uncollected'] === true) return ''
+    for (const key of ['lrc', 'tlyric'] as const) {
+      const section = json[key]
+      if (!isRecord(section)) continue
+      const lyric = asString(section['lyric'])
+      if (isUsableLyric(lyric)) return lyric.trim()
+    }
+    return ''
+  }
+
+  private async fetchJson(
+    url: string,
+    options: NeteaseRequestOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const target =
+      this.proxyPrefix === ''
+        ? url
+        : `${this.proxyPrefix}${url.replace(/^https:\/\/music\.163\.com/, '')}`
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? this.timeoutMs)
+    const forwardAbort = () => controller.abort()
+    if (options.signal != null) {
+      if (options.signal.aborted) controller.abort()
+      else options.signal.addEventListener('abort', forwardAbort, { once: true })
+    }
     try {
-      const response = await this.fetchImpl(url, {
+      const response = await this.fetchImpl(target, {
         headers: DEFAULT_HEADERS,
         signal: controller.signal,
       })
-      if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`)
+      if (!response.ok) throw new Error(`HTTP ${response.status} for ${target}`)
       const json: unknown = await response.json()
-      if (!isRecord(json)) throw new Error(`网易云接口返回非对象: ${url}`)
+      if (!isRecord(json)) throw new Error(`网易云接口返回非对象: ${target}`)
       return json
+    } catch (error) {
+      const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+      console.log(`[Netease] 请求失败 ${target} → ${reason}`)
+      throw error
     } finally {
       clearTimeout(timer)
+      options.signal?.removeEventListener('abort', forwardAbort)
     }
   }
 

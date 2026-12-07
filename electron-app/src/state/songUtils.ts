@@ -13,6 +13,19 @@ export function toSongs(list: Array<RawSong | Song>): Song[] {
   return list.map(toSong)
 }
 
+/** 按规范化后的 song.id 去重并丢弃空 ID 条目，保留首次出现的顺序 */
+export function dedupeSongsById(songs: readonly Song[]): Song[] {
+  const seen = new Set<string>()
+  const unique: Song[] = []
+  for (const song of songs) {
+    const id = song.id.trim()
+    if (id === '' || seen.has(id)) continue
+    seen.add(id)
+    unique.push(song)
+  }
+  return unique
+}
+
 /** 时长 → 秒。与 Dart 一致：extra.duration 是**毫秒**（数值/纯数字字符串都按毫秒），
  *  否则解析 "m:ss" 展示字符串。 */
 export function durationSeconds(song: Song): number {

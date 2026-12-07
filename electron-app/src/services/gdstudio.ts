@@ -6,7 +6,7 @@
  */
 
 import type { RawSong } from './musicProvider'
-import type { PlaybackUrl } from './models'
+import type { DownloadQuality, PlaybackUrl } from './models'
 import { playbackUrl } from './models'
 
 const DEFAULT_HEADERS: Record<string, string> = {
@@ -24,15 +24,23 @@ async function fetchJson(
   url: string,
   timeoutMs: number,
   headers: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  // 外部取消（歌词整体预算/胜者已定）要能真正中断在飞请求，而不只是丢结果
+  const forwardAbort = (): void => controller.abort()
+  if (signal != null) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', forwardAbort, { once: true })
+  }
   try {
     const res = await fetch(url, { headers, signal: controller.signal })
     if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`)
     return await res.json()
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', forwardAbort)
   }
 }
 
@@ -43,10 +51,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export interface GdStudioMusicClientOptions {
   baseUrl?: string
   sources?: string[]
-  /** 单次源搜索整体超时，默认 8000ms */
+  /** 单次源搜索整体超时，默认 2500ms（健康时 200-700ms，避免挂起拖死搜索首屏） */
   searchTimeoutMs?: number
   /** 每源 count 查询参数，默认 20 */
   countPerSource?: number
+  /** 全部搜索源连续报错（如 HTTP 503）后的短期熔断冷却时长，默认 60000ms */
+  searchFailureCooldownMs?: number
+  /** 触发搜索熔断所需的连续全源失败次数，默认 2 次 */
+  searchFailureThreshold?: number
 }
 
 export class GdStudioMusicClient {
@@ -69,30 +81,64 @@ export class GdStudioMusicClient {
 
   static readonly idPrefix = 'gdstudio:'
 
-  /** 单次 url/bitrate 探测上限，慢的源不能拖死播放 */
-  static readonly urlAttemptTimeoutMs = 5000
+  /**
+   * 单次 url/bitrate 探测上限，慢的源不能拖死播放。
+   * 实测 `types=url` 单次请求常要 2–6 秒，放宽到 7s 避免误杀。
+   */
+  static readonly urlAttemptTimeoutMs = 7000
+
+  /** 取链总预算（播放竞速，毫秒） */
+  static readonly streamUrlBudgetMs = 8000
+
+  /** 下载按档降级总预算（毫秒） */
+  static readonly downloadUrlBudgetMs = 16000
+
+  /** 下载各音质档位对应的码率尝试顺序 */
+  static readonly downloadRateLadders: Record<DownloadQuality, readonly number[]> = {
+    lossless: [999, 320, 192, 128],
+    high: [320, 192, 128],
+    standard: [128, 192],
+  }
 
   /** Dio receiveTimeout 的等价物（普通请求整体超时） */
   static readonly defaultRequestTimeoutMs = 12000
+
+  /** 搜索源持续 5xx / 网络失败后的短期熔断时长（毫秒），避免每次搜索重复撞墙 */
+  static readonly defaultSearchFailureCooldownMs = 60_000
+
+  /** 连续全源失败达到该次数才进入熔断，避免偶发抖动误伤 */
+  static readonly defaultSearchFailureThreshold = 2
 
   private readonly baseUrl: string
   private readonly sources: string[]
   private readonly searchTimeoutMs: number
   private readonly countPerSource: number
+  private readonly searchFailureCooldownMs: number
+  private readonly searchFailureThreshold: number
 
   /** 同一 query 多页搜索的粘性源 */
   private stickySource: string | null = null
   private stickyQuery: string | null = null
+  /** 搜索连续失败计数、短期熔断截止时间与最近一次错误（熔断期上抛，避免掩盖全源故障） */
+  private searchFailureStreak = 0
+  private searchCooldownUntil = 0
+  private lastSearchError: unknown = null
 
   constructor(opts: GdStudioMusicClientOptions = {}) {
     this.baseUrl = opts.baseUrl ?? GdStudioMusicClient.defaultBaseUrl
     this.sources = opts.sources ?? [...GdStudioMusicClient.defaultSources]
-    this.searchTimeoutMs = opts.searchTimeoutMs ?? 8000
+    this.searchTimeoutMs = opts.searchTimeoutMs ?? 2500
     this.countPerSource = opts.countPerSource ?? GdStudioMusicClient.defaultCountPerSource
+    this.searchFailureCooldownMs =
+      opts.searchFailureCooldownMs ?? GdStudioMusicClient.defaultSearchFailureCooldownMs
+    this.searchFailureThreshold = Math.max(
+      1,
+      Math.floor(opts.searchFailureThreshold ?? GdStudioMusicClient.defaultSearchFailureThreshold),
+    )
   }
 
-  /** `gdstudio:{source}:{urlId}` → [source, urlId] */
   /**
+   * `gdstudio:{source}:{urlId}` → [source, urlId]
    * 只接受 `gdstudio:{source}:{id}`；早期无 source 的 `gdstudio:{id}` 形态在 Dart 端
    * 同样被拒（两端行为一致，不为兼容旧 id 单方面放宽）。
    */
@@ -112,41 +158,72 @@ export class GdStudioMusicClient {
     return id.startsWith(GdStudioMusicClient.idPrefix)
   }
 
+  private isImmediateOutageError(error: unknown): boolean {
+    if (error instanceof Error) {
+      if (error.name === 'AbortError') return true
+      if (/\bHTTP 5(?:02|03|04)\b/.test(error.message)) return true
+    }
+    return false
+  }
+
+  private recordSearchSuccess(): void {
+    this.searchFailureStreak = 0
+    this.searchCooldownUntil = 0
+    this.lastSearchError = null
+  }
+
+  private recordSearchFailure(error: unknown): void {
+    this.searchFailureStreak += 1
+    this.lastSearchError = error
+    const shouldTrip =
+      this.isImmediateOutageError(error) ||
+      this.searchFailureStreak >= this.searchFailureThreshold
+    if (this.searchFailureCooldownMs > 0 && shouldTrip) {
+      this.searchCooldownUntil = Date.now() + this.searchFailureCooldownMs
+    }
+  }
+
   /**
    * 搜索首选源。
-   *
-   * 2026-10 上游回归：music-api.gdstudio.xyz 只剩 netease 源可用（joox 的
-   * `types=url` 恒返回空地址，kuwo/tencent/kugou/migu/spotify/deezer 一律
-   * HTTP 400 `Value of source is not supported`），所以 defaultSources 已收敛为
-   * `['netease']`；netease 也失败时由 HybridMusicProvider 回退 B 站。
-   *
-   * 不要再照抄 `['joox','kuwo','netease']` 这类旧顺序 —— 那会让搜索结果全是
-   * joox 条目、取链为空，表现为「播控栏有歌名但不出声」。
-   *
    * Page 1+: 逐个源取第一页非空结果；第 2 页起的 load-more 由可分页源承担。
    */
   async searchSongs(query: string, page = 1): Promise<RawSong[]> {
     const q = query.trim()
     if (q === '') return []
+    if (this.searchFailureCooldownMs > 0 && Date.now() < this.searchCooldownUntil) {
+      throw this.lastSearchError instanceof Error
+        ? this.lastSearchError
+        : new Error('GDStudio 搜索暂时不可用（熔断冷却中）')
+    }
     const safePage = page < 1 ? 1 : page
 
     if (safePage <= 1) {
+      let anySucceeded = false
+      let lastError: unknown = null
       for (const source of this.sources) {
         try {
           const rows = await this.searchSource(source, q, 1, this.searchTimeoutMs)
+          anySucceeded = true
+          this.recordSearchSuccess()
           if (rows.length > 0) {
             this.stickySource = source
             this.stickyQuery = q
             return rows
           }
         } catch (e) {
+          lastError = e
           console.log(`[GdStudio] search source=${source} page=1 failed: ${e}`)
         }
+      }
+      if (!anySucceeded && this.sources.length > 0) {
+        this.recordSearchFailure(lastError)
       }
       return []
     }
 
     const pageTarget = this.pageTargetFor(q, safePage)
+    let anySucceeded = false
+    let lastError: unknown = null
     for (const source of pageTarget.sources) {
       try {
         const rows = await this.searchSource(
@@ -155,16 +232,22 @@ export class GdStudioMusicClient {
           pageTarget.sourcePage,
           this.searchTimeoutMs,
         )
+        anySucceeded = true
+        this.recordSearchSuccess()
         if (rows.length > 0) {
           this.stickySource = source
           this.stickyQuery = q
           return rows
         }
       } catch (e) {
+        lastError = e
         console.log(
           `[GdStudio] search source=${source} page=${pageTarget.sourcePage} failed: ${e}`,
         )
       }
+    }
+    if (!anySucceeded && pageTarget.sources.length > 0) {
+      this.recordSearchFailure(lastError)
     }
     return []
   }
@@ -298,11 +381,12 @@ export class GdStudioMusicClient {
     }
   }
 
-  /** 不发 HTTP 的尽力封面（源专属 CDN）。 */
+  /** 不发 HTTP 的尽力封面（源专属 CDN）；http 自动升级为 https。 */
   static coverUrlHint(opts: { source: string; picId: string }): string | null {
     const id = opts.picId.trim()
     if (id === '') return null
-    if (id.startsWith('http://') || id.startsWith('https://')) return id
+    if (id.startsWith('http://')) return `https://${id.slice('http://'.length)}`
+    if (id.startsWith('https://')) return id
 
     switch (opts.source) {
       case 'joox':
@@ -329,24 +413,7 @@ export class GdStudioMusicClient {
     }
     const [source, mediaId] = parsed
 
-    let url: string | null = null
-    // 中等码率优先 —— 常比先探 320 失败再回落更快成功
-    for (const br of [192, 128, 320, 999]) {
-      try {
-        const hit = await this.fetchUrl(
-          source,
-          mediaId,
-          br,
-          GdStudioMusicClient.urlAttemptTimeoutMs,
-        )
-        if (hit != null && hit !== '') {
-          url = hit
-          break
-        }
-      } catch (e) {
-        console.log(`[GdStudio] url br=${br} failed: ${e}`)
-      }
-    }
+    const url = await this.resolveStreamUrl(source, mediaId)
     if (url == null || url === '') {
       throw new Error(`GDStudio 未返回播放地址 (${source}:${mediaId})`)
     }
@@ -359,11 +426,101 @@ export class GdStudioMusicClient {
     return playbackUrl(absolute, { resolvedId: songId })
   }
 
+  /**
+   * 下载专用按最高音质降级取链（按优先级顺序试，避免竞速拿到低码率）。
+   */
+  async getDownloadUrl(songId: string, quality: DownloadQuality): Promise<PlaybackUrl> {
+    const parsed = GdStudioMusicClient.parseSongId(songId)
+    if (parsed == null) {
+      throw new Error(`invalid gdstudio id: ${songId}`)
+    }
+    const [source, mediaId] = parsed
+    const rates = GdStudioMusicClient.downloadRateLadders[quality]
+
+    const deadline = Date.now() + GdStudioMusicClient.downloadUrlBudgetMs
+    for (const br of rates) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      try {
+        const hit = await this.fetchUrl(
+          source,
+          mediaId,
+          br,
+          Math.min(remaining, GdStudioMusicClient.urlAttemptTimeoutMs),
+        )
+        if (hit != null && hit !== '') {
+          const absolute = hit.startsWith('http')
+            ? hit
+            : `https://music.gdstudio.xyz/${hit.replace(/^\//, '')}`
+          return playbackUrl(absolute, { resolvedId: songId })
+        }
+      } catch {
+        /* 单档失败继续降档 */
+      }
+    }
+    throw new Error(`GDStudio 未返回下载地址 (${source}:${mediaId})`)
+  }
+
+  /**
+   * 解析可播放流地址 —— **并行竞速 + 总预算**。
+   * 4 个码率同时发起，谁先返回有效地址用谁，胜出或预算到期后立即中止其余在飞请求。
+   */
+  private async resolveStreamUrl(source: string, mediaId: string): Promise<string | null> {
+    const rates = [192, 128, 320, 999]
+    const controller = new AbortController()
+    const tasks = rates.map((br) =>
+      this.fetchUrl(
+        source,
+        mediaId,
+        br,
+        GdStudioMusicClient.urlAttemptTimeoutMs,
+        controller.signal,
+      ).then((hit) => {
+        if (hit != null && hit !== '') return hit
+        throw new Error(`br=${br} 空地址`)
+      }),
+    )
+
+    // 任何一个成功即 resolve；全部失败 → null
+    const winner = Promise.any(tasks).catch((errors: unknown) => {
+      const reasons =
+        errors instanceof AggregateError
+          ? errors.errors
+          : Array.isArray(errors)
+            ? errors
+            : [errors]
+      console.log(
+        `[GdStudio] 全部码率取链失败 (${source}:${mediaId}): ${reasons
+          .map((e) => (e instanceof Error ? e.message : String(e)))
+          .join(' | ')}`,
+      )
+      return null
+    })
+
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const budget = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        console.log(
+          `[GdStudio] 取链超出预算 ${GdStudioMusicClient.streamUrlBudgetMs}ms (${source}:${mediaId})`,
+        )
+        resolve(null)
+      }, GdStudioMusicClient.streamUrlBudgetMs)
+    })
+
+    try {
+      return await Promise.race([winner, budget])
+    } finally {
+      if (timer != null) clearTimeout(timer)
+      controller.abort()
+    }
+  }
+
   private async fetchUrl(
     source: string,
     mediaId: string,
     br: number,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<string | null> {
     const params = new URLSearchParams({
       types: 'url',
@@ -375,6 +532,7 @@ export class GdStudioMusicClient {
       `${this.baseUrl}?${params.toString()}`,
       timeoutMs,
       DEFAULT_HEADERS,
+      signal,
     )
     if (!isRecord(data)) return null
     const url = data['url']?.toString().trim() ?? ''
@@ -384,7 +542,14 @@ export class GdStudioMusicClient {
     return url
   }
 
-  async getLyric(opts: { source: string; lyricId: string }): Promise<string> {
+  async getLyric(opts: {
+    source: string
+    lyricId: string
+    /** 单次请求超时；不传用客户端默认（歌词链路会传更短的值） */
+    timeoutMs?: number
+    /** 取消信号：预算到期/已有胜者时中断在飞请求 */
+    signal?: AbortSignal
+  }): Promise<string> {
     const params = new URLSearchParams({
       types: 'lyric',
       source: opts.source,
@@ -392,8 +557,9 @@ export class GdStudioMusicClient {
     })
     const data = await fetchJson(
       `${this.baseUrl}?${params.toString()}`,
-      GdStudioMusicClient.defaultRequestTimeoutMs,
+      opts.timeoutMs ?? GdStudioMusicClient.defaultRequestTimeoutMs,
       DEFAULT_HEADERS,
+      opts.signal,
     )
     if (!isRecord(data)) return ''
     const lyric = data['lyric']?.toString().trim() ?? ''

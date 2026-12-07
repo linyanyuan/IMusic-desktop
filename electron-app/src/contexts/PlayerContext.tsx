@@ -19,8 +19,16 @@ import {
   type ReactNode,
 } from 'react'
 import type { RawSong } from '../services/musicProvider'
-import { PlayMode } from '../services/models'
+import { PlayMode, type LyricsResult, type PlaybackUrl } from '../services/models'
+import { isUsableLyric } from '../services/lyricText'
 import { getServices } from '../services/runtime'
+import {
+  createNextTrackPrefetchCache,
+  queueKey,
+  selectNextTrackToPrefetch,
+  type NextTrackPrefetchCache,
+} from '../state/nextTrackPrefetch'
+import { toSong } from '../state/songUtils'
 
 // ---------------- 断点记忆 ----------------
 
@@ -165,6 +173,160 @@ function waitForMetadata(audio: HTMLAudioElement, timeoutMs: number): Promise<vo
   })
 }
 
+// ---------------- 歌词状态与元数据合并纯函数 ----------------
+
+export type LyricsStatus = 'idle' | 'loading' | 'loaded' | 'empty' | 'timeout'
+
+/** 歌词加载超时（对齐 PC/移动端 15s） */
+export const LYRICS_TIMEOUT_MS = 15_000
+/** 异步封面补全超时（不阻塞播放） */
+const COVER_TIMEOUT_MS = 8_000
+const LYRICS_TIMEOUT_SENTINEL = Symbol('lyrics-timeout')
+
+/**
+ * 允许回写曲库与队列的歌词元数据字段白名单。
+ * 绝不放行 id / title / artist / source / coverUrl 等非白名单键，防止脏 cache 键污染歌曲身份。
+ */
+export const LYRICS_CACHE_KEYS = [
+  'lyricsAlgorithm',
+  'lyricsSource',
+  'lyricsBvid',
+  'lyricsCid',
+  'lyricsPage',
+  'lyricsKind',
+  'lyricsEstimated',
+] as const
+
+export function pickLyricsCacheFields(
+  cache: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const picked: Record<string, unknown> = {}
+  if (cache == null) return picked
+  for (const key of LYRICS_CACHE_KEYS) {
+    if (cache[key] !== undefined) picked[key] = cache[key]
+  }
+  return picked
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value != null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function rawFieldText(song: RawSong, key: string): string {
+  const value = song[key]
+  if (value == null) return ''
+  return String(value).trim()
+}
+
+function normalizeCoverUrl(raw: unknown): string {
+  if (raw == null) return ''
+  const text = String(raw).trim()
+  if (text === '') return ''
+  try {
+    const parsed = new URL(text)
+    if (
+      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+      parsed.hostname === '' ||
+      parsed.username !== '' ||
+      parsed.password !== ''
+    ) {
+      return ''
+    }
+    return text
+  } catch {
+    return ''
+  }
+}
+
+export interface PlaybackMetadataPatch {
+  resolvedId?: string
+  coverUrl?: string
+}
+
+/**
+ * 合并取链/异步详情返回的播放元数据（playbackId / coverUrl）：
+ * - resolvedId 非空时写入 playbackId；
+ * - coverUrl 非空且当前曲缺封面时才写入 coverUrl（绝不用空串或新值覆盖已有封面）；
+ * - 返回合并后的歌曲对象与用于 library.updateStoredSong 的最小补丁（无改动时返回原引用与 null）。
+ */
+export function mergePlaybackMetadata(
+  song: RawSong,
+  meta: PlaybackMetadataPatch,
+): { song: RawSong; storedPatch: Record<string, unknown> | null } {
+  const nextResolvedId = typeof meta.resolvedId === 'string' ? meta.resolvedId.trim() : ''
+  const nextCoverUrl = typeof meta.coverUrl === 'string' ? meta.coverUrl.trim() : ''
+  const existingPlaybackId = rawFieldText(song, 'playbackId')
+  const existingCover = rawFieldText(song, 'coverUrl')
+
+  const shouldWritePlaybackId = nextResolvedId !== '' && nextResolvedId !== existingPlaybackId
+  const shouldWriteCover = nextCoverUrl !== '' && existingCover === ''
+
+  if (!shouldWritePlaybackId && !shouldWriteCover) {
+    return { song, storedPatch: null }
+  }
+
+  const patchFields: Record<string, unknown> = {}
+  if (shouldWritePlaybackId) patchFields['playbackId'] = nextResolvedId
+  if (shouldWriteCover) patchFields['coverUrl'] = nextCoverUrl
+
+  const nextSong: RawSong = {
+    ...song,
+    ...patchFields,
+    ...(isPlainRecord(song['extra'])
+      ? { extra: { ...song['extra'], ...patchFields } }
+      : {}),
+  }
+
+  const id = rawFieldText(song, 'id')
+  const source = rawFieldText(song, 'source')
+  const storedPatch =
+    id !== ''
+      ? {
+          id,
+          ...(source !== '' ? { source } : {}),
+          ...patchFields,
+        }
+      : null
+
+  return { song: nextSong, storedPatch }
+}
+
+/**
+ * 将精确可缓存歌词与白名单元数据合并进歌曲对象，并生成曲库回写最小补丁。
+ */
+export function applyLyricsCacheToSong(
+  song: RawSong,
+  lyrics: string,
+  cache: Record<string, unknown> | undefined,
+): { song: RawSong; storedPatch: Record<string, unknown> | null } {
+  const text = lyrics.trim()
+  if (text === '') return { song, storedPatch: null }
+
+  const cacheFields = pickLyricsCacheFields(cache)
+  const lyricsPatch: Record<string, unknown> = { ...cacheFields, lyrics: text }
+  const nextSong: RawSong = {
+    ...song,
+    ...lyricsPatch,
+    ...(isPlainRecord(song['extra'])
+      ? { extra: { ...song['extra'], ...lyricsPatch } }
+      : {}),
+  }
+
+  const id = rawFieldText(song, 'id')
+  const source = rawFieldText(song, 'source')
+  const storedPatch =
+    id !== ''
+      ? {
+          ...cacheFields,
+          id,
+          ...(source !== '' ? { source } : {}),
+          lyrics: text,
+        }
+      : null
+
+  return { song: nextSong, storedPatch }
+}
+
 // ---------------- Context ----------------
 
 export interface PlayerState {
@@ -178,6 +340,9 @@ export interface PlayerState {
   isMuted: boolean
   playMode: PlayMode
   lyrics: string
+  lyricsStatus: LyricsStatus
+  lyricsEstimated: boolean
+  lyricsNote: string
   error: string | null
 }
 
@@ -194,6 +359,8 @@ export interface PlayerActions {
   stepVolume: (delta: number) => void
   toggleMute: () => void
   cyclePlayMode: () => void
+  /** 重新触发当前曲歌词加载 */
+  retryLyrics: () => void
 }
 
 const PlayerContext = createContext<(PlayerState & PlayerActions) | null>(null)
@@ -222,13 +389,26 @@ function songKey(song: RawSong): string {
   return song['id']?.toString() ?? ''
 }
 
+function rawSongIdentity(song: RawSong): string {
+  return queueKey({
+    id: songKey(song),
+    source: typeof song['source'] === 'string' ? song['source'] : undefined,
+  })
+}
+
 export function PlayerProvider({ children }: { children: ReactNode }) {
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const sourceCtlRef = useRef<AbortController | null>(null)
+  const trackSerialRef = useRef(0)
   const recoverCountRef = useRef(0)
   const stallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const fadeCancelRef = useRef<(() => void) | null>(null)
   const lastBookmarkSaveRef = useRef(0)
+  const nextTrackPrefetchRef = useRef<NextTrackPrefetchCache | null>(null)
+  if (nextTrackPrefetchRef.current == null) {
+    nextTrackPrefetchRef.current = createNextTrackPrefetchCache()
+  }
+  const lastPrefetchAttemptTagRef = useRef('')
 
   const [currentSong, setCurrentSong] = useState<RawSong | null>(null)
   const [queue, setQueue] = useState<RawSong[]>([])
@@ -242,11 +422,32 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const lastVolumeRef = useRef(1)
   const [playMode, setPlayMode] = useState<PlayMode>(PlayMode.List)
   const [lyrics, setLyrics] = useState('')
+  const [lyricsStatus, setLyricsStatus] = useState<LyricsStatus>('idle')
+  const [lyricsEstimated, setLyricsEstimated] = useState(false)
+  const [lyricsNote, setLyricsNote] = useState('')
   const [error, setError] = useState<string | null>(null)
 
   // 用 ref 镜像供事件回调读取（避免闭包过期）
-  const stateRef = useRef({ currentSong, queue, currentIndex, playMode, volume })
-  stateRef.current = { currentSong, queue, currentIndex, playMode, volume }
+  const stateRef = useRef({
+    currentSong,
+    queue,
+    currentIndex,
+    playMode,
+    volume,
+    isPlaying,
+    isLoading,
+    lyrics,
+  })
+  stateRef.current = {
+    currentSong,
+    queue,
+    currentIndex,
+    playMode,
+    volume,
+    isPlaying,
+    isLoading,
+    lyrics,
+  }
 
   const getAudio = useCallback((): HTMLAudioElement => {
     if (audioRef.current == null) {
@@ -263,63 +464,261 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const clearNextTrackPrefetch = useCallback(() => {
+    lastPrefetchAttemptTagRef.current = ''
+    nextTrackPrefetchRef.current?.clear()
+  }, [])
+
+  /** 按身份补丁更新 currentSong 与 queue，防止并发到达的封面/歌词互相覆盖 */
+  const patchSongInState = useCallback(
+    (targetSong: RawSong, updater: (entry: RawSong) => RawSong) => {
+      const targetIdentity = rawSongIdentity(targetSong)
+      if (targetIdentity === '') return
+      setCurrentSong((prev) =>
+        prev != null && rawSongIdentity(prev) === targetIdentity ? updater(prev) : prev,
+      )
+      setQueue((prev) => {
+        let changed = false
+        const next = prev.map((entry) => {
+          if (rawSongIdentity(entry) !== targetIdentity) return entry
+          const updated = updater(entry)
+          if (updated !== entry) changed = true
+          return updated
+        })
+        return changed ? next : prev
+      })
+    },
+    [],
+  )
+
   /** 歌词请求序号 —— 切歌后晚到的歌词结果不得覆盖当前歌曲 */
   const lyricsSerialRef = useRef(0)
 
   /**
-   * 歌词加载（对齐 Dart requestLyricsForCurrentSong）：
-   * 取链返回的内联歌词优先，为空则异步补取（B站 CC 字幕 / 合集歌词 / 元数据反查）。
+   * 歌词加载（对齐移动端/PC 歌词三态 + 15s 超时 + 白名单最小补丁回写）：
+   * - 内联歌词先经 isUsableLyric 校验，有效直接置 loaded；
+   * - 否则进入 loading，调用 getLyricsDetail（15s 超时）；
+   * - 仅精确可缓存结果（result.cache != null 且非估算且正文非空）按白名单回写队列与曲库。
    */
-  const loadLyrics = useCallback(async (song: RawSong, inline: string) => {
-    const serial = ++lyricsSerialRef.current
-    const inlineText = inline.trim()
-    if (inlineText !== '') {
-      setLyrics(inlineText)
-      return
-    }
-    setLyrics('')
-    try {
-      const fetched = await getServices().music.getLyrics(song)
-      if (lyricsSerialRef.current !== serial) return
-      const text = fetched.trim()
-      if (text !== '') {
-        console.info(`[Player] 歌词异步加载成功: ${text.split('\n').length} 行`)
+  const loadLyrics = useCallback(
+    async (song: RawSong, inline: string, trackSerial: number) => {
+      const serial = ++lyricsSerialRef.current
+      const inlineText = inline.trim()
+      if (inlineText !== '' && isUsableLyric(inlineText)) {
+        setLyrics(inlineText)
+        setLyricsStatus('loaded')
+        setLyricsEstimated(false)
+        setLyricsNote('')
+        return
       }
-      setLyrics(text)
-    } catch (e) {
-      if (lyricsSerialRef.current !== serial) return
-      console.warn(`[Player] 歌词加载失败: ${e instanceof Error ? e.message : String(e)}`)
-    }
-  }, [])
+
+      const existing = stateRef.current.lyrics.trim()
+      setLyricsStatus('loading')
+      if (existing === '') {
+        setLyrics('')
+        setLyricsEstimated(false)
+        setLyricsNote('')
+      }
+
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+      const timeoutPromise = new Promise<typeof LYRICS_TIMEOUT_SENTINEL>((resolve) => {
+        timeoutTimer = setTimeout(() => resolve(LYRICS_TIMEOUT_SENTINEL), LYRICS_TIMEOUT_MS)
+      })
+
+      try {
+        const raced = await Promise.race<LyricsResult | typeof LYRICS_TIMEOUT_SENTINEL>([
+          getServices().music.getLyricsDetail(song),
+          timeoutPromise,
+        ])
+        if (timeoutTimer != null) {
+          clearTimeout(timeoutTimer)
+          timeoutTimer = null
+        }
+
+        if (lyricsSerialRef.current !== serial || trackSerialRef.current !== trackSerial) return
+        const current = stateRef.current.currentSong
+        if (current == null || rawSongIdentity(current) !== rawSongIdentity(song)) return
+
+        if (raced === LYRICS_TIMEOUT_SENTINEL) {
+          const keep = stateRef.current.lyrics.trim() !== ''
+          setLyricsStatus(keep ? 'loaded' : 'timeout')
+          if (!keep) {
+            setLyricsEstimated(false)
+            setLyricsNote('')
+          }
+          return
+        }
+
+        const rawText = (raced.lyrics ?? '').trim()
+        const text = isUsableLyric(rawText) ? rawText : ''
+        const note = raced.note?.trim() ?? ''
+        const keep = stateRef.current.lyrics.trim() !== ''
+
+        if (text === '') {
+          if (keep) {
+            setLyricsStatus('loaded')
+          } else {
+            setLyrics('')
+            setLyricsStatus('empty')
+            setLyricsEstimated(false)
+            setLyricsNote(note)
+          }
+          return
+        }
+
+        console.info(`[Player] 歌词异步加载成功: ${text.split('\n').length} 行`)
+        setLyrics(text)
+        setLyricsStatus('loaded')
+        setLyricsEstimated(raced.estimated === true)
+        setLyricsNote(note)
+
+        // 仅精确可缓存结果写回队列与曲库（白名单过滤 cache 字段）
+        if (raced.cache != null && raced.estimated !== true) {
+          let storedPatch: Record<string, unknown> | null = null
+          patchSongInState(song, (entry) => {
+            const applied = applyLyricsCacheToSong(entry, text, raced.cache)
+            if (storedPatch == null) storedPatch = applied.storedPatch
+            return applied.song
+          })
+          if (storedPatch == null) {
+            storedPatch = applyLyricsCacheToSong(song, text, raced.cache).storedPatch
+          }
+          if (storedPatch != null) {
+            void getServices().library.updateStoredSong(storedPatch).catch(() => {})
+          }
+        }
+      } catch (e) {
+        if (timeoutTimer != null) {
+          clearTimeout(timeoutTimer)
+          timeoutTimer = null
+        }
+        if (lyricsSerialRef.current !== serial || trackSerialRef.current !== trackSerial) return
+        console.warn(`[Player] 歌词加载失败: ${e instanceof Error ? e.message : String(e)}`)
+        const keep = stateRef.current.lyrics.trim() !== ''
+        setLyricsStatus(keep ? 'loaded' : 'empty')
+        if (!keep) {
+          setLyricsEstimated(false)
+          setLyricsNote('')
+        }
+      } finally {
+        if (timeoutTimer != null) clearTimeout(timeoutTimer)
+      }
+    },
+    [patchSongInState],
+  )
+
+  /** 异步补全缺失封面（8s 超时，不阻塞播放；按信号与序号防串台） */
+  const backfillCover = useCallback(
+    async (song: RawSong, signal: AbortSignal, trackSerial: number) => {
+      if (rawFieldText(song, 'coverUrl') !== '') return
+      const id = songKey(song).trim()
+      if (id === '') return
+
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        const detail = await Promise.race<RawSong | null>([
+          getServices().music.getSongDetail(id),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), COVER_TIMEOUT_MS)
+          }),
+        ])
+        if (timer != null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (signal.aborted || trackSerialRef.current !== trackSerial || detail == null) return
+
+        const coverUrl = normalizeCoverUrl(detail['coverUrl'])
+        if (coverUrl === '') return
+
+        const current = stateRef.current.currentSong
+        if (current == null || rawSongIdentity(current) !== rawSongIdentity(song)) return
+        if (rawFieldText(current, 'coverUrl') !== '') return
+
+        let storedPatch: Record<string, unknown> | null = null
+        patchSongInState(song, (entry) => {
+          const merged = mergePlaybackMetadata(entry, { coverUrl })
+          if (storedPatch == null) storedPatch = merged.storedPatch
+          return merged.song
+        })
+        if (storedPatch == null) {
+          storedPatch = mergePlaybackMetadata(song, { coverUrl }).storedPatch
+        }
+        if (storedPatch != null) {
+          void getServices().library.updateStoredSong(storedPatch).catch(() => {})
+        }
+      } catch {
+        /* 封面补全失败不影响播放与歌词 */
+      } finally {
+        if (timer != null) clearTimeout(timer)
+      }
+    },
+    [patchSongInState],
+  )
 
   /** 核心：为某首歌建立播放源。resumeAt>0 表示从该进度续播 */
   const startSource = useCallback(
-    async (song: RawSong, resumeAt: number) => {
+    async (song: RawSong, resumeAt: number, options?: { skipPrefetch?: boolean }) => {
       const ctl = new AbortController()
       sourceCtlRef.current?.abort()
       sourceCtlRef.current = ctl
+      const trackSerial = ++trackSerialRef.current
       const audio = getAudio()
 
       setIsLoading(true)
       setError(null)
       try {
         const id = songKey(song)
+        const songModel = toSong(song)
 
         // 离线优先：命中本地缓存直接播 imusic-audio://（断网可播、可 seek），跳过取链。
-        // 未命中（或纯浏览器预览下没有 imusicAPI）走原来的取链路径，一字不动。
         const hit = (await window.imusicAPI?.cacheLookup(id).catch(() => null)) ?? null
         if (ctl.signal.aborted) return // 晚到的命中检查结果不得生效
 
         if (hit != null) {
           audio.src = hit.url
           // 命中缓存时没有内联歌词，交给异步补取；离线拉取失败由 loadLyrics 自己兜底，不挡播放
-          void loadLyrics(song, '')
+          void loadLyrics(song, '', trackSerial)
+          void backfillCover(song, ctl.signal, trackSerial)
         } else {
-          const playUrl = await getServices().music.getPlayUrl(id)
-          if (ctl.signal.aborted) return // 晚到的取链结果不得生效
+          // 未命中离线缓存 → 优先消费单槽位下一首预解析结果，未命中再实时取链
+          let playUrl: PlaybackUrl | null = null
+          if (options?.skipPrefetch !== true) {
+            try {
+              playUrl = (await nextTrackPrefetchRef.current?.consume(songModel)) ?? null
+            } catch {
+              playUrl = null
+            }
+            if (ctl.signal.aborted) return
+          }
+          if (playUrl == null || playUrl.url.trim() === '') {
+            // 传入整首 song，保留冷启动回退元数据（标题/歌手等）
+            playUrl = await getServices().music.getPlayUrl(song)
+            if (ctl.signal.aborted) return // 晚到的取链结果不得生效
+          }
+
+          // 回写 playbackId 与缺失封面到当前曲、队列与曲库
+          const { song: enrichedSong, storedPatch } = mergePlaybackMetadata(song, {
+            resolvedId: playUrl.resolvedId,
+            coverUrl: playUrl.coverUrl,
+          })
+          if (enrichedSong !== song) {
+            patchSongInState(song, (entry) =>
+              mergePlaybackMetadata(entry, {
+                resolvedId: playUrl.resolvedId,
+                coverUrl: playUrl.coverUrl,
+              }).song,
+            )
+          }
+          if (storedPatch != null) {
+            void getServices().library.updateStoredSong(storedPatch).catch(() => {})
+          }
 
           audio.src = playUrl.url
-          void loadLyrics(song, playUrl.lyrics ?? '')
+          void loadLyrics(enrichedSong, playUrl.lyrics ?? '', trackSerial)
+          if (rawFieldText(enrichedSong, 'coverUrl') === '') {
+            void backfillCover(enrichedSong, ctl.signal, trackSerial)
+          }
         }
 
         await waitForMetadata(audio, METADATA_TIMEOUT_MS)
@@ -345,7 +744,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (!ctl.signal.aborted) setIsLoading(false)
       }
     },
-    [getAudio, loadLyrics],
+    [backfillCover, getAudio, loadLyrics, patchSongInState],
   )
 
   /** 重取链续播恢复：最多 MAX_RECOVER_PER_SONG 次/首 */
@@ -354,6 +753,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const { currentSong: song } = stateRef.current
       if (song == null) return
       clearStallWatchdog()
+      clearNextTrackPrefetch()
       if (recoverCountRef.current >= MAX_RECOVER_PER_SONG) {
         setError(`播放失败（已重试 ${MAX_RECOVER_PER_SONG} 次）：${reason}`)
         setIsPlaying(false)
@@ -363,9 +763,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       recoverCountRef.current += 1
       const resumeAt = getAudio().currentTime || 0
       console.warn(`[Player] recover #${recoverCountRef.current} (${reason}) @${resumeAt}s`)
-      void startSource(song, resumeAt)
+      void startSource(song, resumeAt, { skipPrefetch: true })
     },
-    [clearStallWatchdog, getAudio, startSource],
+    [clearNextTrackPrefetch, clearStallWatchdog, getAudio, startSource],
   )
   const recoverRef = useRef(recover)
   recoverRef.current = recover
@@ -385,6 +785,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const id = songKey(song)
       const q = newQueue ?? [song]
       const idx = q.findIndex((s) => songKey(s) === id)
+      const sameQueue = newQueue != null && newQueue === stateRef.current.queue
+      const targetIdentity = rawSongIdentity(song)
+
+      // 换队列或切到非预解析目标曲时立刻清空预解析槽位；顺序切到已预解析的下一首时保留给 startSource 消费即焚
+      lastPrefetchAttemptTagRef.current = ''
+      if (!sameQueue || nextTrackPrefetchRef.current?.peekKey() !== targetIdentity) {
+        nextTrackPrefetchRef.current?.clear()
+      }
 
       fadeCancelRef.current?.()
       clearStallWatchdog()
@@ -393,9 +801,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setCurrentIndex(idx >= 0 ? idx : 0)
       setCurrentSong(song)
       setCurrentTime(0)
-      // 立即清空上一首歌词，并作废仍在途的歌词请求
+      // 立即清空上一首歌词与状态，并作废仍在途的歌词请求
       lyricsSerialRef.current += 1
       setLyrics('')
+      setLyricsStatus('loading')
+      setLyricsEstimated(false)
+      setLyricsNote('')
 
       // 断点恢复（长音频）
       const bookmark = readBookmark(id)
@@ -522,6 +933,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [getAudio, isMuted])
 
   const cyclePlayMode = useCallback(() => {
+    clearNextTrackPrefetch()
     setPlayMode((m) =>
       m === PlayMode.List
         ? PlayMode.Single
@@ -529,7 +941,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           ? PlayMode.Shuffle
           : PlayMode.List,
     )
-  }, [])
+  }, [clearNextTrackPrefetch])
+
+  const retryLyrics = useCallback(() => {
+    const { currentSong: song } = stateRef.current
+    if (song == null) return
+    void loadLyrics(song, '', trackSerialRef.current)
+  }, [loadLyrics])
 
   // ---------- audio 事件订阅 ----------
 
@@ -538,9 +956,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const onTimeUpdate = () => {
       setCurrentTime(audio.currentTime)
-      // 断点记忆：长音频每 5s 落一次
-      const { currentSong: song } = stateRef.current
+      const {
+        currentSong: song,
+        queue: q,
+        currentIndex: idx,
+        playMode: mode,
+        isPlaying: playing,
+        isLoading: loading,
+      } = stateRef.current
       if (song == null) return
+
+      // 1) 断点记忆：长音频每 5s 落一次
       if (
         Number.isFinite(audio.duration) &&
         audio.duration > BOOKMARK_MIN_DURATION &&
@@ -550,6 +976,58 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (now - lastBookmarkSaveRef.current >= BOOKMARK_SAVE_INTERVAL_MS) {
           lastBookmarkSaveRef.current = now
           writeBookmark(songKey(song), audio.currentTime)
+        }
+      }
+
+      // 2) 下一首 25s 预解析：顺序模式 + 时长 >= 30s + 剩余 <= 25s + 本轮未触发过同 serial:nextKey
+      const nextIdx = selectNextTrackToPrefetch({
+        playMode: mode,
+        queueLength: q.length,
+        currentIndex: idx,
+        currentTime: audio.currentTime,
+        duration: audio.duration,
+        isPlaying: playing,
+        isLoadingTrack: loading,
+      })
+      if (nextIdx >= 0) {
+        const nextRaw = q[nextIdx]
+        if (nextRaw != null) {
+          const nextModel = toSong(nextRaw)
+          const nextKey = queueKey(nextModel)
+          const serial = trackSerialRef.current
+          const attemptTag = `${serial}:${nextKey}`
+          if (nextKey !== '' && lastPrefetchAttemptTagRef.current !== attemptTag) {
+            lastPrefetchAttemptTagRef.current = attemptTag
+            const nextId = songKey(nextRaw)
+            const canStillPrefetch = (): boolean => {
+              if (trackSerialRef.current !== serial) return false
+              if (lastPrefetchAttemptTagRef.current !== attemptTag) return false
+              const latest = stateRef.current
+              if (latest.playMode !== PlayMode.List || latest.isLoading) return false
+              const candidate = latest.queue[nextIdx]
+              return candidate != null && rawSongIdentity(candidate) === nextKey
+            }
+            const triggerPrefetch = () => {
+              if (!canStillPrefetch()) return
+              nextTrackPrefetchRef.current?.prefetch(nextModel, (s) =>
+                getServices().music.getPlayUrl(s),
+              )
+            }
+            const cacheLookup = window.imusicAPI?.cacheLookup
+            if (cacheLookup == null) {
+              triggerPrefetch()
+            } else {
+              void cacheLookup(nextId)
+                .then((hit) => {
+                  // 已离线缓存则不预解析远端直链
+                  if (hit != null) return
+                  triggerPrefetch()
+                })
+                .catch(() => {
+                  triggerPrefetch()
+                })
+            }
+          }
         }
       }
     }
@@ -606,6 +1084,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [armStallWatchdog, clearStallWatchdog, getAudio, stepTo])
 
+  // Provider 卸载时清理在飞取链、定时器与预解析槽位
+  useEffect(() => {
+    return () => {
+      sourceCtlRef.current?.abort()
+      fadeCancelRef.current?.()
+      clearStallWatchdog()
+      clearNextTrackPrefetch()
+    }
+  }, [clearNextTrackPrefetch, clearStallWatchdog])
+
   // MediaSession 由 components/MediaSessionBridge.tsx 统一负责（元数据/播放态/进度/动作），
   // 这里不再重复设置，避免两个组件各写一套 mediaSession 而互相覆盖。
 
@@ -620,6 +1108,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       isMuted,
       playMode,
       lyrics,
+      lyricsStatus,
+      lyricsEstimated,
+      lyricsNote,
       error,
       playSong,
       playAt,
@@ -631,10 +1122,33 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       stepVolume,
       toggleMute,
       cyclePlayMode,
+      retryLyrics,
     }),
     [
-      currentSong, queue, currentIndex, isPlaying, isLoading, volume, isMuted, playMode, lyrics, error,
-      playSong, playAt, togglePlay, next, prev, seek, setVolume, stepVolume, toggleMute, cyclePlayMode,
+      currentSong,
+      queue,
+      currentIndex,
+      isPlaying,
+      isLoading,
+      volume,
+      isMuted,
+      playMode,
+      lyrics,
+      lyricsStatus,
+      lyricsEstimated,
+      lyricsNote,
+      error,
+      playSong,
+      playAt,
+      togglePlay,
+      next,
+      prev,
+      seek,
+      setVolume,
+      stepVolume,
+      toggleMute,
+      cyclePlayMode,
+      retryLyrics,
     ],
   )
 

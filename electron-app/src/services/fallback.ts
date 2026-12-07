@@ -5,7 +5,7 @@
 
 import type { MusicProvider, RawSong } from './musicProvider'
 import type { PlaybackUrl } from './models'
-import { defaultGetLyrics } from './musicProvider'
+import { defaultGetLyrics, isLyricSearchProvider } from './musicProvider'
 
 export class FallbackMusicProvider implements MusicProvider {
   constructor(
@@ -70,6 +70,16 @@ export class FallbackMusicProvider implements MusicProvider {
     return this.isPrimaryId(id)
       ? this.primary.getSongDetail(id)
       : this.fallback.getSongDetail(id)
+  }
+
+  /** 歌词专用搜索只问主源（Meting/腾讯），不回落备用源。 */
+  async searchLyricSongs(query: string): Promise<RawSong[]> {
+    if (!isLyricSearchProvider(this.primary)) return []
+    try {
+      return await this.primary.searchLyricSongs(query)
+    } catch {
+      return []
+    }
   }
 
   getPlayUrl(id: string): Promise<PlaybackUrl> {

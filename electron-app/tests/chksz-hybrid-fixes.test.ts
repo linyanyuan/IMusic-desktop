@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   ChkszApiError,
+  ChkszApiKeyMissingError,
   ChkszMusicClient,
   ChkszMusicProvider,
   ChkszTransportError,
@@ -62,11 +63,18 @@ function fakeProvider(overrides: Partial<MusicProvider> = {}): MusicProvider {
 function makeHybrid(opts: {
   chksz: ChkszMusicProvider | null
   playback?: MusicProvider
+  gdStudio?: GdStudioMusicClient
 }): HybridMusicProvider {
+  const emptyGdStudio = {
+    getPlayUrl: async () => playbackUrl(''),
+    getDownloadUrl: async () => playbackUrl(''),
+    getPicUrl: async () => null,
+    getLyric: async () => '',
+  } as unknown as GdStudioMusicClient
   return new HybridMusicProvider(
     fakeProvider(),
     opts.playback ?? fakeProvider(),
-    new GdStudioMusicClient(),
+    opts.gdStudio ?? emptyGdStudio,
     () => opts.chksz,
     new NeteasePublicClient({
       fetchImpl: (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch,
@@ -74,7 +82,7 @@ function makeHybrid(opts: {
   )
 }
 
-// === 1. ChkszTransportError：5xx / 网络断连降级与 B 站回退，401/403 阻断回退 ===
+// === 1. ChkszTransportError：5xx / 网络断连与播放阶段 401/403 静默降级回退 B 站；缺 Key 仍上抛 ===
 
 test('HTTP 502 抛出 ChkszTransportError（非 ChkszApiError），触发音质降级并可成功取链', async () => {
   const pool = new ChkszKeyPool()
@@ -151,7 +159,7 @@ test('fetch 网络断连抛出 ChkszTransportError，触发音质降级且 Hybri
   }
 })
 
-test('HTTP 502 在 Hybrid 中也正常回退 B 站；HTTP 401/403 仍阻断回退', async () => {
+test('HTTP 502 / 401 / 403 在 Hybrid 播放取链中静默降级回退 B 站；ChkszApiKeyMissingError 仍上抛', async () => {
   const playback = fakeProvider({
     searchSongs: async () => [
       { id: 'bilibili:BV99:p1', title: '夜曲', artist: '周杰伦', resultType: 'song' },
@@ -174,22 +182,40 @@ test('HTTP 502 在 Hybrid 中也正常回退 B 站；HTTP 401/403 仍阻断回�
     stub502.restore()
   }
 
-  // 401 / 403 -> 上抛 ChkszApiError，阻断回退
+  // 401 / 403 -> 播放阶段静默降级回退 B 站（不中断听歌，且 ChKSz 内部遇 401/403 立即停止音质重试）
   for (const status of [401, 403]) {
     const stubAuth = stubFetchSteps([{ type: 'response', status, body: {} }])
     try {
       const chksz = new ChkszMusicProvider({ apiKey: 'bad' })
       const hybrid = makeHybrid({ chksz, playback })
       hybrid.rememberSongs([{ id: 'chksz:163:200', title: '夜曲', artist: '周杰伦' }])
-      await assert.rejects(
-        () => hybrid.getPlayUrl('chksz:163:200'),
-        (e: unknown) => e instanceof ChkszApiError && e.status === status,
-      )
-      assert.equal(stubAuth.urls.length, 1)
+      const play = await hybrid.getPlayUrl('chksz:163:200')
+      assert.equal(play.url, 'https://bili.example/bilibili:BV99:p1')
+      assert.equal(stubAuth.urls.length, 1, `HTTP ${status} 不应继续消耗更低音质档重试`)
     } finally {
       stubAuth.restore()
     }
   }
+
+  // 未配置 Key（ChkszApiKeyMissingError）仍必须上抛，绝不静默回退 B 站
+  const noKeyHybrid = makeHybrid({ chksz: null, playback })
+  noKeyHybrid.rememberSongs([{ id: 'chksz:163:200', title: '夜曲', artist: '周杰伦' }])
+  await assert.rejects(
+    () => noKeyHybrid.getPlayUrl('chksz:163:200'),
+    ChkszApiKeyMissingError,
+  )
+
+  const throwingChksz = {
+    getPlayUrl: async () => {
+      throw new ChkszApiKeyMissingError('未配置 ChKSz API 密钥')
+    },
+  } as unknown as ChkszMusicProvider
+  const missingKeyHybrid = makeHybrid({ chksz: throwingChksz, playback })
+  missingKeyHybrid.rememberSongs([{ id: 'chksz:163:200', title: '夜曲', artist: '周杰伦' }])
+  await assert.rejects(
+    () => missingKeyHybrid.getPlayUrl('chksz:163:200'),
+    ChkszApiKeyMissingError,
+  )
 })
 
 test('ChkszTransportError 不继承 ChkszApiError 且 verifyChkszKey 兼容', async () => {

@@ -3,7 +3,7 @@
  * 对应 Flutter DesktopAppShell 的单 Shell + in-shell 路由。
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
@@ -68,17 +68,35 @@ function MainContent() {
   )
 }
 
-/** 每次切歌自动推入历史（去重由 library.addToHistory 负责） */
+/** 每次切歌自动推入历史；同曲封面/playbackId 异步补全时原地同步，不重复刷屏 */
 function PlaybackHistoryBridge() {
   const player = usePlayer()
   const library = useLibrary()
-  const songId = player.currentSong?.['id']?.toString() ?? null
+  const lastRecordedKeyRef = useRef<string | null>(null)
+  const current = player.currentSong
+  const songId = current?.['id']?.toString().trim() ?? ''
+  const rawSource = current?.['source']?.toString().trim() ?? ''
+  const songKey = songId !== '' ? `${songId}@${rawSource.toLowerCase()}` : null
+  const coverUrl = current?.['coverUrl']?.toString().trim() ?? ''
+  const playbackId = current?.['playbackId']?.toString().trim() ?? ''
 
   useEffect(() => {
-    if (player.currentSong == null) return
-    void library.addToHistory(toSong(player.currentSong))
+    if (current == null || songKey == null) return
+    if (lastRecordedKeyRef.current !== songKey) {
+      lastRecordedKeyRef.current = songKey
+      void library.addToHistory(toSong(current))
+      return
+    }
+    if (coverUrl !== '' || playbackId !== '') {
+      void library.updateStoredSong({
+        id: songId,
+        ...(rawSource !== '' ? { source: rawSource } : {}),
+        ...(coverUrl !== '' ? { coverUrl } : {}),
+        ...(playbackId !== '' ? { playbackId } : {}),
+      })
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [songId])
+  }, [songKey, coverUrl, playbackId])
 
   return null
 }

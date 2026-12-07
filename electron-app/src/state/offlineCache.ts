@@ -68,7 +68,8 @@ export async function cacheSong(song: Song): Promise<{ url: string; bytes: numbe
   if (api == null) throw new Error('离线缓存不可用：当前环境没有 imusicAPI')
 
   const id = songKey(song)
-  const playUrl = await getServices().music.getPlayUrl(id)
+  // 传整首 song 对象，保证冷启动离线缓存也能携带标题/歌手元数据做回退匹配
+  const playUrl = await getServices().music.getPlayUrl(song)
   return api.cacheDownload(
     { id, title: song.title, artist: song.artist, source: song.source },
     playUrl.url,

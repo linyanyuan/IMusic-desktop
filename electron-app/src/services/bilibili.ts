@@ -15,12 +15,33 @@ import type {
   RawSong,
 } from './musicProvider'
 import { UNAVAILABLE_PLAYLIST_SUMMARY } from './musicProvider'
-import type { PlaybackUrl } from './models'
+import type { DownloadQuality, PlaybackUrl } from './models'
 import { playbackUrl } from './models'
 import { extractQuotedSongTitles } from './collectionLyrics'
 
 const API_BASE = 'https://api.bilibili.com'
 const GATEWAY_BASE = 'https://gateway.karpov.cn/api/proxy'
+/** B 站 DASH 标准档（约 103–132kbps AAC）音频流 ID */
+const BILIBILI_AUDIO_ID_STANDARD = 30232
+
+export interface BilibiliChapter {
+  startMs: number
+  endMs: number
+  title: string
+}
+
+export interface BilibiliLyricContext {
+  bvid: string
+  cid: string
+  page: number
+  pageCount: number
+  parentTitle: string
+  partTitle: string
+  description: string
+  pageDurationMs: number
+  /** 播放器信息端点 data.view_points 解析结果；无章节时为空数组 */
+  chapters: BilibiliChapter[]
+}
 
 const DEFAULT_HEADERS: Record<string, string> = {
   Accept: 'application/json, text/plain, */*',
@@ -157,8 +178,16 @@ export class BilibiliMusicProvider
   /** api.bilibili.com 请求超时（对应 dio connect/receive 15s） */
   static readonly requestTimeout = 15000
 
+  /**
+   * 歌词上下文里每一步（view / player）的超时上限。
+   * 章节只是可选证据：用整轮剩余预算等它，view 一卡就把取词预算吃光。
+   */
+  static readonly lyricContextStepTimeout = 2500
+
   private readonly recommendationTimeout: number
   private readonly cidByPlaybackId = new Map<string, string>()
+  /** 歌词上下文（bvid:page）缓存：一次播放只请求一次 view/player */
+  private readonly lyricContextByKey = new Map<string, BilibiliLyricContext>()
 
   constructor(options: BilibiliMusicProviderOptions = {}) {
     this.recommendationTimeout = options.recommendationTimeout ?? 3000
@@ -272,6 +301,9 @@ export class BilibiliMusicProvider
     }
 
     const songRank = await songRankFuture
+    console.log(
+      `[BilibiliMusicProvider] 推荐池：songRank=${songRank.length} gateway=${gatewaySongs.length}`,
+    )
     if (gatewaySongs.length === 0 && songRank.length === 0) {
       // 两个主池都空才降级（音乐区热榜 → 搜索结果；搜索多为合集视频，只作最后兜底）
       console.log('[BilibiliMusicProvider] 推荐主池为空，降级音乐区热榜')
@@ -657,7 +689,19 @@ export class BilibiliMusicProvider
     }
   }
 
+  async getDownloadUrl(id: string, quality: DownloadQuality): Promise<PlaybackUrl> {
+    return this.resolvePlayUrl(id, quality, 'download')
+  }
+
   async getPlayUrl(id: string): Promise<PlaybackUrl> {
+    return this.resolvePlayUrl(id, 'high', 'play')
+  }
+
+  private async resolvePlayUrl(
+    id: string,
+    quality: DownloadQuality,
+    purpose: 'play' | 'download',
+  ): Promise<PlaybackUrl> {
     console.log(`[BilibiliMusicProvider] getPlayUrl - ID: ${id}`)
 
     const parts = id.split(':')
@@ -715,8 +759,13 @@ export class BilibiliMusicProvider
         const audioRaw = dash['audio']
         const audios = Array.isArray(audioRaw) ? audioRaw.filter(isRecord) : []
         if (audios.length > 0) {
-          // 按带宽排序，选最高质量
+          // 按带宽排序，选最高质量（standard 档优先 30232）
           audios.sort((a, b) => {
+            if (quality === 'standard') {
+              const aPref = Number(a['id']) === BILIBILI_AUDIO_ID_STANDARD ? 1 : 0
+              const bPref = Number(b['id']) === BILIBILI_AUDIO_ID_STANDARD ? 1 : 0
+              if (aPref !== bPref) return bPref - aPref
+            }
             const bandwidthA =
               typeof a['bandwidth'] === 'number' ? (a['bandwidth'] as number) : 0
             const bandwidthB =
@@ -796,7 +845,128 @@ export class BilibiliMusicProvider
       })
     } catch (e) {
       console.log(`[BilibiliMusicProvider] getPlayUrl 失败: ${e}`)
-      throw new Error(`获取播放地址失败: ${e}`)
+      throw new Error(`获取${purpose === 'download' ? '音频' : '播放'}地址失败: ${e}`)
+    }
+  }
+
+  /**
+   * B 站歌词上下文（只读元数据，供新 B 站歌词管线使用）。
+   *
+   * 取 view（父标题/简介/分P/时长）与 player（data.view_points 章节）；
+   * view_points 的 from/to 单位是秒，交给纯函数校验。失败返回 null，
+   * 上层按「暂无歌词」处理，不影响播放。
+   *
+   * `options.deadline` 是整条歌词链路的绝对截止时间（Date.now() 毫秒）：
+   * 两次请求各自用「剩余预算」与 `lyricContextStepTimeout` 的较小值当超时，
+   * 预算耗尽立即返回 null。
+   */
+  async getLyricContext(
+    song: RawSong,
+    options: { deadline?: number } = {},
+  ): Promise<BilibiliLyricContext | null> {
+    const deadline = options.deadline
+    const remainingMs = (): number => {
+      if (deadline == null) return BilibiliMusicProvider.lyricContextStepTimeout
+      const left = deadline - Date.now()
+      return Math.max(0, Math.min(BilibiliMusicProvider.lyricContextStepTimeout, left))
+    }
+    if (remainingMs() <= 0) return null
+
+    const playbackId =
+      song['playbackId']?.toString().trim() ||
+      song['id']?.toString().trim() ||
+      ''
+    const bvid =
+      song['bvid']?.toString().trim() ||
+      this.extractBvid(playbackId)
+    if (bvid === '') return null
+    // 只有正整数 page 才优先：''/null 经 Number 会变成 0，不能因此忽略 :pN
+    const explicitPage = positivePage(song['page'])
+    const page =
+      explicitPage ??
+      (playbackId.split(':').length > 2 ? parsePage(playbackId.split(':')[2] ?? '') : 1)
+    const cacheKey = `${bvid}:${page}`
+    const cached = this.lyricContextByKey.get(cacheKey)
+    if (cached != null) {
+      const songCid = song['cid']?.toString().trim() ?? ''
+      if (songCid === '' || songCid === cached.cid) return cached
+    }
+
+    try {
+      const viewJson = await this.apiGet(
+        '/x/web-interface/view',
+        { bvid },
+        DEFAULT_HEADERS,
+        remainingMs(),
+      )
+      const viewRaw = viewJson?.['data']
+      const view = isRecord(viewRaw) ? viewRaw : null
+      if (view == null) return null
+      if (remainingMs() <= 0) return null
+      const parentTitle = stripHtmlTags(view['title']?.toString() ?? '')
+      const description = stripHtmlTagsPreservingLines(view['desc']?.toString() ?? '')
+      const pagesRaw = view['pages']
+      const pages = Array.isArray(pagesRaw) ? pagesRaw.filter(isRecord) : []
+      const pageCount = pages.length > 0 ? pages.length : 1
+      const target = pages[page - 1]
+      const partTitle = target?.['part']?.toString().trim() || parentTitle
+      const pageDurationSeconds =
+        typeof target?.['duration'] === 'number'
+          ? (target['duration'] as number)
+          : typeof view['duration'] === 'number'
+            ? (view['duration'] as number)
+            : 0
+      const pageDurationMs = Math.max(0, Math.round(pageDurationSeconds * 1000))
+      const pageCid = target?.['cid']?.toString().trim() ?? ''
+      // 权威顺序：当前 P 的新鲜 cid → 播放取链解析出的 cid → song 上的旧快照
+      const cid =
+        pageCid || this.cidByPlaybackId.get(playbackId) || song['cid']?.toString().trim() || ''
+      if (cid === '') return null
+
+      let chapters: BilibiliChapter[] = []
+      let chaptersLoaded = false
+      if (pageCount === 1) {
+        try {
+          const playerJson = await this.apiGet(
+            '/x/player/v2',
+            { bvid, cid },
+            {
+              ...DEFAULT_HEADERS,
+              Referer: `https://www.bilibili.com/video/${bvid}`,
+            },
+            remainingMs(),
+          )
+          const playerData = playerJson?.['data']
+          const raw = isRecord(playerData) ? playerData['view_points'] : null
+          chapters = parseChapterPoints(raw, pageDurationMs)
+          chaptersLoaded = true
+        } catch (e) {
+          console.log(`[BilibiliMusicProvider] 章节获取失败（不影响单曲）: ${e}`)
+        }
+      }
+
+      const context: BilibiliLyricContext = {
+        bvid,
+        cid,
+        page,
+        pageCount,
+        parentTitle,
+        partTitle,
+        description,
+        pageDurationMs,
+        chapters,
+      }
+      if (pageCount > 1 || chaptersLoaded) {
+        this.lyricContextByKey.set(cacheKey, context)
+        if (this.lyricContextByKey.size > 128) {
+          const oldest = this.lyricContextByKey.keys().next().value
+          if (oldest != null) this.lyricContextByKey.delete(oldest)
+        }
+      }
+      return context
+    } catch (e) {
+      console.log(`[BilibiliMusicProvider] 歌词上下文获取失败: ${e}`)
+      return null
     }
   }
 
@@ -896,13 +1066,14 @@ export class BilibiliMusicProvider
 
   // ---------- 传输层 ----------
 
-  /** api.bilibili.com GET JSON；headers 默认带 Referer/Origin/UA */
+  /** api.bilibili.com GET JSON；headers 默认带 Referer/Origin/UA，超时默认 15s */
   private async apiGet(
     path: string,
     query: Record<string, string | number>,
     headers: Record<string, string> = DEFAULT_HEADERS,
+    timeoutMs: number = BilibiliMusicProvider.requestTimeout,
   ): Promise<Record<string, unknown> | null> {
-    return getJson(`${API_BASE}${path}`, query, headers, BilibiliMusicProvider.requestTimeout)
+    return getJson(`${API_BASE}${path}`, query, headers, timeoutMs)
   }
 
   /** gateway.karpov.cn 推荐 API；connect/receive/send 均为 recommendationTimeout */
@@ -951,6 +1122,13 @@ async function getJson(
   }
 }
 
+function positivePage(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const parsed = Number(value)
+  if (!Number.isInteger(parsed) || parsed < 1) return null
+  return parsed
+}
+
 function parsePage(value: string): number {
   const parsed = Number.parseInt(value.replace(/^[pP]/, ''), 10)
   const page = Number.isNaN(parsed) ? 1 : parsed
@@ -963,6 +1141,92 @@ function stripHtmlTags(html: string): string {
     .replace(/<\/em>/g, '')
     .replace(/<[^>]+>/g, '')
     .trim()
+}
+
+/**
+ * 保留换行的 HTML 清洗 —— 只给简介用。
+ * B 站简介常用 `<br>` / `<p>` / `<li>` 分行，简介时间轴与曲目表解析按行读取。
+ */
+function stripHtmlTagsPreservingLines(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|ul|ol|h[1-6]|blockquote|tr)\s*>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '\n')
+    .replace(/<em[^>]*>/g, '')
+    .replace(/<\/em>/g, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim()
+}
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ldquo: '“',
+  rdquo: '”',
+  lsquo: '‘',
+  rsquo: '’',
+  middot: '·',
+  hellip: '…',
+  mdash: '—',
+  ndash: '–',
+}
+
+function codePointFromEntity(code: number): string | null {
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return null
+  if (code >= 0xd800 && code <= 0xdfff) return null
+  return String.fromCodePoint(code)
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, body: string) => {
+    if (body.startsWith('#x') || body.startsWith('#X')) {
+      return codePointFromEntity(Number.parseInt(body.slice(2), 16)) ?? whole
+    }
+    if (body.startsWith('#')) {
+      return codePointFromEntity(Number.parseInt(body.slice(1), 10)) ?? whole
+    }
+    return HTML_ENTITIES[body.toLowerCase()] ?? whole
+  })
+}
+
+function toSecondsMs(value: unknown): number {
+  const seconds = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(seconds)) return Number.NaN
+  return Math.round(seconds * 1000)
+}
+
+function parseChapterPoints(raw: unknown, durationMs: number): BilibiliChapter[] {
+  if (!Array.isArray(raw)) return []
+  const chapters: BilibiliChapter[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) return []
+    const startMs = toSecondsMs(item['from'])
+    const endMs = toSecondsMs(item['to'])
+    const title = decodeHtmlEntities(
+      (item['content'] ?? item['title'] ?? '').toString(),
+    ).trim()
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return []
+    if (startMs < 0 || endMs <= startMs) return []
+    if (durationMs > 0 && (startMs >= durationMs || endMs > durationMs + 1000)) return []
+    const previous = chapters[chapters.length - 1]
+    if (previous != null && startMs < previous.startMs) return []
+    chapters.push({ startMs, endMs, title })
+  }
+  for (let i = 1; i < chapters.length; i += 1) {
+    const previous = chapters[i - 1] as BilibiliChapter
+    const current = chapters[i] as BilibiliChapter
+    if (current.startMs < previous.startMs) return []
+    if (current.startMs < previous.endMs - 1000) return []
+  }
+  if (chapters.length < 2) return []
+  return chapters
 }
 
 function parseDurationSeconds(value: unknown): number {

@@ -306,21 +306,58 @@ export class LibraryService {
 
   /** 等价 Dart updateStoredSong：异步播放元数据（如歌词）到达后合并进已存歌曲 */
   async updateStoredSong(song: Record<string, unknown>): Promise<void> {
-    const id = asString(song['id'])
+    const id = asString(song['id']).trim()
     if (id === '') return
 
-    const merge = (existing: Song): Song =>
-      songFromJson({ ...songToJson(existing), ...song })
+    // 新播放层带音源身份，避免同 id 的其它音源被误改；旧的 id-only 补丁保持兼容。
+    const source = asString(song['source']).trim().toLowerCase()
+    const matches = (existing: Song): boolean =>
+      existing.id.trim() === id &&
+      (source === '' || existing.source.trim().toLowerCase() === source)
+
+    // 最小补丁安全合并：不让空串/空白/null 覆盖已有的有效封面、标题、歌手或音源。
+    const merge = (existing: Song): Song => {
+      const base = songToJson(existing)
+      const merged: Record<string, unknown> = { ...base }
+      for (const [key, value] of Object.entries(song)) {
+        if (value === undefined) continue
+        if (key === 'source' && asString(base['source']).trim() !== '') continue
+        if (
+          (key === 'coverUrl' || key === 'title' || key === 'artist') &&
+          asString(value).trim() === '' &&
+          asString(base[key]).trim() !== ''
+        ) {
+          continue
+        }
+        merged[key] = value
+      }
+      merged['id'] = existing.id
+      return songFromJson(merged)
+    }
+
+    let likedChanged = false
+    const likedSongs = this.state.likedSongs.map((existing) => {
+      if (!matches(existing)) return existing
+      likedChanged = true
+      return merge(existing)
+    })
+
+    let historyChanged = false
+    const playHistory = this.state.playHistory.map((existing) => {
+      if (!matches(existing)) return existing
+      historyChanged = true
+      return merge(existing)
+    })
+
+    if (!likedChanged && !historyChanged) return
 
     this.setState({
-      likedSongs: this.state.likedSongs.map((existing) =>
-        existing.id === id ? merge(existing) : existing,
-      ),
-      playHistory: this.state.playHistory.map((existing) =>
-        existing.id === id ? merge(existing) : existing,
-      ),
+      ...(likedChanged ? { likedSongs } : {}),
+      ...(historyChanged ? { playHistory } : {}),
     })
-    await this.saveHistory()
+    if (historyChanged) {
+      await this.saveHistory()
+    }
   }
 
   /** 等价 Dart clearHistory（仅本地） */
@@ -595,6 +632,262 @@ export class LibraryService {
     }
   }
 
+  /** 收集一组歌曲记录的所有归一化身份键（单趟 O(n)，避免批量去重时 O(n·m) 反复构建 Set） */
+  private collectIdentitySet(items: readonly Record<string, unknown>[]): Set<string> {
+    const known = new Set<string>()
+    for (const item of items) {
+      for (const value of songIdentityValues(item)) known.add(value)
+    }
+    return known
+  }
+
+  private hasIdentityOverlap(known: ReadonlySet<string>, identities: ReadonlySet<string>): boolean {
+    for (const value of identities) {
+      if (known.has(value)) return true
+    }
+    return false
+  }
+
+  /** 将批量喜欢/取消喜欢串行挂接到 per-entity `likeMutationTails`，避免与单曲 toggleLike 交错回滚 */
+  private enqueueLikeBatch<T>(entityKeys: readonly string[], run: () => Promise<T>): Promise<T> {
+    const uniqueKeys = [...new Set(entityKeys)]
+    const previousTails = new Set<Promise<void>>()
+    for (const key of uniqueKeys) {
+      const tail = this.likeMutationTails.get(key)
+      if (tail != null) previousTails.add(tail)
+    }
+    const ready =
+      previousTails.size === 0
+        ? Promise.resolve()
+        : Promise.all(
+            [...previousTails].map((tail) =>
+              tail.then(
+                () => undefined,
+                () => undefined,
+              ),
+            ),
+          ).then(() => undefined)
+
+    const operation = ready.then(run)
+    const settledTail = operation.then(
+      () => undefined,
+      () => undefined,
+    )
+    for (const key of uniqueKeys) {
+      this.likeMutationTails.set(key, settledTail)
+    }
+    void settledTail.finally(() => {
+      for (const key of uniqueKeys) {
+        if (this.likeMutationTails.get(key) === settledTail) {
+          this.likeMutationTails.delete(key)
+        }
+      }
+    })
+    return operation
+  }
+
+  /**
+   * 批量添加到「我喜欢的音乐」：接入 per-entity 串行队列 + 单次乐观更新 + 单次远端同步，按身份自动去重。
+   * 返回实际新加入的曲目数（全部已喜欢时返回 0，不发网络请求）。
+   */
+  addSongsToLiked(songs: readonly Song[]): Promise<number> {
+    if (songs.length === 0) return Promise.resolve(0)
+    const generation = this.libraryGeneration
+    const candidates: Array<{
+      song: Song
+      identities: Set<string>
+      entityKey: string
+    }> = []
+    const seenInBatch = new Set<string>()
+    for (const song of songs) {
+      const identities = songIdentityValues(songToJson(song))
+      if (identities.size === 0 || this.hasIdentityOverlap(seenInBatch, identities)) continue
+      for (const id of identities) seenInBatch.add(id)
+      candidates.push({
+        song,
+        identities,
+        entityKey: `like:${identities.values().next().value as string}`,
+      })
+    }
+    if (candidates.length === 0) return Promise.resolve(0)
+
+    return this.enqueueLikeBatch(
+      candidates.map((c) => c.entityKey),
+      async () => {
+        if (generation !== this.libraryGeneration) {
+          throw new LibraryMutationCancelled('Account library changed')
+        }
+        const existingIdentities = this.collectIdentitySet(
+          this.state.likedSongs.map((item) => songToJson(item)),
+        )
+        const uniqueNew = candidates.filter(
+          (candidate) => !this.hasIdentityOverlap(existingIdentities, candidate.identities),
+        )
+        if (uniqueNew.length === 0) return 0
+
+        const entityKeys = uniqueNew.map((entry) => entry.entityKey)
+        const operationId = this.claimEntities(entityKeys)
+
+        let resolvedEntries: Array<{
+          song: Song
+          raw: Record<string, unknown>
+          identities: Set<string>
+          entityKey: string
+        }>
+        try {
+          const resolvedSongs = await Promise.all(
+            uniqueNew.map((entry) => this.resolvePlaybackMetadata(entry.song)),
+          )
+          if (generation !== this.libraryGeneration) {
+            throw new LibraryMutationCancelled('Account library changed')
+          }
+          const latestIdentities = this.collectIdentitySet(
+            this.state.likedSongs.map((item) => songToJson(item)),
+          )
+          resolvedEntries = []
+          for (let index = 0; index < resolvedSongs.length; index++) {
+            const favorite = songCopyWith(resolvedSongs[index], { isFavorite: true })
+            const raw = songToJson(favorite)
+            const identities = songIdentityValues(raw)
+            if (identities.size === 0 || this.hasIdentityOverlap(latestIdentities, identities)) {
+              continue
+            }
+            for (const id of identities) latestIdentities.add(id)
+            resolvedEntries.push({
+              song: favorite,
+              raw,
+              identities,
+              entityKey: uniqueNew[index].entityKey,
+            })
+          }
+        } catch (error) {
+          for (const key of entityKeys) this.releaseEntity(key, operationId)
+          throw error
+        }
+        if (resolvedEntries.length === 0) {
+          for (const key of entityKeys) this.releaseEntity(key, operationId)
+          return 0
+        }
+
+        const resolvedIdentitySet = this.collectIdentitySet(resolvedEntries.map((e) => e.raw))
+        this.setState({
+          likedSongs: [
+            ...this.state.likedSongs.filter(
+              (item) =>
+                !this.hasIdentityOverlap(resolvedIdentitySet, songIdentityValues(songToJson(item))),
+            ),
+            ...resolvedEntries.map((entry) => entry.song),
+          ],
+        })
+
+        try {
+          await this.enqueueRemoteMutation((committed) => {
+            const nextLiked = [...committed.likedSongs]
+            const committedIdentities = this.collectIdentitySet(nextLiked)
+            for (const entry of resolvedEntries) {
+              if (!this.hasIdentityOverlap(committedIdentities, entry.identities)) {
+                nextLiked.push(entry.raw)
+                for (const id of entry.identities) committedIdentities.add(id)
+              }
+            }
+            return this.candidateLibrary(committed, { likedSongs: nextLiked })
+          })
+          return resolvedEntries.length
+        } catch (error) {
+          const ownedIdentitySet = this.collectIdentitySet(
+            resolvedEntries
+              .filter((entry) => this.ownsEntity(entry.entityKey, operationId))
+              .map((entry) => entry.raw),
+          )
+          if (ownedIdentitySet.size > 0) {
+            this.setState({
+              likedSongs: this.state.likedSongs.filter(
+                (item) =>
+                  !this.hasIdentityOverlap(ownedIdentitySet, songIdentityValues(songToJson(item))),
+              ),
+            })
+          }
+          throw error
+        } finally {
+          for (const key of entityKeys) this.releaseEntity(key, operationId)
+        }
+      },
+    )
+  }
+
+  /**
+   * 批量取消喜欢：接入 per-entity 串行队列 + 单次乐观更新 + 单次远端同步，返回实际移除的曲目数。
+   */
+  removeSongsFromLiked(songIds: ReadonlySet<string>): Promise<number> {
+    const normalizedIds = new Set<string>()
+    for (const id of songIds) {
+      const trimmed = id.trim()
+      if (trimmed !== '') normalizedIds.add(trimmed)
+    }
+    if (normalizedIds.size === 0) return Promise.resolve(0)
+
+    const generation = this.libraryGeneration
+    const prematchedKeys: string[] = []
+    for (const song of this.state.likedSongs) {
+      if (!normalizedIds.has(song.id.trim())) continue
+      const identities = songIdentityValues(songToJson(song))
+      const firstIdentity = identities.values().next().value as string | undefined
+      prematchedKeys.push(`like:${firstIdentity ?? song.id.trim()}`)
+    }
+    if (prematchedKeys.length === 0) return Promise.resolve(0)
+
+    return this.enqueueLikeBatch(prematchedKeys, async () => {
+      if (generation !== this.libraryGeneration) {
+        throw new LibraryMutationCancelled('Account library changed')
+      }
+      const removed: Array<{ index: number; song: Song; entityKey: string }> = []
+      for (let index = 0; index < this.state.likedSongs.length; index++) {
+        const song = this.state.likedSongs[index]
+        if (!normalizedIds.has(song.id.trim())) continue
+        const identities = songIdentityValues(songToJson(song))
+        const firstIdentity = identities.values().next().value as string | undefined
+        removed.push({
+          index,
+          song,
+          entityKey: `like:${firstIdentity ?? song.id.trim()}`,
+        })
+      }
+      if (removed.length === 0) return 0
+
+      const entityKeys = removed.map((item) => item.entityKey)
+      const operationId = this.claimEntities(entityKeys)
+      this.setState({
+        likedSongs: this.state.likedSongs.filter((song) => !normalizedIds.has(song.id.trim())),
+      })
+
+      try {
+        await this.enqueueRemoteMutation((committed) =>
+          this.candidateLibrary(committed, {
+            likedSongs: committed.likedSongs.filter(
+              (item) => !normalizedIds.has(asString(item['id']).trim()),
+            ),
+          }),
+        )
+        return removed.length
+      } catch (error) {
+        const restored = [...this.state.likedSongs]
+        const existingIdentities = this.collectIdentitySet(restored.map((item) => songToJson(item)))
+        for (const item of removed) {
+          if (!this.ownsEntity(item.entityKey, operationId)) continue
+          const identities = songIdentityValues(songToJson(item.song))
+          if (this.hasIdentityOverlap(existingIdentities, identities)) continue
+          const targetIndex = Math.min(item.index, restored.length)
+          restored.splice(targetIndex, 0, item.song)
+          for (const id of identities) existingIdentities.add(id)
+        }
+        this.setState({ likedSongs: restored })
+        throw error
+      } finally {
+        for (const key of entityKeys) this.releaseEntity(key, operationId)
+      }
+    })
+  }
+
   // ---- 歌单 mutation ----
 
   /** 等价 Dart createPlaylist。返回新建的歌单记录（调用方需要 id 继续加歌） */
@@ -819,6 +1112,138 @@ export class LibraryService {
       for (const key of entityKeys) {
         this.releaseEntity(key, operationId)
       }
+    }
+  }
+
+  /**
+   * 批量向自建歌单添加歌曲：先并行解析元数据再做单次乐观更新与远端同步，按身份自动去重并回填封面。
+   * 解析或远端提交失败均保证本地歌单曲目与封面干净回滚；返回实际新加入的曲目数。
+   */
+  async addSongsToPlaylist(playlistId: string, songs: readonly Song[]): Promise<number> {
+    if (songs.length === 0) return 0
+    const target = this.state.userPlaylists.find((item) => asString(item['id']) === playlistId)
+    if (target == null || target['isCollected'] === true) return 0
+
+    const existingIdentities = this.collectIdentitySet(listOfMaps(target['songs']))
+    const uniqueCandidates: Song[] = []
+    for (const song of songs) {
+      const identities = songIdentityValues(songToJson(song))
+      if (identities.size === 0 || this.hasIdentityOverlap(existingIdentities, identities)) continue
+      for (const id of identities) existingIdentities.add(id)
+      uniqueCandidates.push(song)
+    }
+    if (uniqueCandidates.length === 0) return 0
+
+    const generation = this.libraryGeneration
+    const resolvedSongs = await Promise.all(
+      uniqueCandidates.map((song) => this.resolvePlaybackMetadata(song)),
+    )
+    if (generation !== this.libraryGeneration) {
+      throw new LibraryMutationCancelled('Account library changed')
+    }
+
+    const currentPlaylist = this.state.userPlaylists.find(
+      (playlist) => asString(playlist['id']) === playlistId,
+    )
+    if (currentPlaylist == null || currentPlaylist['isCollected'] === true) {
+      throw new LibraryMutationCancelled('Playlist no longer exists')
+    }
+
+    const latestIdentities = this.collectIdentitySet(listOfMaps(currentPlaylist['songs']))
+    const resolvedEntries: Array<{
+      id: string
+      raw: Record<string, unknown>
+      identities: Set<string>
+    }> = []
+    for (const resolved of resolvedSongs) {
+      const raw = songToJson(resolved)
+      const identities = songIdentityValues(raw)
+      if (identities.size === 0 || this.hasIdentityOverlap(latestIdentities, identities)) continue
+      for (const id of identities) latestIdentities.add(id)
+      resolvedEntries.push({ id: resolved.id, raw, identities })
+    }
+    if (resolvedEntries.length === 0) return 0
+
+    const parentEntityKey = `playlist:${playlistId}`
+    const entityKeys = new Set<string>([
+      parentEntityKey,
+      ...resolvedEntries.map((entry) => `playlist-song:${playlistId}:${entry.id}`),
+    ])
+    const operationId = this.claimEntities(entityKeys)
+    const previousCover = coverUrlOf(currentPlaylist)
+    const resolvedCover =
+      resolvedEntries.map((entry) => coverUrlOf(entry.raw)).find((c) => c !== '') ?? ''
+    const wroteCover = previousCover === '' && resolvedCover !== ''
+
+    this.setState({
+      userPlaylists: this.state.userPlaylists.map((playlist) => {
+        if (asString(playlist['id']) !== playlistId) return playlist
+        const nextSongs = [...listOfMaps(playlist['songs']), ...resolvedEntries.map((e) => e.raw)]
+        return withBackfilledCover(
+          { ...playlist, songs: nextSongs, songCount: nextSongs.length },
+          resolvedCover,
+        )
+      }),
+    })
+
+    const resolvedSet = new Set(resolvedEntries.map((entry) => entry.raw))
+    try {
+      await this.enqueueRemoteMutation((committed) => {
+        let foundPlaylist = false
+        const userPlaylists = committed.userPlaylists.map((playlist) => {
+          if (asString(playlist['id']) !== playlistId) return playlist
+          foundPlaylist = true
+          const nextSongs = [...listOfMaps(playlist['songs'])]
+          const committedIdentities = this.collectIdentitySet(nextSongs)
+          for (const entry of resolvedEntries) {
+            if (!this.hasIdentityOverlap(committedIdentities, entry.identities)) {
+              nextSongs.push(entry.raw)
+              for (const id of entry.identities) committedIdentities.add(id)
+            }
+          }
+          return withBackfilledCover(
+            { ...playlist, songs: nextSongs, songCount: nextSongs.length },
+            resolvedCover,
+          )
+        })
+        if (!foundPlaylist) {
+          throw new Error('Playlist no longer exists')
+        }
+        return this.candidateLibrary(committed, { userPlaylists })
+      })
+      return resolvedEntries.length
+    } catch (error) {
+      this.setState({
+        userPlaylists: this.state.userPlaylists.map((playlist) => {
+          if (asString(playlist['id']) !== playlistId) return playlist
+          const nextSongs = listOfMaps(playlist['songs']).filter((item) => !resolvedSet.has(item))
+          const restoredCover =
+            wroteCover && coverUrlOf(playlist) === resolvedCover
+              ? { coverUrl: previousCover }
+              : {}
+          return {
+            ...playlist,
+            ...restoredCover,
+            songs: nextSongs,
+            songCount: nextSongs.length,
+          }
+        }),
+      })
+      if (
+        this.ownsEntity(parentEntityKey, operationId) &&
+        !this.committedLibrary.userPlaylists.some(
+          (playlist) => asString(playlist['id']) === playlistId,
+        )
+      ) {
+        this.setState({
+          userPlaylists: this.state.userPlaylists.filter(
+            (playlist) => asString(playlist['id']) !== playlistId,
+          ),
+        })
+      }
+      throw error
+    } finally {
+      for (const key of entityKeys) this.releaseEntity(key, operationId)
     }
   }
 

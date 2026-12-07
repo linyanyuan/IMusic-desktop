@@ -4,8 +4,8 @@
  * 由播控栏的专注按钮进入/退出（router.toggleFocus 记住来源路由）。
  */
 
-import { useEffect, useMemo, useRef } from 'react'
-import { Minimize2, Music4 } from 'lucide-react'
+import { useEffect, useMemo, useRef, type ReactNode } from 'react'
+import { Loader2, Minimize2, Music4, RefreshCw } from 'lucide-react'
 import { Cover } from '../components/Cover'
 import { usePlayer, usePlayerTime } from '../contexts/PlayerContext'
 import { useSettings } from '../state/hooks'
@@ -61,6 +61,92 @@ export function FocusView() {
   }
 
   const cover = songCover(song)
+  const hasLyrics = player.lyrics.trim() !== ''
+
+  let lyricsBody: ReactNode
+  if (player.lyricsStatus === 'loading' && !hasLyrics) {
+    lyricsBody = (
+      <div
+        data-testid="focus-lyrics-loading"
+        className="flex items-center gap-3 text-secondary"
+      >
+        <Loader2 size={20} strokeWidth={1.75} className="animate-spin text-secondary/80" />
+        <p className="text-[15px]">正在匹配歌词…</p>
+      </div>
+    )
+  } else if (player.lyricsStatus === 'timeout' && !hasLyrics) {
+    lyricsBody = (
+      <div
+        data-testid="focus-lyrics-timeout"
+        className="flex flex-col items-start gap-3"
+      >
+        <p className="text-[15px] text-secondary">歌词加载超时</p>
+        <button
+          type="button"
+          data-testid="focus-lyrics-retry-btn"
+          onClick={player.retryLyrics}
+          className="inline-flex items-center gap-1.5 rounded-full bg-fill px-4 py-2 text-[13px] text-primary transition-colors hover:bg-hover"
+        >
+          <RefreshCw size={14} strokeWidth={1.75} />
+          重试
+        </button>
+      </div>
+    )
+  } else if (!hasLyrics) {
+    lyricsBody = (
+      <div
+        data-testid="focus-lyrics-empty"
+        className="flex flex-col items-start gap-3"
+      >
+        <p className="text-[15px] text-secondary">{player.lyricsNote || '暂无歌词'}</p>
+        <button
+          type="button"
+          data-testid="focus-lyrics-retry-btn"
+          onClick={player.retryLyrics}
+          className="inline-flex items-center gap-1.5 rounded-full bg-fill px-4 py-2 text-[13px] text-primary transition-colors hover:bg-hover"
+        >
+          <RefreshCw size={14} strokeWidth={1.75} />
+          重新匹配
+        </button>
+      </div>
+    )
+  } else if (lines.length > 0) {
+    lyricsBody = (
+      <div className="flex flex-col gap-1.5">
+        {lines.map((line, i) => {
+          const isActive = i === active
+          return (
+            <button
+              key={`${line.time}-${i}`}
+              ref={isActive ? activeRef : null}
+              type="button"
+              data-lyric-line={i}
+              data-lyric-time={line.time}
+              data-active={isActive ? 'true' : 'false'}
+              onClick={() => player.seek(line.time)}
+              style={{
+                fontSize: isActive ? lyricSize : Math.round(lyricSize * 0.78),
+                color: isActive ? accent : undefined,
+              }}
+              className={`shrink-0 whitespace-pre-line rounded-xl px-3 py-2 text-left leading-[1.45] transition-all duration-300 ${
+                isActive
+                  ? 'font-bold'
+                  : 'text-secondary/70 hover:bg-hover hover:text-primary'
+              }`}
+            >
+              {line.text === '' ? '♪' : line.text}
+            </button>
+          )
+        })}
+      </div>
+    )
+  } else {
+    lyricsBody = (
+      <div className="whitespace-pre-line text-[17px] leading-9 text-primary/85">
+        {plain.join('\n')}
+      </div>
+    )
+  }
 
   return (
     <div data-testid="focus-view" className="relative h-full overflow-hidden">
@@ -99,46 +185,23 @@ export function FocusView() {
 
         {/* 右：大字号歌词 */}
         <div className="relative min-w-0 flex-1">
+          {player.lyricsStatus === 'loaded' && player.lyricsEstimated && (
+            <div className="pointer-events-none absolute left-3 top-2 z-10">
+              <span
+                data-testid="focus-lyrics-estimated-badge"
+                title={player.lyricsNote || '歌词时间轴为估算值，可能与音频略有偏差'}
+                className="inline-flex items-center rounded-full bg-card/70 px-2.5 py-1 text-[11px] text-secondary backdrop-blur"
+              >
+                估算时间轴
+              </span>
+            </div>
+          )}
           <div
             ref={scrollRef}
             data-testid="focus-lyrics"
             className="h-[calc(100vh-220px)] overflow-y-auto py-[35vh] pr-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
-            {player.lyrics.trim() === '' ? (
-              <p className="text-[15px] text-secondary">暂无歌词</p>
-            ) : lines.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                {lines.map((line, i) => {
-                  const isActive = i === active
-                  return (
-                    <button
-                      key={`${line.time}-${i}`}
-                      ref={isActive ? activeRef : null}
-                      type="button"
-                      data-lyric-line={i}
-                      data-lyric-time={line.time}
-                      data-active={isActive ? 'true' : 'false'}
-                      onClick={() => player.seek(line.time)}
-                      style={{
-                        fontSize: isActive ? lyricSize : Math.round(lyricSize * 0.78),
-                        color: isActive ? accent : undefined,
-                      }}
-                      className={`shrink-0 whitespace-pre-line rounded-xl px-3 py-2 text-left leading-[1.45] transition-all duration-300 ${
-                        isActive
-                          ? 'font-bold'
-                          : 'text-secondary/70 hover:bg-hover hover:text-primary'
-                      }`}
-                    >
-                      {line.text === '' ? '♪' : line.text}
-                    </button>
-                  )
-                })}
-              </div>
-            ) : (
-              <div className="whitespace-pre-line text-[17px] leading-9 text-primary/85">
-                {plain.join('\n')}
-              </div>
-            )}
+            {lyricsBody}
           </div>
         </div>
       </div>
