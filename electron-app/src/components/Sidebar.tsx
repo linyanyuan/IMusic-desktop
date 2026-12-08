@@ -8,6 +8,7 @@ import { UserAvatar } from './UserAvatar'
 import { Cover } from './Cover'
 import { Modal } from './Modal'
 import { DeskRoute, useRoute } from '../state/route'
+import { useDownloadManager } from '../state/downloadManager'
 import { useAuth, useLibrary } from '../state/hooks'
 import { playlistCover } from '../state/songUtils'
 
@@ -17,12 +18,14 @@ function NavItem({
   label,
   onClick,
   testid,
+  badge,
 }: {
   active: boolean
   icon: React.ReactNode
   label: string
   onClick: () => void
   testid?: string
+  badge?: React.ReactNode
 }) {
   return (
     <button
@@ -37,6 +40,7 @@ function NavItem({
     >
       {icon}
       <span className="truncate">{label}</span>
+      {badge}
     </button>
   )
 }
@@ -56,6 +60,7 @@ export function Sidebar() {
   const route = useRoute()
   const library = useLibrary()
   const auth = useAuth()
+  const downloads = useDownloadManager()
   const [query, setQuery] = useState('')
   const [searchFocused, setSearchFocused] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -152,6 +157,16 @@ export function Sidebar() {
             label="我的音乐"
             testid="nav-library"
             onClick={() => route.go(DeskRoute.Library)}
+            badge={
+              downloads.activeCount > 0 ? (
+                <span
+                  data-testid="nav-download-badge"
+                  className="ml-auto flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-accent px-1.5 text-[10.5px] font-semibold tabular-nums leading-none text-white"
+                >
+                  {downloads.activeCount > 99 ? '99+' : downloads.activeCount}
+                </span>
+              ) : undefined
+            }
           />
         </div>
 

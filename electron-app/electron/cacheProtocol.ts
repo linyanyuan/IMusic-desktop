@@ -26,6 +26,7 @@ export function registerAudioSchemeAsPrivileged(): void {
 const MIME_BY_EXT: Record<string, string> = {
   '.m4a': 'audio/mp4',
   '.mp3': 'audio/mpeg',
+  '.flac': 'audio/flac',
 }
 
 /** 复用 audioCache 的目录解析（含用户在设置页指定的缓存目录），再走完整完整性校验 */
@@ -36,9 +37,11 @@ async function resolveByToken(
   const report = await verifyCachedFile(p)
   if (!report.ok) return null
   const mime =
-    report.kind === 'mp3'
-      ? (MIME_BY_EXT['.mp3'] ?? 'audio/mpeg')
-      : (MIME_BY_EXT['.m4a'] ?? 'audio/mp4')
+    report.kind === 'flac'
+      ? (MIME_BY_EXT['.flac'] ?? 'audio/flac')
+      : report.kind === 'mp3'
+        ? (MIME_BY_EXT['.mp3'] ?? 'audio/mpeg')
+        : (MIME_BY_EXT['.m4a'] ?? 'audio/mp4')
   return { path: p, mime }
 }
 

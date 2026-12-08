@@ -14,10 +14,10 @@ import {
   toggleSelectAllVisible,
   toggleSelectionId,
 } from '../state/batchSelection'
+import { enqueueDownloadBatch } from '../state/downloadManager'
 import { useAuth, useLibrary } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
 import { showNotice } from '../state/notice'
-import { cacheSongsSequentially } from '../state/offlineCache'
 import { useRoute } from '../state/route'
 import { durationSeconds, formatTime, songCover } from '../state/songUtils'
 import { AddToPlaylistModal } from './AddToPlaylistModal'
@@ -247,23 +247,14 @@ export function SongTable({
   }
 
   const handleBatchCache = () => {
-    if (selectedSongs.length === 0 || batchBusy || !canCache) return
-    const targets = [...selectedSongs]
-    setBatchBusy(true)
-    showNotice(`开始缓存 ${targets.length} 首歌曲…`)
-    void cacheSongsSequentially(targets, () => {})
-      .then((result) => {
-        const failedText =
-          result.failed.length > 0 ? `，失败 ${result.failed.length} 首` : ''
-        showNotice(`批量缓存完成：成功 ${result.ok} 首${failedText}`)
-        exitSelection()
-      })
-      .catch((e: unknown) => {
-        showNotice(`批量缓存失败：${e instanceof Error ? e.message : String(e)}`)
-      })
-      .finally(() => {
-        setBatchBusy(false)
-      })
+    if (selectedSongs.length === 0 || !canCache) return
+    const added = enqueueDownloadBatch(selectedSongs)
+    showNotice(
+      added > 0
+        ? `已将 ${added} 首歌曲加入下载队列`
+        : '所选歌曲已全部在本地或下载队列中',
+    )
+    exitSelection()
   }
 
   const handleBatchRemove = () => {

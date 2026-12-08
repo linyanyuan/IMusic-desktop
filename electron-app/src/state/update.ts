@@ -10,6 +10,14 @@
 
 import { useSyncExternalStore } from 'react'
 
+/** 后台定时静默检查更新间隔（6 小时） */
+export const BACKGROUND_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
+
+const SKIPPED_UPDATE_VERSION_KEY = 'update_skipped_version'
+
+/** 无 DOM / localStorage 不可用环境下的内存降级槽 */
+let memorySkippedVersion: string | null = null
+
 export type UpdateState =
   | { kind: 'idle' }
   | { kind: 'checking' }
@@ -50,7 +58,70 @@ export function currentUpdateState(): UpdateState {
 }
 
 function api(): Window['imusicAPI'] | undefined {
-  return window.imusicAPI
+  return typeof window === 'undefined' ? undefined : window.imusicAPI
+}
+
+function getLocalStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
+  try {
+    if (
+      typeof globalThis !== 'undefined' &&
+      'localStorage' in globalThis &&
+      globalThis.localStorage != null
+    ) {
+      return globalThis.localStorage
+    }
+  } catch {
+    // 隐私模式或无 DOM 环境走内存降级
+  }
+  return null
+}
+
+/** 读取已跳过的版本号；未设置返回 null */
+export function getSkippedUpdateVersion(): string | null {
+  const storage = getLocalStorage()
+  if (storage != null) {
+    try {
+      const raw = storage.getItem(SKIPPED_UPDATE_VERSION_KEY)?.trim() ?? ''
+      return raw.length > 0 ? raw : null
+    } catch {
+      return memorySkippedVersion
+    }
+  }
+  return memorySkippedVersion
+}
+
+function setSkippedUpdateVersion(version: string): void {
+  const trimmed = version.trim()
+  if (trimmed === '') return
+  memorySkippedVersion = trimmed
+  const storage = getLocalStorage()
+  if (storage != null) {
+    try {
+      storage.setItem(SKIPPED_UPDATE_VERSION_KEY, trimmed)
+    } catch {
+      // 存储配额满等情况静默降级内存
+    }
+  }
+}
+
+/** 清除跳过版本记录 */
+export function clearSkippedUpdateVersion(): void {
+  memorySkippedVersion = null
+  const storage = getLocalStorage()
+  if (storage != null) {
+    try {
+      storage.removeItem(SKIPPED_UPDATE_VERSION_KEY)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** 跳过当前发现的新版本并关闭更新弹窗 */
+export function skipCurrentUpdate(): void {
+  if (state.kind !== 'available') return
+  setSkippedUpdateVersion(state.manifest.version)
+  publish({ kind: 'idle' })
 }
 
 /** 读取当前版本（启动时调一次即可） */
@@ -101,6 +172,10 @@ export async function checkForUpdate(manual: boolean): Promise<void> {
   try {
     const result = await bridge.updateCheck(manual)
     if (result.available && result.remote != null) {
+      if (!manual && result.remote.version === getSkippedUpdateVersion()) {
+        publish({ kind: 'idle' })
+        return
+      }
       publish({ kind: 'available', manifest: result.remote })
       return
     }
@@ -124,6 +199,9 @@ export async function downloadUpdate(): Promise<void> {
   if (current.kind !== 'available') return
 
   const manifest = current.manifest
+  if (getSkippedUpdateVersion() === manifest.version) {
+    clearSkippedUpdateVersion()
+  }
   publish({ kind: 'downloading', manifest, received: 0, total: null })
   try {
     const { filePath } = await bridge.updateDownload(manifest)

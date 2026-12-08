@@ -17,6 +17,7 @@
 import { createDefaultStorage, type KeyValueStorage } from './storage'
 import { ShortcutSettings } from './shortcutSettings'
 import { normalizeKeyList } from './chkszKeyPool'
+import type { DownloadQuality } from './models'
 
 /** 构建期注入的兜底 key；仓库内不硬编码真实 key。导出供 runtime 在 Key 池为空时兜底 */
 // SAFETY: import.meta.env 的类型由 Vite 在构建期注入，独立 tsc 类型检查时没有
@@ -35,6 +36,8 @@ export interface AppSettingsSnapshot {
   chkszApiKeys: string[]
   /** 外观：浅色 / 深色 / 跟随系统（设置页三选一） */
   themeMode: ThemeMode
+  /** 下载首选音质（lossless / high / standard） */
+  downloadQuality: DownloadQuality
   shortcutSettings: ShortcutSettings
 }
 
@@ -50,6 +53,7 @@ const DEFAULTS: AppSettingsSnapshot = {
   // 池默认空；构建期注入的 key 由 client 层兜底，不混进池（否则会把内置 key 展示给用户）
   chkszApiKeys: [],
   themeMode: 'system',
+  downloadQuality: 'high',
   shortcutSettings: ShortcutSettings.defaults(),
 }
 
@@ -62,6 +66,7 @@ export const APP_SETTINGS_KEYS = {
   lyricsColor: 'settings_lyrics_color',
   chkszApiKeys: 'settings_chksz_api_keys',
   themeMode: 'settings_theme_mode',
+  downloadQuality: 'settings_download_quality',
   shortcutSettings: 'settings_shortcuts',
 } as const
 
@@ -110,6 +115,7 @@ export class AppSettings {
       // Key 池；首次读取时把旧版单 key 迁移进来（见 loadChkszApiKeys）
       chkszApiKeys: loadChkszApiKeys(s),
       themeMode: normalizeThemeMode(s.getString(APP_SETTINGS_KEYS.themeMode)),
+      downloadQuality: normalizeDownloadQuality(s.getString(APP_SETTINGS_KEYS.downloadQuality)),
       shortcutSettings: loadShortcutSettings(s),
     }
   }
@@ -145,6 +151,10 @@ export class AppSettings {
 
   get themeMode(): ThemeMode {
     return this.snapshot.themeMode
+  }
+
+  get downloadQuality(): DownloadQuality {
+    return this.snapshot.downloadQuality
   }
 
   get shortcutSettings(): ShortcutSettings {
@@ -200,6 +210,12 @@ export class AppSettings {
     this.storage.setString(APP_SETTINGS_KEYS.themeMode, mode)
     this.watchSystemTheme(mode)
     this.applyTheme(mode)
+  }
+
+  setDownloadQuality(value: DownloadQuality): void {
+    const normalized = normalizeDownloadQuality(value)
+    this.update({ downloadQuality: normalized })
+    this.storage.setString(APP_SETTINGS_KEYS.downloadQuality, normalized)
   }
 
   /** 把主题落到 DOM：只切 html.dark 类，具体颜色由 CSS 变量接管（React 无需参与） */
@@ -324,6 +340,11 @@ function parseBool(raw: string | null, fallback: boolean): boolean {
 /** 收窄到三值之一；非法/缺失（旧版本存储、脏数据）一律回落到 system */
 export function normalizeThemeMode(raw: unknown): ThemeMode {
   return raw === 'light' || raw === 'dark' || raw === 'system' ? raw : 'system'
+}
+
+/** 收窄到三档下载音质之一；非法/缺失（旧版本存储、脏数据）一律回落到 high */
+export function normalizeDownloadQuality(raw: unknown): DownloadQuality {
+  return raw === 'lossless' || raw === 'high' || raw === 'standard' ? raw : 'high'
 }
 
 /** 「跟随系统」时实际是否应用暗色（纯函数，便于单测） */

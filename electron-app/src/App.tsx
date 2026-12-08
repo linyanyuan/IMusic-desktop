@@ -28,7 +28,11 @@ import { UpdateDialog } from './components/UpdateDialog'
 import { NoticeToast } from './components/NoticeToast'
 import { DesktopLyricsBridge } from './components/DesktopLyricsBridge'
 import { MediaSessionBridge } from './components/MediaSessionBridge'
-import { checkForUpdate, loadAppVersion } from './state/update'
+import {
+  BACKGROUND_UPDATE_CHECK_INTERVAL_MS,
+  checkForUpdate,
+  loadAppVersion,
+} from './state/update'
 
 function MainContent() {
   const route = useRoute()
@@ -148,6 +152,14 @@ function Bootstrap() {
       await loadAppVersion()
       await checkForUpdate(false)
     })()
+
+    const updateTimer = window.setInterval(() => {
+      void checkForUpdate(false)
+    }, BACKGROUND_UPDATE_CHECK_INTERVAL_MS)
+
+    return () => {
+      window.clearInterval(updateTimer)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 

@@ -13,6 +13,7 @@ import {
   dismissUpdate,
   downloadUpdate,
   installAndQuit,
+  skipCurrentUpdate,
   useUpdateState,
 } from '../state/update'
 
@@ -53,34 +54,50 @@ function ProgressBody({ received, total }: { received: number; total: number | n
 }
 
 function Actions({
+  onLeft,
   onSecondary,
   onPrimary,
 }: {
+  onLeft?: { label: string; action: string; onClick: () => void }
   onSecondary?: { label: string; action: string; onClick: () => void }
   onPrimary?: { label: string; action: string; onClick: () => void }
 }) {
   return (
-    <div className="flex justify-end gap-2 pt-1">
-      {onSecondary != null && (
-        <button
-          type="button"
-          data-update-action={onSecondary.action}
-          onClick={onSecondary.onClick}
-          className="rounded-md px-3.5 py-2 text-[13px] text-secondary transition-colors hover:bg-hover"
-        >
-          {onSecondary.label}
-        </button>
-      )}
-      {onPrimary != null && (
-        <button
-          type="button"
-          data-update-action={onPrimary.action}
-          onClick={onPrimary.onClick}
-          className="rounded-md bg-accent px-4.5 py-2 text-[13px] font-medium text-white transition-opacity hover:opacity-90"
-        >
-          {onPrimary.label}
-        </button>
-      )}
+    <div className="flex items-center justify-between gap-2 pt-1">
+      <div>
+        {onLeft != null && (
+          <button
+            type="button"
+            data-update-action={onLeft.action}
+            onClick={onLeft.onClick}
+            className="rounded-md px-2 py-2 text-[12px] text-secondary transition-colors hover:bg-hover hover:text-primary"
+          >
+            {onLeft.label}
+          </button>
+        )}
+      </div>
+      <div className="flex items-center gap-2">
+        {onSecondary != null && (
+          <button
+            type="button"
+            data-update-action={onSecondary.action}
+            onClick={onSecondary.onClick}
+            className="rounded-md px-3.5 py-2 text-[13px] text-secondary transition-colors hover:bg-hover"
+          >
+            {onSecondary.label}
+          </button>
+        )}
+        {onPrimary != null && (
+          <button
+            type="button"
+            data-update-action={onPrimary.action}
+            onClick={onPrimary.onClick}
+            className="rounded-md bg-accent px-4.5 py-2 text-[13px] font-medium text-white transition-opacity hover:opacity-90"
+          >
+            {onPrimary.label}
+          </button>
+        )}
+      </div>
     </div>
   )
 }
@@ -117,13 +134,14 @@ export function UpdateDialog() {
           />
         )}
         {state.kind === 'error' && (
-          <div className="rounded-md border border-black/5 bg-hover p-3 text-[14px] leading-relaxed text-[#B25000]">
+          <div className="rounded-md border border-black/5 bg-hover p-3 text-[14px] leading-relaxed text-accent">
             {state.message}
           </div>
         )}
 
         {state.kind === 'available' && (
           <Actions
+            onLeft={{ label: '跳过此版本', action: 'skip', onClick: skipCurrentUpdate }}
             onSecondary={{ label: '稍后', action: 'dismiss', onClick: dismissUpdate }}
             onPrimary={{
               label: '立即下载',

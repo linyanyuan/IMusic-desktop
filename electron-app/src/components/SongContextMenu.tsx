@@ -9,6 +9,7 @@ import {
   CheckSquare,
   Copy,
   Download,
+  FolderOpen,
   Heart,
   Info,
   ListEnd,
@@ -20,8 +21,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import type { Song } from '../services/models'
+import { enqueueDownloadSong, removeCompletedDownload } from '../state/downloadManager'
 import { showNotice } from '../state/notice'
-import { cacheSong } from '../state/offlineCache'
 
 export interface SongContextMenuProps {
   open: boolean
@@ -190,23 +191,32 @@ export function SongContextMenu({
 
   const handleCacheAdd = () => {
     onClose()
-    void cacheSong(activeSong)
-      .then(() => {
-        showNotice(`已缓存《${activeSong.title}》`)
-      })
-      .catch((e: unknown) => {
-        showNotice(`缓存失败：${e instanceof Error ? e.message : String(e)}`)
-      })
+    enqueueDownloadSong(activeSong)
+    showNotice(`已加入下载队列：${activeSong.title}`)
+  }
+
+  const handleCacheReveal = () => {
+    onClose()
+    void (async () => {
+      try {
+        const ok = await window.imusicAPI?.cacheRevealItem?.(activeSong.id)
+        if (ok === false) {
+          showNotice('未找到对应的本地文件')
+        }
+      } catch (e: unknown) {
+        showNotice(`打开文件位置失败：${e instanceof Error ? e.message : String(e)}`)
+      }
+    })()
   }
 
   const handleCacheRemove = () => {
     onClose()
     void (async () => {
       try {
-        await window.imusicAPI?.cacheRemove(activeSong.id)
-        showNotice(`已删除《${activeSong.title}》的本地缓存`)
+        await removeCompletedDownload(activeSong.id)
+        showNotice(`已删除《${activeSong.title}》的本地文件`)
       } catch (e: unknown) {
-        showNotice(`删除缓存失败：${e instanceof Error ? e.message : String(e)}`)
+        showNotice(`删除本地文件失败：${e instanceof Error ? e.message : String(e)}`)
       }
     })()
   }
@@ -309,6 +319,16 @@ export function SongContextMenu({
     } else if (cacheProbe.cached) {
       libraryGroup.push(
         <button
+          key="cache-reveal"
+          type="button"
+          data-testid="song-cache-reveal"
+          onClick={handleCacheReveal}
+          className={itemClass}
+        >
+          <FolderOpen size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
+          <span className="truncate">在文件夹中显示</span>
+        </button>,
+        <button
           key="cache-remove"
           type="button"
           data-testid="song-cache-remove"
@@ -316,7 +336,7 @@ export function SongContextMenu({
           className={dangerItemClass}
         >
           <Trash2 size={14} strokeWidth={1.85} className="shrink-0" />
-          <span className="truncate">删除本地缓存</span>
+          <span className="truncate">删除本地文件</span>
         </button>,
       )
     } else {
@@ -329,7 +349,7 @@ export function SongContextMenu({
           className={itemClass}
         >
           <Download size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
-          <span className="truncate">缓存到本地</span>
+          <span className="truncate">下载到本地</span>
         </button>,
       )
     }

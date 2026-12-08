@@ -1,6 +1,6 @@
 /**
  * 我的音乐 —— 对应 Flutter DesktopLibraryScreen：
- * 四个标签页（我喜欢的音乐 / 我的歌单 / 播放历史 / 离线缓存）。
+ * 四个标签页（我喜欢的音乐 / 我的歌单 / 播放历史 / 下载管理）。
  */
 
 import { useCallback, useEffect, useState } from 'react'
@@ -10,9 +10,13 @@ import {
   Clock,
   HardDrive,
   Download,
+  FolderOpen,
   Play,
+  RefreshCw,
+  RotateCcw,
   Shuffle,
   Trash2,
+  X,
   ChevronRight,
 } from 'lucide-react'
 import { SongTable } from '../components/SongTable'
@@ -22,219 +26,571 @@ import { usePlayer } from '../contexts/PlayerContext'
 import { useAuth, useLibrary } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
 import { DeskRoute, useRoute } from '../state/route'
-import { durationSeconds, formatTotalDuration, playlistCover } from '../state/songUtils'
+import { durationSeconds, formatTotalDuration, playlistCover, songCover } from '../state/songUtils'
 import { formatBytes } from '../state/format'
-import { cacheSongsSequentially } from '../state/offlineCache'
+import { showNotice } from '../state/notice'
+import {
+  cancelAllActiveDownloads,
+  cancelDownloadTask,
+  clearAllCompletedDownloads,
+  clearFailedDownloads,
+  downloadQualityShortLabel,
+  downloadStageLabel,
+  enqueueDownloadBatch,
+  isRunningStage,
+  refreshCompletedDownloads,
+  removeCompletedDownload,
+  retryAllFailedDownloads,
+  retryDownloadTask,
+  useDownloadManager,
+} from '../state/downloadManager'
+import type { RawSong } from '../services/musicProvider'
 import type { Song } from '../services/models'
 
 type TabId = 'liked' | 'playlists' | 'history' | 'offline'
+type DownloadSubTab = 'completed' | 'queue'
 
 const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: 'liked', label: '我喜欢的音乐', icon: <Heart size={14} strokeWidth={1.75} /> },
   { id: 'playlists', label: '我的歌单', icon: <ListMusic size={14} strokeWidth={1.75} /> },
   { id: 'history', label: '播放历史', icon: <Clock size={14} strokeWidth={1.75} /> },
-  { id: 'offline', label: '离线缓存', icon: <HardDrive size={14} strokeWidth={1.75} /> },
+  { id: 'offline', label: '下载管理', icon: <Download size={14} strokeWidth={1.75} /> },
 ]
 
-/** 离线缓存面板：统计/列表/删除/批量下载都走主进程 audioCache */
+function cachedTrackToRawSong(track: CachedTrack): RawSong {
+  return {
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    source: track.source,
+    ...(track.coverUrl != null && track.coverUrl !== '' ? { coverUrl: track.coverUrl } : {}),
+  }
+}
+
+/** 下载管理中心面板：已完成本地文件 + 全局并发下载队列 */
 function OfflinePanel() {
   const library = useLibrary()
+  const player = usePlayer()
+  const downloads = useDownloadManager()
   const liked = library.likedSongs
-  const [stats, setStats] = useState<{ fileCount: number; totalBytes: number; directory: string } | null>(
-    null,
-  )
-  const [tracks, setTracks] = useState<CachedTrack[]>([])
-  const [note, setNote] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  /** 批量缓存进度：done 为当前正在处理第几首（1 起），null 表示未在缓存 */
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
 
-  const refresh = useCallback(async () => {
+  const [subTab, setSubTab] = useState<DownloadSubTab>(() =>
+    downloads.tasks.length > 0 ? 'queue' : 'completed',
+  )
+  const [stats, setStats] = useState<{
+    fileCount: number
+    totalBytes: number
+    directory: string
+  } | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const refreshStats = useCallback(async () => {
     const api = window.imusicAPI
     if (api == null) return
     try {
-      const [nextStats, nextTracks] = await Promise.all([api.cacheStats(), api.cacheList()])
+      const nextStats = await api.cacheStats()
       setStats(nextStats)
-      setTracks(nextTracks)
     } catch (e) {
-      setNote(`读取缓存信息失败：${String(e)}`)
+      showNotice(`读取下载目录信息失败：${e instanceof Error ? e.message : String(e)}`)
     }
   }, [])
 
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshCompletedDownloads(), refreshStats()])
+  }, [refreshStats])
+
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    void refreshAll()
+  }, [refreshAll])
 
-  const clear = async () => {
-    const api = window.imusicAPI
-    if (api == null || busy) return
+  // 当已完成曲目列表变化（后台任务完成或单条删除）时，保持顶部统计卡片同步
+  useEffect(() => {
+    void refreshStats()
+  }, [downloads.completed.length, downloads.totalCompletedBytes, refreshStats])
+
+  const handleDownloadLiked = () => {
+    if (liked.length === 0) return
+    const added = enqueueDownloadBatch(liked)
+    setSubTab('queue')
+    showNotice(
+      added > 0
+        ? `已将 ${added} 首歌曲加入下载队列`
+        : '我喜欢的音乐已全部在本地或下载队列中',
+    )
+  }
+
+  const handleOpenDirectory = async () => {
+    try {
+      const ok = await window.imusicAPI?.cacheOpenDirectory?.()
+      if (ok === false) {
+        showNotice('打开下载目录失败')
+      }
+    } catch (e) {
+      showNotice(`打开下载目录失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const handleClearCompleted = async () => {
+    if (busy || downloads.completed.length === 0) return
     setBusy(true)
     try {
-      const result = await api.cacheClear()
-      setNote(`已清理 ${result.removed} 个文件，释放 ${formatBytes(result.freedBytes)}`)
-      await refresh()
+      const result = await clearAllCompletedDownloads()
+      if (result != null) {
+        showNotice(`已清理 ${result.removed} 个文件，释放 ${formatBytes(result.freedBytes)}`)
+      }
+      await refreshStats()
     } catch (e) {
-      setNote(`清理失败：${String(e)}`)
+      showNotice(`清理失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setBusy(false)
     }
   }
 
-  const remove = async (id: string) => {
-    const api = window.imusicAPI
-    if (api == null || busy) return
+  const handleRemoveTrack = async (track: CachedTrack) => {
+    if (busy) return
     setBusy(true)
     try {
-      await api.cacheRemove(id)
-      await refresh()
+      await removeCompletedDownload(track.id)
+      await refreshStats()
+      showNotice(`已删除《${track.title}》的本地文件`)
     } catch (e) {
-      setNote(`删除失败：${String(e)}`)
+      showNotice(`删除失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setBusy(false)
     }
   }
 
-  /** 把我喜欢的音乐整批缓存到本地（串行，单首失败不中断） */
-  const cacheLiked = async () => {
-    const api = window.imusicAPI
-    if (api == null || busy || liked.length === 0) return
-    setBusy(true)
-    setNote(null)
-    setProgress({ done: 1, total: liked.length })
+  const handleRevealTrack = async (id: string) => {
     try {
-      const result = await cacheSongsSequentially(liked, (done, total) => {
-        setProgress({ done: done + 1, total })
-      })
-      const sample = result.failed
-        .slice(0, 2)
-        .map((f) => f.song.title)
-        .join('、')
-      setNote(
-        `缓存完成：成功 ${result.ok} 首` +
-          (result.failed.length > 0 ? `，失败 ${result.failed.length} 首（如：${sample}）` : ''),
-      )
-      await refresh()
+      const ok = await window.imusicAPI?.cacheRevealItem?.(id)
+      if (ok === false) {
+        showNotice('未找到对应的本地文件')
+      }
     } catch (e) {
-      setNote(`缓存失败：${String(e)}`)
-    } finally {
-      setProgress(null)
-      setBusy(false)
+      showNotice(`打开文件位置失败：${e instanceof Error ? e.message : String(e)}`)
     }
   }
 
-  /** 按钮文案：缓存进度 > 空列表 > 默认（用平铺 if/else，避免嵌套三元） */
-  let cacheLabel = '缓存我喜欢的音乐'
-  if (progress != null) {
-    cacheLabel = `缓存中 ${progress.done}/${progress.total}`
-  } else if (liked.length === 0) {
-    cacheLabel = '我喜欢的音乐为空'
+  const playCompletedAt = (index: number) => {
+    if (downloads.completed.length === 0) return
+    const queue = downloads.completed.map(cachedTrackToRawSong)
+    const target = queue[index >= 0 && index < queue.length ? index : 0]
+    if (target != null) {
+      player.playSong(target, queue)
+    }
   }
+
+  const playCompletedShuffled = () => {
+    if (downloads.completed.length === 0) return
+    const queue = downloads.completed.map(cachedTrackToRawSong)
+    for (let i = queue.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1))
+      const tmp = queue[i]
+      queue[i] = queue[j]
+      queue[j] = tmp
+    }
+    player.playSong(queue[0], queue)
+  }
+
+  const currentPlayingId = player.currentSong?.['id']?.toString() ?? null
+  const retryableCount = downloads.tasks.filter(
+    (t) => t.stage === 'failed' || t.stage === 'cancelled',
+  ).length
+  const displayedFileCount = stats != null ? stats.fileCount : downloads.completed.length
+  const displayedTotalBytes =
+    stats != null ? stats.totalBytes : downloads.totalCompletedBytes
 
   return (
     <div data-testid="library-offline" className="space-y-5">
+      {/* 顶部概览卡片 */}
       <div className="rounded-2xl border border-subtle bg-card/70 p-7">
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between gap-4">
           <div>
-            <h2 className="text-[22px] font-semibold tracking-tight text-primary">离线缓存</h2>
+            <h2 className="text-[22px] font-semibold tracking-tight text-primary">下载管理</h2>
             <p className="mt-1.5 text-[13px] text-secondary">
-              缓存的歌曲保存在本地，播放时优先使用本地文件，断网也能听。
+              已下载的歌曲保存在本地，播放时优先使用本地文件，断网也能畅听。
             </p>
           </div>
-          <HardDrive size={34} strokeWidth={1.25} className="text-accent" />
+          <HardDrive size={34} strokeWidth={1.25} className="shrink-0 text-accent" />
         </div>
 
         <div className="mt-6 grid grid-cols-2 gap-4">
           <div className="rounded-xl bg-fill/70 px-4 py-3">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-secondary">缓存文件</div>
-            <div data-testid="offline-file-count" className="mt-1 text-[22px] font-semibold tabular-nums text-primary">
-              {stats?.fileCount ?? '—'}
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-secondary">
+              本地文件
+            </div>
+            <div
+              data-testid="offline-file-count"
+              className="mt-1 text-[22px] font-semibold tabular-nums text-primary"
+            >
+              {displayedFileCount}
             </div>
           </div>
           <div className="rounded-xl bg-fill/70 px-4 py-3">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-secondary">占用空间</div>
-            <div data-testid="offline-total-bytes" className="mt-1 text-[22px] font-semibold tabular-nums text-primary">
-              {stats != null ? formatBytes(stats.totalBytes) : '—'}
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-secondary">
+              占用空间
+            </div>
+            <div
+              data-testid="offline-total-bytes"
+              className="mt-1 text-[22px] font-semibold tabular-nums text-primary"
+            >
+              {formatBytes(displayedTotalBytes)}
             </div>
           </div>
         </div>
 
         <div className="mt-4 truncate text-[12px] text-secondary" title={stats?.directory ?? ''}>
-          缓存目录：{stats?.directory ?? '读取中…'}
+          下载目录：{stats?.directory ?? '读取中…'}
         </div>
 
-        <div className="mt-5 flex items-center gap-3">
+        <div className="mt-5 flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             data-testid="offline-cache-liked"
-            disabled={busy || liked.length === 0}
-            onClick={() => void cacheLiked()}
+            disabled={liked.length === 0}
+            onClick={handleDownloadLiked}
             className="flex items-center gap-2 rounded-full bg-accent px-4 py-2 text-[13px] font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-40"
           >
             <Download size={14} strokeWidth={1.75} />
-            {cacheLabel}
+            {liked.length === 0 ? '我喜欢的音乐为空' : '下载我喜欢的音乐'}
           </button>
           <button
             type="button"
-            disabled={busy || (stats?.fileCount ?? 0) === 0}
-            onClick={() => void clear()}
+            data-testid="downloads-open-dir"
+            onClick={() => void handleOpenDirectory()}
+            className="flex items-center gap-2 rounded-full bg-fill px-4 py-2 text-[13px] text-primary transition-colors hover:bg-hover"
+          >
+            <FolderOpen size={14} strokeWidth={1.75} className="text-secondary" />
+            打开目录
+          </button>
+          <button
+            type="button"
+            disabled={busy || downloads.completed.length === 0}
+            onClick={() => void handleClearCompleted()}
             className="flex items-center gap-2 rounded-full bg-fill px-4 py-2 text-[13px] text-secondary transition-colors hover:bg-hover hover:text-accent disabled:opacity-40"
           >
             <Trash2 size={14} strokeWidth={1.75} />
-            清空缓存
+            清空本地文件
           </button>
           <button
             type="button"
-            onClick={() => void refresh()}
-            className="rounded-full px-4 py-2 text-[13px] text-secondary transition-colors hover:bg-hover"
+            onClick={() => void refreshAll()}
+            className="flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] text-secondary transition-colors hover:bg-hover hover:text-primary"
           >
+            <RefreshCw size={13} strokeWidth={1.75} />
             刷新
           </button>
-          {note != null && <span className="text-[12px] text-secondary">{note}</span>}
         </div>
       </div>
 
-      {/* 已缓存歌曲列表 */}
+      {/* 双子视图切换分段胶囊 + 内容卡片 */}
       <div className="rounded-2xl border border-subtle bg-card/70 p-7">
-        <h3 className="text-[15px] font-semibold text-primary">已缓存歌曲</h3>
-        {tracks.length === 0 ? (
-          <div className="py-10 text-center text-[13px] text-secondary">还没有缓存任何歌曲</div>
-        ) : (
-          <div data-testid="offline-song-list" className="mt-4 divide-y divide-subtle">
-            {tracks.map((track) => (
-              <div
-                key={track.id}
-                data-testid="offline-song-row"
-                className="flex items-center gap-3 py-2.5"
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1 rounded-full bg-fill p-1">
+            <button
+              type="button"
+              data-testid="downloads-subtab-completed"
+              onClick={() => setSubTab('completed')}
+              className={`rounded-full px-4 py-1.5 text-[13px] transition-colors ${
+                subTab === 'completed'
+                  ? 'bg-card font-medium text-primary shadow-sm'
+                  : 'text-secondary hover:text-primary'
+              }`}
+            >
+              已完成 ({downloads.completed.length})
+            </button>
+            <button
+              type="button"
+              data-testid="downloads-subtab-queue"
+              onClick={() => setSubTab('queue')}
+              className={`flex items-center gap-1.5 rounded-full px-4 py-1.5 text-[13px] transition-colors ${
+                subTab === 'queue'
+                  ? 'bg-card font-medium text-primary shadow-sm'
+                  : 'text-secondary hover:text-primary'
+              }`}
+            >
+              <span>正在下载 ({downloads.tasks.length})</span>
+              {downloads.activeCount > 0 && (
+                <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+
+          {/* 子视图右侧工具条 */}
+          {subTab === 'completed' && downloads.completed.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-[12.5px] text-secondary tabular-nums">
+                共 {downloads.completed.length} 首 · {formatBytes(downloads.totalCompletedBytes)}
+              </span>
+              <button
+                type="button"
+                data-testid="downloads-play-all"
+                onClick={() => playCompletedAt(0)}
+                className="flex items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-accent-hover"
               >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13.5px] font-medium text-primary" title={track.title}>
-                    {track.title}
-                  </div>
-                  <div className="truncate text-[12px] text-secondary" title={track.artist}>
-                    {track.artist}
-                  </div>
-                </div>
-                <span className="shrink-0 rounded bg-fill px-1.5 py-0.5 text-[10px] text-secondary">
-                  {track.source}
-                </span>
-                <span className="w-[74px] shrink-0 text-right text-[12px] tabular-nums text-secondary">
-                  {formatBytes(track.bytes)}
-                </span>
-                <span className="hidden w-[90px] shrink-0 text-right text-[12px] text-secondary sm:block">
-                  {new Date(track.cachedAt).toLocaleDateString()}
-                </span>
+                <Play size={13} strokeWidth={2} fill="currentColor" />
+                播放全部
+              </button>
+              <button
+                type="button"
+                onClick={playCompletedShuffled}
+                className="flex items-center gap-1.5 rounded-full bg-fill px-3.5 py-1.5 text-[12.5px] font-medium text-accent transition-colors hover:bg-hover"
+              >
+                <Shuffle size={13} strokeWidth={2} />
+                随机播放
+              </button>
+            </div>
+          )}
+
+          {subTab === 'queue' && (retryableCount > 0 || downloads.activeCount > 0) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {retryableCount > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => retryAllFailedDownloads()}
+                    className="flex items-center gap-1.5 rounded-full bg-fill px-3.5 py-1.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover"
+                  >
+                    <RotateCcw size={13} strokeWidth={1.85} />
+                    全部重试
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => clearFailedDownloads()}
+                    className="flex items-center gap-1.5 rounded-full bg-fill px-3.5 py-1.5 text-[12.5px] text-secondary transition-colors hover:bg-hover hover:text-accent"
+                  >
+                    <Trash2 size={13} strokeWidth={1.85} />
+                    清空失败
+                  </button>
+                </>
+              )}
+              {downloads.activeCount > 0 && (
                 <button
                   type="button"
-                  data-testid="offline-song-remove"
-                  disabled={busy}
-                  onClick={() => void remove(track.id)}
-                  className="flex shrink-0 items-center gap-1 rounded-full bg-fill px-2.5 py-1 text-[12px] text-secondary transition-colors hover:bg-hover hover:text-accent disabled:opacity-40"
+                  onClick={() => cancelAllActiveDownloads()}
+                  className="flex items-center gap-1.5 rounded-full bg-fill px-3.5 py-1.5 text-[12.5px] text-secondary transition-colors hover:bg-hover hover:text-accent"
                 >
-                  <Trash2 size={12} strokeWidth={1.75} />
-                  删除
+                  <X size={13} strokeWidth={2} />
+                  取消全部
                 </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 已完成列表 */}
+        {subTab === 'completed' && (
+          <div className="mt-5">
+            {downloads.completed.length === 0 ? (
+              <div className="py-10 text-center text-[13px] text-secondary">
+                {downloads.loadingCompleted ? '正在读取本地文件…' : '还没有下载任何歌曲'}
               </div>
-            ))}
+            ) : (
+              <div data-testid="offline-song-list" className="divide-y divide-subtle">
+                {downloads.completed.map((track, index) => {
+                  const isCurrent = currentPlayingId != null && currentPlayingId === track.id
+                  const formatLabel = track.format || track.source
+                  return (
+                    <div
+                      key={track.id}
+                      data-testid="offline-song-row"
+                      onClick={() => playCompletedAt(index)}
+                      className={`group flex cursor-pointer items-center gap-3 rounded-xl px-2.5 py-2.5 transition-colors hover:bg-hover ${
+                        isCurrent ? 'bg-accent/[0.06]' : ''
+                      }`}
+                    >
+                      <div className="relative shrink-0">
+                        <Cover
+                          src={track.coverUrl ?? ''}
+                          size={40}
+                          radius="rounded-lg"
+                          iconSize={15}
+                          seed={track.id || track.title}
+                        />
+                        <button
+                          type="button"
+                          aria-label={`播放 ${track.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            playCompletedAt(index)
+                          }}
+                          className="absolute inset-0 flex items-center justify-center rounded-lg bg-primary/45 text-white opacity-0 transition-opacity group-hover:opacity-100"
+                        >
+                          <Play size={14} strokeWidth={2} fill="currentColor" />
+                        </button>
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`truncate text-[13.5px] font-medium ${
+                            isCurrent ? 'text-accent' : 'text-primary'
+                          }`}
+                          title={track.title}
+                        >
+                          {track.title}
+                        </div>
+                        <div className="truncate text-[12px] text-secondary" title={track.artist}>
+                          {track.artist}
+                        </div>
+                      </div>
+
+                      <span className="shrink-0 rounded-full bg-fill px-2 py-0.5 text-[10.5px] font-medium uppercase tracking-wide text-secondary">
+                        {formatLabel}
+                      </span>
+
+                      <span className="w-[74px] shrink-0 text-right text-[12px] tabular-nums text-secondary">
+                        {formatBytes(track.bytes)}
+                      </span>
+
+                      <span className="hidden w-[90px] shrink-0 text-right text-[12px] text-secondary sm:block">
+                        {new Date(track.cachedAt).toLocaleDateString()}
+                      </span>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          title="在文件夹中显示"
+                          aria-label="在文件夹中显示"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleRevealTrack(track.id)
+                          }}
+                          className="flex items-center gap-1 rounded-full bg-fill px-2.5 py-1 text-[12px] text-secondary transition-colors hover:bg-hover hover:text-primary"
+                        >
+                          <FolderOpen size={12} strokeWidth={1.85} />
+                          <span className="hidden md:inline">定位</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="offline-song-remove"
+                          disabled={busy}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleRemoveTrack(track)
+                          }}
+                          className="flex items-center gap-1 rounded-full bg-fill px-2.5 py-1 text-[12px] text-secondary transition-colors hover:bg-hover hover:text-accent disabled:opacity-40"
+                        >
+                          <Trash2 size={12} strokeWidth={1.75} />
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 正在下载队列 */}
+        {subTab === 'queue' && (
+          <div className="mt-5">
+            {downloads.tasks.length === 0 ? (
+              <div className="py-10 text-center text-[13px] text-secondary">
+                当前没有正在下载的任务
+              </div>
+            ) : (
+              <div className="divide-y divide-subtle">
+                {downloads.tasks.map((task) => {
+                  const running = isRunningStage(task.stage)
+                  const retryable = task.stage === 'failed' || task.stage === 'cancelled'
+                  const hasTotal = task.total != null && task.total > 0
+                  const percent = hasTotal
+                    ? Math.min(100, Math.max(0, Math.round((task.received / (task.total ?? 1)) * 100)))
+                    : null
+
+                  let statusText = task.error || downloadStageLabel(task.stage)
+                  if (task.error == null && running) {
+                    if (hasTotal && percent != null) {
+                      statusText = `${downloadStageLabel(task.stage)} · ${formatBytes(task.received)} / ${formatBytes(task.total ?? 0)} (${percent}%)`
+                    } else if (task.received > 0) {
+                      statusText = `${downloadStageLabel(task.stage)} · ${formatBytes(task.received)}`
+                    }
+                  }
+
+                  return (
+                    <div
+                      key={task.id}
+                      data-testid="downloads-queue-row"
+                      className="flex items-center gap-3.5 py-3"
+                    >
+                      <Cover
+                        src={songCover(task.song)}
+                        size={40}
+                        radius="rounded-lg"
+                        iconSize={15}
+                        seed={task.song.title || task.id}
+                      />
+
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="truncate text-[13.5px] font-medium text-primary"
+                            title={task.song.title}
+                          >
+                            {task.song.title}
+                          </span>
+                          <span className="shrink-0 rounded-full bg-fill px-2 py-0.5 text-[10px] font-semibold tracking-wide text-secondary">
+                            {downloadQualityShortLabel(task.quality)}
+                          </span>
+                          <span className="hidden truncate text-[12px] text-secondary sm:inline">
+                            {task.song.artist}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-3">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-fill">
+                            {percent != null ? (
+                              <div
+                                style={{ width: `${percent}%` }}
+                                className={`h-full rounded-full transition-[width] duration-150 ${
+                                  retryable ? 'bg-secondary/40' : 'bg-accent'
+                                }`}
+                              />
+                            ) : running ? (
+                              <div className="h-full w-2/3 animate-pulse rounded-full bg-accent/65" />
+                            ) : null}
+                          </div>
+                          <span
+                            className={`max-w-[260px] shrink-0 truncate text-[11.5px] tabular-nums ${
+                              task.stage === 'failed' ? 'text-accent' : 'text-secondary'
+                            }`}
+                            title={statusText}
+                          >
+                            {statusText}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {retryable && (
+                          <button
+                            type="button"
+                            title="重试"
+                            aria-label={`重试 ${task.song.title}`}
+                            onClick={() => retryDownloadTask(task.id)}
+                            className="flex items-center gap-1 rounded-full bg-fill px-2.5 py-1 text-[12px] text-primary transition-colors hover:bg-hover hover:text-accent"
+                          >
+                            <RotateCcw size={12} strokeWidth={1.85} />
+                            重试
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          title={retryable ? '移除任务' : '取消下载'}
+                          aria-label={retryable ? `移除 ${task.song.title}` : `取消 ${task.song.title}`}
+                          onClick={() => cancelDownloadTask(task.id)}
+                          className="flex items-center gap-1 rounded-full bg-fill px-2.5 py-1 text-[12px] text-secondary transition-colors hover:bg-hover hover:text-accent"
+                        >
+                          <X size={12} strokeWidth={2} />
+                          {retryable ? '移除' : '取消'}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -247,6 +603,7 @@ export function LibraryView() {
   const library = useLibrary()
   const auth = useAuth()
   const route = useRoute()
+  const downloads = useDownloadManager()
   const [tab, setTab] = useState<TabId>('liked')
   const [addTarget, setAddTarget] = useState<Song | null>(null)
 
@@ -320,6 +677,11 @@ export function LibraryView() {
             >
               {t.icon}
               {t.label}
+              {t.id === 'offline' && downloads.activeCount > 0 && (
+                <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-full bg-accent px-1.5 text-[10px] font-semibold tabular-nums leading-none text-white">
+                  {downloads.activeCount > 99 ? '99+' : downloads.activeCount}
+                </span>
+              )}
               {active && (
                 <span className="absolute inset-x-2 -bottom-px h-[2px] rounded-full bg-accent" />
               )}

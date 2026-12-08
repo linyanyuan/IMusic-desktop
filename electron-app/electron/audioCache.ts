@@ -20,7 +20,7 @@ import {
 } from 'node:fs'
 import { open, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { app, ipcMain } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { enqueueDownload } from './downloadQueue'
 
 const EXT = '.m4a'
@@ -76,10 +76,10 @@ function receiptPathFor(filePath: string): string {
 
 // ---------------- 完整性校验 ----------------
 
-/** 容器头嗅探：MP4/M4A 期望 offset4 起是 ftyp；MP3 期望 ID3 或帧同步 0xFF 0xEx */
+/** 容器头嗅探：FLAC 期望前 4 字节 fLaC；MP4/M4A 期望 offset4 起是 ftyp；MP3 期望 ID3 或帧同步 0xFF 0xEx */
 export async function sniffContainerKind(
   filePath: string,
-): Promise<'mp4' | 'mp3' | 'unknown'> {
+): Promise<'mp4' | 'mp3' | 'flac' | 'unknown'> {
   let handle: Awaited<ReturnType<typeof open>>
   try {
     handle = await open(filePath, 'r')
@@ -90,12 +90,29 @@ export async function sniffContainerKind(
     const buf = Buffer.alloc(12)
     const { bytesRead } = await handle.read(buf, 0, 12, 0)
     if (bytesRead < 4) return 'unknown'
+    if (buf.subarray(0, 4).toString('ascii') === 'fLaC') return 'flac'
     if (bytesRead >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp') return 'mp4'
     if (bytesRead >= 3 && buf.subarray(0, 3).toString('ascii') === 'ID3') return 'mp3'
     if (bytesRead >= 2 && buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return 'mp3'
     return 'unknown'
   } finally {
     await handle.close()
+  }
+}
+
+/** 将嗅探到的容器类型映射为展示用格式标签 */
+export function formatLabelForKind(
+  kind: 'mp4' | 'mp3' | 'flac' | 'unknown' | undefined,
+): string {
+  switch (kind) {
+    case 'flac':
+      return 'FLAC'
+    case 'mp3':
+      return 'MP3'
+    case 'mp4':
+      return 'M4A'
+    default:
+      return ''
   }
 }
 
@@ -115,7 +132,7 @@ export interface IntegrityReport {
   reason?: string
   sha256?: string
   /** 嗅探出的容器类型（ok=true 时用于挑正确 MIME） */
-  kind?: 'mp4' | 'mp3'
+  kind?: 'mp4' | 'mp3' | 'flac'
 }
 
 /** 校验一个已完成文件；ok=false 时给出原因。异步 IO，不阻塞主进程事件循环 */
@@ -154,17 +171,63 @@ export interface CacheEntry {
   id: string
   path: string
   bytes: number
+  format?: string
 }
+
+export type CacheAudioQuality = 'lossless' | 'high' | 'standard'
 
 /** 缓存曲目的元信息（离线缓存列表用）；不传时索引里只留空标题 */
 export interface CacheTrackMeta {
   title: string
   artist: string
   source: string
+  format?: string
+  quality?: CacheAudioQuality
+  coverUrl?: string
+}
+
+export interface CacheDownloadProgress {
+  id: string
+  received: number
+  total: number | null
+  stage: 'downloading' | 'verifying'
 }
 
 /** 同一 id 的并发请求共享同一下载任务，避免两个写入者争抢同一个 .part */
 const inflight = new Map<string, Promise<CacheEntry>>()
+/** 活跃下载任务的中止控制器，用于按 id 取消排队或进行中的下载 */
+const activeDownloadControllers = new Map<string, AbortController>()
+
+function createCancelledError(): Error {
+  const err = new Error('下载已取消')
+  err.name = 'AbortError'
+  return err
+}
+
+function broadcastCacheProgress(payload: CacheDownloadProgress): void {
+  const windows = BrowserWindow?.getAllWindows?.()
+  if (!Array.isArray(windows)) return
+  for (const win of windows) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('imusic:cacheProgress', payload)
+    }
+  }
+}
+
+/** 取消排队中或进行中的单曲下载；返回是否命中活跃任务 */
+export function cancelDownload(id: string): boolean {
+  const controller = activeDownloadControllers.get(id)
+  if (controller == null) return false
+  activeDownloadControllers.delete(id)
+  controller.abort(createCancelledError())
+  // 尽力清理 .part；若写流尚未关闭导致 EBUSY，performDownload 的 catch 会再次清理
+  try {
+    rmSync(`${cachePathFor(id)}${PART_SUFFIX}`, { force: true })
+  } catch {
+    // ignore
+  }
+  return true
+}
 
 /** 命中返回路径；未命中/损坏则重下。headers 由调用方传入（B 站 Referer）。
  *  同一 id 的并发调用会被串行化（复用同一下载 Promise）。
@@ -191,45 +254,82 @@ async function performDownload(
   meta?: CacheTrackMeta,
 ): Promise<CacheEntry> {
   const finalPath = cachePathFor(id)
+  const controller = new AbortController()
+  activeDownloadControllers.set(id, controller)
 
-  const existing = await verifyCachedFile(finalPath).catch(() => ({ ok: false }) as IntegrityReport)
-  if (existing.ok) {
-    const bytes = statSync(finalPath).size
-    // 命中也要落索引：旧缓存（索引引入前下的）第一次播放即补上元数据
-    recordCacheEntry(cacheDir(), id, bytes, meta)
-    return { id, path: finalPath, bytes }
-  }
-  // 损坏文件清掉重来
-  rmSync(finalPath, { force: true })
-  rmSync(receiptPathFor(finalPath), { force: true })
-
-  const partPath = `${finalPath}${PART_SUFFIX}`
-  rmSync(partPath, { force: true })
-
-  let result
   try {
-    result = await enqueueDownload({ url, headers, destPath: partPath })
-  } catch (e) {
-    // 下载失败不留半截 .part
-    rmSync(partPath, { force: true })
-    throw e
-  }
-  if (result.bytes <= 0) {
-    rmSync(partPath, { force: true })
-    throw new Error('downloaded empty file')
-  }
+    const existing = await verifyCachedFile(finalPath).catch(() => ({ ok: false }) as IntegrityReport)
+    if (existing.ok) {
+      const bytes = statSync(finalPath).size
+      const format = existing.kind != null ? formatLabelForKind(existing.kind) : undefined
+      // 命中也要落索引：旧缓存（索引引入前下的）第一次播放即补上元数据
+      recordCacheEntry(cacheDir(), id, bytes, meta, format)
+      return { id, path: finalPath, bytes, ...(format ? { format } : {}) }
+    }
+    if (controller.signal.aborted) {
+      throw createCancelledError()
+    }
+    // 损坏文件清掉重来
+    rmSync(finalPath, { force: true })
+    rmSync(receiptPathFor(finalPath), { force: true })
 
-  const kind = await sniffContainerKind(partPath)
-  if (kind === 'unknown') {
+    const partPath = `${finalPath}${PART_SUFFIX}`
     rmSync(partPath, { force: true })
-    throw new Error('downloaded file failed container-header check')
-  }
 
-  const digest = await sha256File(partPath)
-  renameSync(partPath, finalPath)
-  writeFileSync(receiptPathFor(finalPath), digest, 'utf8')
-  recordCacheEntry(cacheDir(), id, result.bytes, meta)
-  return { id, path: finalPath, bytes: result.bytes }
+    let result
+    try {
+      result = await enqueueDownload({
+        url,
+        headers,
+        destPath: partPath,
+        signal: controller.signal,
+        onProgress: (received, total) => {
+          broadcastCacheProgress({ id, received, total, stage: 'downloading' })
+        },
+      })
+    } catch (e) {
+      // 下载失败或取消不留半截 .part
+      rmSync(partPath, { force: true })
+      throw e
+    }
+    if (controller.signal.aborted) {
+      rmSync(partPath, { force: true })
+      throw createCancelledError()
+    }
+    if (result.bytes <= 0) {
+      rmSync(partPath, { force: true })
+      throw new Error('downloaded empty file')
+    }
+
+    broadcastCacheProgress({
+      id,
+      received: result.bytes,
+      total: result.bytes,
+      stage: 'verifying',
+    })
+
+    const kind = await sniffContainerKind(partPath)
+    if (kind === 'unknown') {
+      rmSync(partPath, { force: true })
+      throw new Error('downloaded file failed container-header check')
+    }
+
+    const digest = await sha256File(partPath)
+    if (controller.signal.aborted) {
+      rmSync(partPath, { force: true })
+      throw createCancelledError()
+    }
+
+    const format = formatLabelForKind(kind)
+    renameSync(partPath, finalPath)
+    writeFileSync(receiptPathFor(finalPath), digest, 'utf8')
+    recordCacheEntry(cacheDir(), id, result.bytes, meta, format)
+    return { id, path: finalPath, bytes: result.bytes, format }
+  } finally {
+    if (activeDownloadControllers.get(id) === controller) {
+      activeDownloadControllers.delete(id)
+    }
+  }
 }
 
 // ---------------- 元数据索引 ----------------
@@ -245,6 +345,12 @@ export interface CachedTrack {
   bytes: number
   /** 入库时间（epoch ms） */
   cachedAt: number
+  /** 嗅探到的音频格式标签（如 FLAC / MP3 / M4A），旧索引缺省 */
+  format?: string
+  /** 下载时请求的音质档位，旧索引缺省 */
+  quality?: CacheAudioQuality
+  /** 封面 URL（离线列表展示用），旧索引缺省 */
+  coverUrl?: string
 }
 
 /** cacheKey（cacheKeyFor(id)）→ 元数据 */
@@ -264,17 +370,27 @@ function cacheIndexTmpPathIn(dir: string): string {
   return join(dir, CACHE_INDEX_TMP_FILE)
 }
 
+function isValidQuality(value: unknown): value is CacheAudioQuality {
+  return value === 'lossless' || value === 'high' || value === 'standard'
+}
+
 function isCachedTrack(value: unknown): value is CachedTrack {
   if (value == null || typeof value !== 'object') return false
   const v = value as Record<string, unknown>
-  return (
-    typeof v.id === 'string' &&
-    typeof v.title === 'string' &&
-    typeof v.artist === 'string' &&
-    typeof v.source === 'string' &&
-    typeof v.bytes === 'number' &&
-    typeof v.cachedAt === 'number'
-  )
+  if (
+    typeof v.id !== 'string' ||
+    typeof v.title !== 'string' ||
+    typeof v.artist !== 'string' ||
+    typeof v.source !== 'string' ||
+    typeof v.bytes !== 'number' ||
+    typeof v.cachedAt !== 'number'
+  ) {
+    return false
+  }
+  if (v.format !== undefined && typeof v.format !== 'string') return false
+  if (v.quality !== undefined && !isValidQuality(v.quality)) return false
+  if (v.coverUrl !== undefined && typeof v.coverUrl !== 'string') return false
+  return true
 }
 
 /** 读索引。文件缺失 / JSON 损坏 / 结构不符一律按空索引处理 ——
@@ -384,29 +500,44 @@ function sameTrack(a: CachedTrack, b: CachedTrack): boolean {
     a.artist === b.artist &&
     a.source === b.source &&
     a.bytes === b.bytes &&
-    a.cachedAt === b.cachedAt
+    a.cachedAt === b.cachedAt &&
+    a.format === b.format &&
+    a.quality === b.quality &&
+    a.coverUrl === b.coverUrl
   )
 }
 
-/** 落一条索引项；不带 meta 时保留索引里已有的标题信息（避免旧调用把标题抹空）。
+function nonEmpty(value: string | undefined): string | undefined {
+  return value != null && value !== '' ? value : undefined
+}
+
+/** 落一条索引项；不带 meta 时保留索引里已有的标题与扩展字段（避免旧调用把字段抹空）。
  *  命中路径每次播放都会调到这里，所以无变化时不写盘（同步写会阻塞主进程）。 */
 function recordCacheEntry(
   dir: string,
   id: string,
   bytes: number,
   meta?: CacheTrackMeta,
+  detectedFormat?: string,
 ): void {
   const key = cacheKeyFor(id)
   // 整表只读一次：下面用同一个索引对象落盘，不再让 upsert 重读一遍
   const index = readCacheIndex(dir)
   const existing = index[key]
+  const format =
+    nonEmpty(existing?.format) ?? nonEmpty(detectedFormat) ?? nonEmpty(meta?.format)
+  const quality = existing?.quality ?? meta?.quality
+  const coverUrl = nonEmpty(existing?.coverUrl) ?? nonEmpty(meta?.coverUrl)
   const entry: CachedTrack = {
     id,
-    title: meta?.title ?? existing?.title ?? '',
-    artist: meta?.artist ?? existing?.artist ?? '',
-    source: meta?.source ?? existing?.source ?? '',
+    title: nonEmpty(meta?.title) ?? existing?.title ?? '',
+    artist: nonEmpty(meta?.artist) ?? existing?.artist ?? '',
+    source: nonEmpty(meta?.source) ?? existing?.source ?? '',
     bytes,
     cachedAt: existing?.cachedAt ?? Date.now(),
+    ...(format !== undefined ? { format } : {}),
+    ...(quality !== undefined ? { quality } : {}),
+    ...(coverUrl !== undefined ? { coverUrl } : {}),
   }
   if (existing != null && sameTrack(existing, entry)) return
   writeIndexEntry(dir, index, key, entry)
@@ -462,9 +593,27 @@ export async function downloadToCache(
   meta: { id: string } & CacheTrackMeta,
   url: string,
   headers: Record<string, string>,
-): Promise<{ url: string; bytes: number }> {
+): Promise<{ url: string; bytes: number; format?: string }> {
   const entry = await getOrDownload(meta.id, url, headers, meta)
-  return { url: audioUrlFor(meta.id), bytes: entry.bytes }
+  return {
+    url: audioUrlFor(meta.id),
+    bytes: entry.bytes,
+    ...(entry.format !== undefined ? { format: entry.format } : {}),
+  }
+}
+
+/** 在系统文件管理器中打开当前缓存/下载目录；返回是否成功 */
+export async function openCacheDirectory(): Promise<boolean> {
+  const err = await shell.openPath(cacheDir())
+  return err === ''
+}
+
+/** 在系统文件管理器中选中某曲缓存文件；若文件不存在则返回 false */
+export function revealCachedItem(id: string): boolean {
+  const filePath = cachePathFor(id)
+  if (!existsSync(filePath)) return false
+  shell.showItemInFolder(filePath)
+  return true
 }
 
 // ---------------- 统计/清理 ----------------
@@ -549,7 +698,8 @@ function requireStringRecord(value: unknown, label: string): Record<string, stri
   return out
 }
 
-/** meta：id 必填非空字符串；title/artist/source 允许缺省（按空串处理），给了就必须是字符串 */
+/** meta：id 必填非空字符串；title/artist/source 允许缺省（按空串处理），给了就必须是字符串；
+ *  coverUrl 与 quality 可选，给了需满足对应字符串格式校验 */
 function requireTrackMeta(value: unknown): { id: string } & CacheTrackMeta {
   if (value == null || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('meta 必须是包含 id/title/artist/source 的对象')
@@ -561,11 +711,25 @@ function requireTrackMeta(value: unknown): { id: string } & CacheTrackMeta {
     if (typeof raw !== 'string') throw new Error(`meta.${field} 必须是字符串`)
     return raw
   }
+  let coverUrl: string | undefined
+  if (v.coverUrl != null) {
+    if (typeof v.coverUrl !== 'string') throw new Error('meta.coverUrl 必须是字符串')
+    if (v.coverUrl !== '') coverUrl = v.coverUrl
+  }
+  let quality: CacheAudioQuality | undefined
+  if (v.quality != null) {
+    if (!isValidQuality(v.quality)) {
+      throw new Error('meta.quality 必须是 lossless / high / standard 之一')
+    }
+    quality = v.quality
+  }
   return {
     id: requireString(v.id, 'meta.id'),
     title: text('title'),
     artist: text('artist'),
     source: text('source'),
+    ...(coverUrl !== undefined ? { coverUrl } : {}),
+    ...(quality !== undefined ? { quality } : {}),
   }
 }
 
@@ -603,5 +767,20 @@ export function registerAudioCacheHandlers(): void {
         requireStringRecord(headers, 'headers'),
       )
     },
+  )
+  ipcMain.handle('imusic:cacheCancelDownload', (_e, id: unknown) =>
+    cancelDownload(requireString(id, 'id')),
+  )
+  ipcMain.handle('imusic:cachePickDirectory', async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openDirectory', 'createDirectory'],
+      title: '选择下载与缓存目录',
+    })
+    if (result.canceled || result.filePaths.length === 0) return null
+    return result.filePaths[0]
+  })
+  ipcMain.handle('imusic:cacheOpenDirectory', () => openCacheDirectory())
+  ipcMain.handle('imusic:cacheRevealItem', (_e, id: unknown) =>
+    revealCachedItem(requireString(id, 'id')),
   )
 }

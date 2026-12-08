@@ -57,8 +57,8 @@ const UPDATE_MANIFEST_PATH = '/releases/latest/download/desktop-update.json'
  */
 const ALWAYS_ALLOWED_HOSTS = ['github.com']
 
-/** 静默检查的节流窗口（与 Dart 端 autoCheckThrottle 一致） */
-const CHECK_THROTTLE_MS = 24 * 60 * 60 * 1000
+/** 静默检查的节流窗口（4 小时，避免发版当天重启被 24h 节流收不到更新） */
+export const AUTO_CHECK_THROTTLE_MS = 4 * 60 * 60 * 1000
 /** manifest 请求总超时 */
 const MANIFEST_TIMEOUT_MS = 30_000
 /** 下载空闲看门狗：连续这么久没有新数据就中止（对应 Dio 的 receiveTimeout 意图） */
@@ -433,7 +433,7 @@ export class UpdateService {
   private shouldAutoCheck(): boolean {
     const last = this.readLastCheck()
     if (last == null) return true
-    return Date.now() - last >= CHECK_THROTTLE_MS
+    return Date.now() - last >= AUTO_CHECK_THROTTLE_MS
   }
 
   /** 拉取远端 manifest；失败时记录原因并返回 null（自动检查忽略原因，手动检查会展示） */

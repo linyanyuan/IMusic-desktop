@@ -9,6 +9,10 @@ export interface DownloadTask {
   url: string
   headers?: Record<string, string>
   destPath: string // 调用方给的 .part 临时路径
+  /** 可选外部中止信号（支持排队前、排队中与下载中取消） */
+  signal?: AbortSignal
+  /** 下载进度回调（已按字节/时间节流，结束时补报最终字节数） */
+  onProgress?: (received: number, total: number | null) => void
 }
 
 export interface DownloadResult {
@@ -20,20 +24,58 @@ type QueuedJob = {
   task: DownloadTask
   resolve: (r: DownloadResult) => void
   reject: (e: Error) => void
+  detachAbort?: () => void
 }
 
 const MAX_CONCURRENT = 2
 const MAX_REDIRECTS = 5
 /** 无数据流入的空闲超时：连接挂死时释放并发槽，不让整个队列卡住 */
 const STALL_TIMEOUT_MS = 60_000
+/** 进度回调最小字节间隔 */
+const PROGRESS_MIN_BYTES = 64 * 1024
+/** 进度回调最小时间间隔（ms） */
+const PROGRESS_MIN_INTERVAL_MS = 120
 
 const queue: QueuedJob[] = []
 let running = 0
 
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === 'AbortError') return reason
+  const message =
+    typeof reason === 'string' && reason.length > 0
+      ? reason
+      : reason instanceof Error && reason.message.length > 0
+        ? reason.message
+        : 'Download aborted'
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
 /** 排队下载；全局最多 2 个并发 */
 export function enqueueDownload(task: DownloadTask): Promise<DownloadResult> {
+  if (task.signal?.aborted) {
+    return Promise.reject(createAbortError(task.signal.reason))
+  }
   return new Promise<DownloadResult>((resolve, reject) => {
-    queue.push({ task, resolve, reject })
+    const job: QueuedJob = { task, resolve, reject }
+    const signal = task.signal
+    if (signal != null) {
+      const onQueuedAbort = () => {
+        const idx = queue.indexOf(job)
+        if (idx !== -1) {
+          queue.splice(idx, 1)
+          job.detachAbort = undefined
+          reject(createAbortError(signal.reason))
+        }
+      }
+      signal.addEventListener('abort', onQueuedAbort, { once: true })
+      job.detachAbort = () => {
+        signal.removeEventListener('abort', onQueuedAbort)
+        job.detachAbort = undefined
+      }
+    }
+    queue.push(job)
     pump()
   })
 }
@@ -42,6 +84,11 @@ function pump(): void {
   while (running < MAX_CONCURRENT && queue.length > 0) {
     const job = queue.shift()
     if (job == null) return
+    job.detachAbort?.()
+    if (job.task.signal?.aborted) {
+      job.reject(createAbortError(job.task.signal.reason))
+      continue
+    }
     running += 1
     void downloadWithRedirectValidation(job.task)
       .then(job.resolve, job.reject)
@@ -58,11 +105,25 @@ async function downloadWithRedirectValidation(
 ): Promise<DownloadResult> {
   let url = task.url
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    if (task.signal?.aborted) {
+      throw createAbortError(task.signal.reason)
+    }
+
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     const armWatchdog = () => {
       if (timer !== undefined) clearTimeout(timer)
       timer = setTimeout(() => controller.abort(new Error('download stalled')), STALL_TIMEOUT_MS)
+    }
+    const onExternalAbort = () => {
+      controller.abort(createAbortError(task.signal?.reason))
+    }
+    if (task.signal != null) {
+      if (task.signal.aborted) {
+        onExternalAbort()
+      } else {
+        task.signal.addEventListener('abort', onExternalAbort, { once: true })
+      }
     }
     armWatchdog()
 
@@ -98,6 +159,10 @@ async function downloadWithRedirectValidation(
       // 只有未压缩传输才能用 Content-Length 校验完整性（压缩会被自动解码，长度对不上）
       const contentEncoding = res.headers.get('content-encoding')
       const declaredLength = Number(res.headers.get('content-length') ?? '')
+      const total =
+        contentEncoding == null && Number.isFinite(declaredLength) && declaredLength > 0
+          ? declaredLength
+          : null
 
       const { createWriteStream } = await import('node:fs')
       const { Readable } = await import('node:stream')
@@ -108,9 +173,35 @@ async function downloadWithRedirectValidation(
       const nodeStream = Readable.fromWeb(
         res.body as unknown as import('node:stream/web').ReadableStream,
       )
-      // 有数据持续流入说明没卡死，重置空闲看门狗
-      nodeStream.on('data', armWatchdog)
-      await pipeline(nodeStream, createWriteStream(task.destPath))
+
+      let received = 0
+      let lastReportedBytes = 0
+      let lastReportedAt = Date.now()
+      task.onProgress?.(0, total)
+
+      // 有数据持续流入说明没卡死，重置空闲看门狗并按节流上报进度
+      nodeStream.on('data', (chunk: Buffer | Uint8Array | string) => {
+        armWatchdog()
+        received += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length
+        if (task.onProgress == null) return
+        const now = Date.now()
+        if (
+          received - lastReportedBytes >= PROGRESS_MIN_BYTES ||
+          now - lastReportedAt >= PROGRESS_MIN_INTERVAL_MS
+        ) {
+          lastReportedBytes = received
+          lastReportedAt = now
+          task.onProgress(received, total)
+        }
+      })
+
+      await pipeline(nodeStream, createWriteStream(task.destPath), {
+        signal: controller.signal,
+      })
+      if (task.onProgress != null && received !== lastReportedBytes) {
+        lastReportedBytes = received
+        task.onProgress(received, total)
+      }
 
       const { stat } = await import('node:fs/promises')
       const bytes = (await stat(task.destPath)).size
@@ -123,8 +214,16 @@ async function downloadWithRedirectValidation(
         throw new Error(`incomplete download: ${bytes}/${declaredLength} bytes for ${url}`)
       }
       return { bytes, finalUrl: url }
+    } catch (err) {
+      if (task.signal?.aborted) {
+        throw createAbortError(task.signal.reason)
+      }
+      throw err
     } finally {
       if (timer !== undefined) clearTimeout(timer)
+      if (task.signal != null) {
+        task.signal.removeEventListener('abort', onExternalAbort)
+      }
     }
   }
   throw new Error(`too many redirects (> ${MAX_REDIRECTS})`)

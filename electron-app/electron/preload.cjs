@@ -18,6 +18,20 @@ contextBridge.exposeInMainWorld('imusicAPI', {
   /** 下载并入库；resolve 可直接喂给 <audio> 的 imusic-audio:// URL */
   cacheDownload: (meta, url, headers) =>
     ipcRenderer.invoke('imusic:cacheDownload', meta, url, headers),
+  /** 取消进行中/排队中的单曲下载 */
+  cacheCancelDownload: (id) => ipcRenderer.invoke('imusic:cacheCancelDownload', id),
+  /** 弹出系统目录选择框选择下载/缓存目录 */
+  cachePickDirectory: () => ipcRenderer.invoke('imusic:cachePickDirectory'),
+  /** 打开当前下载/缓存目录 */
+  cacheOpenDirectory: () => ipcRenderer.invoke('imusic:cacheOpenDirectory'),
+  /** 在文件管理器中定位单曲缓存文件 */
+  cacheRevealItem: (id) => ipcRenderer.invoke('imusic:cacheRevealItem', id),
+  /** 监听主进程广播的单曲下载进度；返回退订函数 */
+  onCacheProgress: (callback) => {
+    const handler = (_event, progress) => callback(progress)
+    ipcRenderer.on('imusic:cacheProgress', handler)
+    return () => ipcRenderer.removeListener('imusic:cacheProgress', handler)
+  },
   /** 下发全局热键 accelerator 表；null 表示全部注销 */
   shortcutsRegister: (accelerators) => ipcRenderer.invoke('imusic:shortcutsRegister', accelerators),
   /** 监听主进程全局热键触发的动作名；返回退订函数 */

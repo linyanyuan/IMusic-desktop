@@ -21,10 +21,29 @@ declare global {
       cacheRemove: (id: string) => Promise<boolean>
       /** 下载并入库；resolve 可直接喂给 <audio> 的 imusic-audio:// URL */
       cacheDownload: (
-        meta: { id: string; title: string; artist: string; source: string },
+        meta: {
+          id: string
+          title: string
+          artist: string
+          source: string
+          coverUrl?: string
+          quality?: 'lossless' | 'high' | 'standard'
+        },
         url: string,
         headers: Record<string, string>,
-      ) => Promise<{ url: string; bytes: number }>
+      ) => Promise<{ url: string; bytes: number; format?: string }>
+      /** 取消正在排队或下载中的缓存任务；resolve 是否命中活跃任务 */
+      cacheCancelDownload?: (id: string) => Promise<boolean>
+      /** 弹出系统文件夹选择框以设置缓存/下载目录；取消返回 null */
+      cachePickDirectory?: () => Promise<string | null>
+      /** 在系统文件管理器中打开当前缓存/下载目录 */
+      cacheOpenDirectory?: () => Promise<boolean>
+      /** 在系统文件管理器中选中某曲缓存文件 */
+      cacheRevealItem?: (id: string) => Promise<boolean>
+      /** 监听主进程广播的单曲下载进度；返回退订函数 */
+      onCacheProgress?: (
+        callback: (progress: CacheDownloadProgress) => void,
+      ) => () => void
       /** 下发全局热键 accelerator 表（动作名 → Electron accelerator）；null 全部注销 */
       shortcutsRegister: (
         accelerators: Record<string, string> | null,
@@ -83,6 +102,20 @@ declare global {
     bytes: number
     /** 入库时间（epoch ms） */
     cachedAt: number
+    /** 嗅探到的音频格式标签（如 FLAC / MP3 / M4A），旧索引缺省 */
+    format?: string
+    /** 下载时请求的音质档位，旧索引缺省 */
+    quality?: 'lossless' | 'high' | 'standard'
+    /** 封面 URL（离线列表展示用），旧索引缺省 */
+    coverUrl?: string
+  }
+
+  /** 主进程广播的单曲缓存/下载实时进度 */
+  interface CacheDownloadProgress {
+    id: string
+    received: number
+    total: number | null
+    stage: 'downloading' | 'verifying'
   }
 
   interface UpdateManifest {

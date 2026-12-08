@@ -12,7 +12,7 @@
  * 纯浏览器预览下 window.imusicAPI 不存在，cacheSong 会抛明确错误（调用方按失败收进列表）。
  */
 
-import type { Song } from '../services/models'
+import type { DownloadQuality, Song } from '../services/models'
 import { getServices } from '../services/runtime'
 
 /** 与 PlayerContext.songKey 同款：播放与缓存必须用同一把 key 才能命中 */
@@ -63,15 +63,27 @@ export function chainDownloadHeaders(
 }
 
 /** 单曲下载入库；resolve 的 url（imusic-audio://local/<key>）可直接喂给 <audio> */
-export async function cacheSong(song: Song): Promise<{ url: string; bytes: number }> {
+export async function cacheSong(
+  song: Song,
+  quality?: DownloadQuality,
+): Promise<{ url: string; bytes: number; format?: string }> {
   const api = window.imusicAPI
   if (api == null) throw new Error('离线缓存不可用：当前环境没有 imusicAPI')
 
   const id = songKey(song)
+  const services = getServices()
+  const resolvedQuality = quality ?? services.settings.downloadQuality
   // 传整首 song 对象，保证冷启动离线缓存也能携带标题/歌手元数据做回退匹配
-  const playUrl = await getServices().music.getPlayUrl(song)
+  const playUrl = await services.music.getDownloadUrl(song, resolvedQuality)
   return api.cacheDownload(
-    { id, title: song.title, artist: song.artist, source: song.source },
+    {
+      id,
+      title: song.title,
+      artist: song.artist,
+      source: song.source,
+      coverUrl: song.coverUrl || playUrl.coverUrl || undefined,
+      quality: resolvedQuality,
+    },
     playUrl.url,
     chainDownloadHeaders(song, playUrl.headers),
   )
@@ -85,6 +97,7 @@ export async function cacheSong(song: Song): Promise<{ url: string; bytes: numbe
 export async function cacheSongsSequentially(
   songs: Song[],
   onProgress: (done: number, total: number, current: Song) => void,
+  quality?: DownloadQuality,
 ): Promise<{ ok: number; failed: Array<{ song: Song; error: string }> }> {
   const total = songs.length
   const failed: Array<{ song: Song; error: string }> = []
@@ -94,7 +107,7 @@ export async function cacheSongsSequentially(
     const song = songs[i]
     onProgress(i, total, song)
     try {
-      await cacheSong(song)
+      await cacheSong(song, quality)
       ok += 1
     } catch (e) {
       failed.push({ song, error: e instanceof Error ? e.message : String(e) })
