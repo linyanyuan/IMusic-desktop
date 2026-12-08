@@ -22,7 +22,7 @@ import { LibraryView } from './views/LibraryView'
 import { FocusView } from './views/FocusView'
 import { ProfileView } from './views/ProfileView'
 import { useAuth, useLibrary, useSettings } from './state/hooks'
-import { toSong } from './state/songUtils'
+import { songCover, toSong } from './state/songUtils'
 import { useShortcuts } from './state/shortcuts'
 import { UpdateDialog } from './components/UpdateDialog'
 import { NoticeToast } from './components/NoticeToast'
@@ -182,6 +182,10 @@ export default function App() {
  */
 function Shell() {
   const [drawer, setDrawer] = useState<'lyrics' | 'queue' | null>(null)
+  const route = useRoute()
+  const player = usePlayer()
+  const isFocus = route.route === DeskRoute.Focus
+  const focusCover = player.currentSong != null ? songCover(toSong(player.currentSong)) : null
 
   useShortcuts()
 
@@ -193,10 +197,30 @@ function Shell() {
       <MediaSessionBridge />
       <UpdateDialog />
       <NoticeToast />
-      <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
-        <TitleBar />
-        <div className="flex min-h-0 flex-1">
-          <Sidebar />
+      <div
+        className={`relative flex h-screen w-screen flex-col overflow-hidden select-none ${
+          isFocus ? 'bg-focus-bg text-focus-fg' : ''
+        }`}
+      >
+        {/* 沉浸专注态：贯穿 TitleBar / FocusView / PlayerBar 的全窗连续模糊封面氛围背景 */}
+        {isFocus && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+          >
+            {focusCover != null && (
+              <div
+                className="absolute inset-0 scale-125 bg-cover bg-center opacity-[0.42] blur-[80px] saturate-150"
+                style={{ backgroundImage: `url("${focusCover}")` }}
+              />
+            )}
+            <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_15%,rgba(0,0,0,0.56)_100%)]" />
+            <div className="absolute inset-0 bg-gradient-to-b from-focus-bg/40 via-focus-bg/45 to-focus-bg/80" />
+          </div>
+        )}
+        <TitleBar immersive={isFocus} />
+        <div className="relative flex min-h-0 flex-1">
+          {!isFocus && <Sidebar />}
           <MainContent />
         </div>
         <PlayerBar drawer={drawer} onDrawerChange={setDrawer} />

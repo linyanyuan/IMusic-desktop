@@ -5,15 +5,13 @@ import { Play, Shuffle, Heart } from 'lucide-react'
 import { SongTable } from '../components/SongTable'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { usePlayer } from '../contexts/PlayerContext'
-import { useAuth, useLibrary } from '../state/hooks'
-import { toggleLikeGuarded } from '../state/likeAction'
+import { useLibrary } from '../state/hooks'
 import { durationSeconds, formatTotalDuration } from '../state/songUtils'
 import type { Song } from '../services/models'
 
 export function FavoritesView() {
   const player = usePlayer()
   const library = useLibrary()
-  const auth = useAuth()
   const songs = library.likedSongs
   const [addTarget, setAddTarget] = useState<Song | null>(null)
 
@@ -76,8 +74,7 @@ export function FavoritesView() {
           player.playSong(queue[index >= 0 ? index : 0], queue)
         }}
         onAddToPlaylist={(song) => setAddTarget(song)}
-        onRemove={(song) => toggleLikeGuarded(auth, library, song)}
-        removeLabel="取消喜欢"
+        hideBatchLike
         onBatchRemove={(list) =>
           void library.removeSongsFromLiked(new Set(list.map((s) => s.id)))
         }

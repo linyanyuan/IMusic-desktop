@@ -47,6 +47,8 @@ export interface SongTableProps {
   batchRemoveLabel?: string
   /** 选区作用域 key：变化时自动退出多选并清空选区 */
   selectionScopeKey?: string
+  /** 隐藏批量操作栏中的「批量喜欢」（例如「我喜欢的音乐」页避免与「取消喜欢」冲突） */
+  hideBatchLike?: boolean
 }
 
 interface ContextMenuState {
@@ -90,6 +92,7 @@ export function SongTable({
   onBatchRemove,
   batchRemoveLabel,
   selectionScopeKey,
+  hideBatchLike = false,
 }: SongTableProps) {
   const player = usePlayer()
   const library = useLibrary()
@@ -114,6 +117,17 @@ export function SongTable({
     setSelectedIds(new Set())
     anchorIdRef.current = null
   }, [])
+
+  const applySelectedIds = useCallback(
+    (next: Set<string>) => {
+      if (next.size === 0) {
+        exitSelection()
+        return
+      }
+      setSelectedIds(next)
+    },
+    [exitSelection],
+  )
 
   // 作用域切换或禁用多选时，重置选区与右键菜单，防止跨页残留
   useEffect(() => {
@@ -166,12 +180,14 @@ export function SongTable({
   const handleHeaderSelectClick = () => {
     if (!selectable) return
     if (!selectionMode) {
+      const next = toggleSelectAllVisible(new Set(), songs)
+      if (next.size === 0) return
       setSelectionMode(true)
-      setSelectedIds(toggleSelectAllVisible(new Set(), songs))
+      setSelectedIds(next)
       anchorIdRef.current = songs[0]?.id.trim() || null
       return
     }
-    setSelectedIds((prev) => toggleSelectAllVisible(prev, songs))
+    applySelectedIds(toggleSelectAllVisible(selectedIds, songs))
   }
 
   const handleRowClick = (e: React.MouseEvent<HTMLDivElement>, song: Song) => {
@@ -199,11 +215,18 @@ export function SongTable({
 
     if (e.shiftKey) {
       e.preventDefault()
-      setSelectedIds((prev) => selectRangeIds(prev, songs, anchorIdRef.current, song.id, true))
+      const next = selectRangeIds(selectedIds, songs, anchorIdRef.current, song.id, true)
+      applySelectedIds(next)
+      if (next.size > 0) {
+        anchorIdRef.current = id !== '' ? id : null
+      }
     } else {
-      setSelectedIds((prev) => toggleSelectionId(prev, song.id))
+      const next = toggleSelectionId(selectedIds, song.id)
+      applySelectedIds(next)
+      if (next.size > 0) {
+        anchorIdRef.current = id !== '' ? id : null
+      }
     }
-    anchorIdRef.current = id !== '' ? id : null
   }
 
   const handleBatchPlayNext = () => {
@@ -536,12 +559,12 @@ export function SongTable({
         selectedCount={selectedSongs.length}
         allSelected={allSelected}
         onToggleSelectAll={() =>
-          setSelectedIds((prev) => toggleSelectAllVisible(prev, songs))
+          applySelectedIds(toggleSelectAllVisible(selectedIds, songs))
         }
         onPlayNext={handleBatchPlayNext}
         onAddToQueue={handleBatchAddToQueue}
         onAddToPlaylist={handleBatchAddToPlaylist}
-        onBatchLike={handleBatchLike}
+        onBatchLike={hideBatchLike ? undefined : handleBatchLike}
         onBatchCache={canCache ? handleBatchCache : undefined}
         onBatchRemove={onBatchRemove != null ? handleBatchRemove : undefined}
         removeLabel={batchRemoveLabel}

@@ -1,24 +1,14 @@
 /**
  * 专注模式 —— 对应 Flutter DesktopFocusScreen：
- * 全幅深色沉浸舞台：左侧支持封面 / 黑胶唱盘双视觉模式 + 曲目信息与快捷操作，
+ * 全窗沉浸剧场舞台（外层 App.tsx 铺满统一模糊封面暗幕，TitleBar 提供收起胶囊）：
+ * 左侧黑胶唱盘 + 曲目信息与玻璃态快捷操作，
  * 右侧大字号歌词（上下渐隐遮罩 + 活动行放大高亮 + 悬浮时间预览 + 点击跳转）。
- * 由播控栏的专注按钮进入/退出（router.toggleFocus 记住来源路由）。
+ * 由播控栏专注按钮 / F / Escape 进入或退出（router.toggleFocus 记住来源路由）。
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import {
-  Disc3,
-  Heart,
-  Image as ImageIcon,
-  Info,
-  ListPlus,
-  Loader2,
-  Minimize2,
-  Music4,
-  RefreshCw,
-} from 'lucide-react'
+import { Heart, Info, ListPlus, Loader2, Music4, RefreshCw } from 'lucide-react'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
-import { Cover } from '../components/Cover'
 import { SongInfoModal } from '../components/SongInfoModal'
 import { VinylDisc } from '../components/VinylDisc'
 import { usePlayer, usePlayerTime } from '../contexts/PlayerContext'
@@ -29,26 +19,6 @@ import { activeLyricIndex, parseLyrics, plainLyricLines } from '../state/lyrics'
 import { useRoute } from '../state/route'
 import { formatTime, songCover, toSong } from '../state/songUtils'
 
-const VISUAL_MODE_STORAGE_KEY = 'imusic:focusVisualMode'
-type FocusVisualMode = 'cover' | 'vinyl'
-
-function readFocusVisualMode(): FocusVisualMode {
-  try {
-    const saved = localStorage.getItem(VISUAL_MODE_STORAGE_KEY)
-    return saved === 'vinyl' ? 'vinyl' : 'cover'
-  } catch {
-    return 'cover'
-  }
-}
-
-function writeFocusVisualMode(mode: FocusVisualMode): void {
-  try {
-    localStorage.setItem(VISUAL_MODE_STORAGE_KEY, mode)
-  } catch {
-    /* localStorage 不可用时静默忽略 */
-  }
-}
-
 export function FocusView() {
   const player = usePlayer()
   // 专注页的滚动高亮同样只需要进度值（不订阅整个 context，避免多余重渲染）
@@ -58,14 +28,24 @@ export function FocusView() {
   const library = useLibrary()
   const snapshot = useSettings().getSnapshot()
 
-  const [visualMode, setVisualMode] = useState<FocusVisualMode>(() => readFocusVisualMode())
   const [playlistModalOpen, setPlaylistModalOpen] = useState(false)
   const [infoModalOpen, setInfoModalOpen] = useState(false)
 
-  const selectVisualMode = (mode: FocusVisualMode) => {
-    setVisualMode(mode)
-    writeFocusVisualMode(mode)
-  }
+  const toggleFocusRef = useRef(route.toggleFocus)
+  toggleFocusRef.current = route.toggleFocus
+
+  // Escape 退出专注模式（存在弹窗或右键菜单时不抢占）
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) return
+      if (playlistModalOpen || infoModalOpen) return
+      if (document.querySelector('[role="menu"], [role="dialog"]') != null) return
+      event.preventDefault()
+      toggleFocusRef.current()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [playlistModalOpen, infoModalOpen])
 
   const song = player.currentSong != null ? toSong(player.currentSong) : null
   const lines = useMemo(() => parseLyrics(player.lyrics), [player.lyrics])
@@ -91,17 +71,18 @@ export function FocusView() {
     return (
       <div
         data-testid="focus-view"
-        className="flex h-full flex-col items-center justify-center gap-3 bg-focus-bg text-focus-muted"
+        className="flex h-full flex-col items-center justify-center gap-3 bg-transparent text-focus-fg"
       >
-        <Music4 size={40} strokeWidth={1.25} />
-        <p className="text-[14px]">还没有在播放的歌曲 —— 先挑一首歌，再进入专注模式</p>
+        <Music4 size={40} strokeWidth={1.25} className="text-focus-muted" />
+        <p className="text-[14px] text-focus-muted">
+          还没有在播放的歌曲 —— 先挑一首歌，再进入专注模式
+        </p>
         <button
           type="button"
-          data-testid="focus-exit"
           onClick={route.toggleFocus}
-          className="mt-1 rounded-full border border-focus-border bg-focus-surface px-4 py-2 text-[13px] text-focus-fg transition-colors hover:bg-focus-surface-hover"
+          className="mt-1 rounded-full border border-focus-border bg-focus-surface px-4 py-2 text-[13px] text-focus-fg backdrop-blur-md transition-colors hover:bg-focus-surface-hover"
         >
-          退出专注
+          返回浏览
         </button>
       </div>
     )
@@ -208,84 +189,20 @@ export function FocusView() {
     <>
       <div
         data-testid="focus-view"
-        className="relative h-full overflow-hidden bg-focus-bg text-focus-fg"
+        className="relative h-full overflow-hidden bg-transparent text-focus-fg"
       >
-        {/* 背景：封面磨砂放大 + 径向暗角与底部过渡渐变（亮/暗主题均保持影院级对比度） */}
-        {cover != null && (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 scale-125 bg-cover bg-center opacity-[0.36] blur-[72px] saturate-150"
-            style={{ backgroundImage: `url(${cover})` }}
-          />
-        )}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_18%,rgba(0,0,0,0.52)_100%)]"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 bg-gradient-to-b from-focus-bg/35 via-focus-bg/45 to-focus-bg/95"
-        />
-
-        <div className="relative flex h-full items-center gap-16 px-16">
-          {/* 左：视觉模式切换 + 封面/黑胶 + 曲目信息 + 沉浸操作 */}
-          <div className="flex w-[38%] max-w-[420px] shrink-0 flex-col items-center">
-            {/* 视觉模式切换胶囊：封面 / 黑胶 */}
-            <div
-              data-testid="focus-visual-toggle"
-              role="group"
-              aria-label="专注视觉模式"
-              className="mb-5 inline-flex items-center rounded-full border border-focus-border bg-focus-surface p-0.5 backdrop-blur-md"
-            >
-              <button
-                type="button"
-                aria-pressed={visualMode === 'cover'}
-                onClick={() => selectVisualMode('cover')}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] transition-colors ${
-                  visualMode === 'cover'
-                    ? 'bg-focus-surface-hover font-medium text-focus-fg'
-                    : 'text-focus-muted hover:text-focus-fg'
-                }`}
-              >
-                <ImageIcon size={13} strokeWidth={1.8} />
-                封面
-              </button>
-              <button
-                type="button"
-                aria-pressed={visualMode === 'vinyl'}
-                onClick={() => selectVisualMode('vinyl')}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] transition-colors ${
-                  visualMode === 'vinyl'
-                    ? 'bg-focus-surface-hover font-medium text-focus-fg'
-                    : 'text-focus-muted hover:text-focus-fg'
-                }`}
-              >
-                <Disc3 size={13} strokeWidth={1.8} />
-                黑胶
-              </button>
-            </div>
-
-            {visualMode === 'cover' ? (
-              <Cover
-                testid="focus-cover"
+        <div className="mx-auto flex h-full max-w-[1180px] items-center justify-center gap-14 px-12 xl:gap-20">
+          {/* 左：黑胶唱盘 + 曲目信息 + 玻璃态操作胶囊 */}
+          <div className="flex w-[400px] shrink-0 flex-col items-center">
+            <div data-testid="focus-vinyl" className="flex items-center justify-center">
+              <VinylDisc
                 src={cover}
-                size={340}
-                radius="rounded-3xl"
+                playing={player.isPlaying}
+                size={356}
                 seed={song.title}
-                iconSize={72}
-                className="shadow-[0_28px_70px_rgba(0,0,0,0.45)] ring-1 ring-focus-border"
+                coverTestId="focus-cover"
               />
-            ) : (
-              <div data-testid="focus-vinyl" className="flex items-center justify-center py-[5px]">
-                <VinylDisc
-                  src={cover}
-                  playing={player.isPlaying}
-                  size={330}
-                  seed={song.title}
-                  coverTestId="focus-cover"
-                />
-              </div>
-            )}
+            </div>
 
             <div className="mt-7 w-full max-w-full text-center">
               <div
@@ -350,7 +267,7 @@ export function FocusView() {
           </div>
 
           {/* 右：大字号歌词 */}
-          <div className="relative min-w-0 flex-1">
+          <div className="relative min-w-0 max-w-[600px] flex-1">
             {player.lyricsStatus === 'loaded' && player.lyricsEstimated && (
               <div className="pointer-events-none absolute left-3 top-2 z-10">
                 <span
@@ -365,23 +282,12 @@ export function FocusView() {
             <div
               ref={scrollRef}
               data-testid="focus-lyrics"
-              className="lyric-fade-mask h-[calc(100vh-220px)] overflow-y-auto py-[35vh] pr-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              className="lyric-fade-mask h-[calc(100vh-160px)] overflow-y-auto py-[32vh] pr-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
               {lyricsBody}
             </div>
           </div>
         </div>
-
-        {/* 退出 */}
-        <button
-          type="button"
-          data-testid="focus-exit"
-          onClick={route.toggleFocus}
-          className="absolute right-8 top-6 flex items-center gap-2 rounded-full border border-focus-border bg-focus-surface px-3.5 py-2 text-[12.5px] text-focus-muted backdrop-blur-md transition-colors hover:bg-focus-surface-hover hover:text-focus-fg"
-        >
-          <Minimize2 size={14} strokeWidth={1.75} />
-          退出专注
-        </button>
       </div>
 
       {/* 弹窗挂在最外层 Fragment，避开任何 overflow/backdrop 容器对 position: fixed 的影响 */}

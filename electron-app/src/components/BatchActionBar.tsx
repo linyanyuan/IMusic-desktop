@@ -1,10 +1,12 @@
 /**
- * 底部毛玻璃悬浮批处理胶囊 —— 多选模式激活且有选中曲目时显示在播控栏上方居中。
+ * 底部毛玻璃悬浮批处理胶囊 —— Portal 到 document.body，多选模式激活且有选中曲目时，
+ * 在播控栏上方且严格居中于右侧主内容区 [240px .. 100vw]（绝不遮压左侧导航栏）。
  *
- * 定位不变量：使用 `fixed inset-x-0 bottom-[92px] flex justify-center` 零 transform 居中，
+ * 定位不变量：使用 `fixed bottom-[90px] left-[240px] right-0 flex justify-center` 零 transform 居中，
  * 避免任何 transform 破坏 fixed 上下文或导致文字模糊。
  */
 
+import { createPortal } from 'react-dom'
 import {
   CheckSquare,
   Download,
@@ -44,26 +46,26 @@ export function BatchActionBar({
   onBatchLike,
   onBatchCache,
   onBatchRemove,
-  removeLabel = '批量移除',
+  removeLabel = '移除',
   busy = false,
   onExit,
 }: BatchActionBarProps) {
-  if (!visible || selectedCount <= 0) return null
+  if (!visible || selectedCount <= 0 || typeof document === 'undefined') return null
 
   const canCache = typeof window !== 'undefined' && window.imusicAPI != null
   const btnClass =
-    'flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover disabled:opacity-40'
+    'flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[12px] font-medium text-primary transition-colors hover:bg-hover disabled:opacity-40'
 
-  return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-[92px] z-40 flex justify-center px-4">
+  return createPortal(
+    <div className="pointer-events-none fixed bottom-[90px] left-[240px] right-0 z-40 flex justify-center px-6">
       <div
         data-testid="batch-action-bar"
-        className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1 rounded-2xl border border-subtle bg-card/90 px-3 py-2 shadow-[0_18px_48px_rgba(0,0,0,0.16)] backdrop-blur-2xl"
+        className="pointer-events-auto flex max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto rounded-full border border-subtle bg-card/95 px-2.5 py-1.5 shadow-[0_14px_38px_rgba(0,0,0,0.18)] backdrop-blur-2xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {/* 已选计数 */}
-        <div className="flex items-center gap-1 px-1.5 text-[12.5px] font-medium text-secondary">
+        {/* 已选计数胶囊 */}
+        <div className="flex shrink-0 items-center gap-1 rounded-full bg-accent/10 px-2.5 py-1 text-[12px] font-semibold text-accent whitespace-nowrap">
           <span>已选</span>
-          <span className="tabular-nums font-semibold text-accent">{selectedCount}</span>
+          <span className="tabular-nums">{selectedCount}</span>
           <span>首</span>
         </div>
 
@@ -71,30 +73,32 @@ export function BatchActionBar({
         <button
           type="button"
           data-testid="batch-select-all"
+          title={allSelected ? '取消全选' : '全选'}
           disabled={busy}
           onClick={onToggleSelectAll}
           className={btnClass}
         >
           {allSelected ? (
-            <CheckSquare size={14} strokeWidth={1.85} className="text-accent" />
+            <CheckSquare size={14} strokeWidth={1.85} className="shrink-0 text-accent" />
           ) : (
-            <Square size={14} strokeWidth={1.85} className="text-secondary" />
+            <Square size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
           )}
           <span>{allSelected ? '取消全选' : '全选'}</span>
         </button>
 
-        <div className="mx-1 h-4 w-px bg-subtle" aria-hidden="true" />
+        <div className="mx-1 h-4 w-px shrink-0 bg-subtle" aria-hidden="true" />
 
         {onPlayNext != null && (
           <button
             type="button"
             data-testid="batch-play-next"
+            title="下一首播放"
             disabled={busy}
             onClick={onPlayNext}
             className={btnClass}
           >
-            <ListStart size={14} strokeWidth={1.85} className="text-secondary" />
-            <span>下一首播放</span>
+            <ListStart size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
+            <span>下一首</span>
           </button>
         )}
 
@@ -102,12 +106,13 @@ export function BatchActionBar({
           <button
             type="button"
             data-testid="batch-enqueue"
+            title="加入播放队列"
             disabled={busy}
             onClick={onAddToQueue}
             className={btnClass}
           >
-            <ListEnd size={14} strokeWidth={1.85} className="text-secondary" />
-            <span>加入队列</span>
+            <ListEnd size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
+            <span>队列</span>
           </button>
         )}
 
@@ -115,12 +120,13 @@ export function BatchActionBar({
           <button
             type="button"
             data-testid="batch-add-playlist"
+            title="加入歌单"
             disabled={busy}
             onClick={onAddToPlaylist}
             className={btnClass}
           >
-            <ListPlus size={14} strokeWidth={1.85} className="text-secondary" />
-            <span>加入歌单</span>
+            <ListPlus size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
+            <span>歌单</span>
           </button>
         )}
 
@@ -128,12 +134,13 @@ export function BatchActionBar({
           <button
             type="button"
             data-testid="batch-like"
+            title="批量喜欢"
             disabled={busy}
             onClick={onBatchLike}
             className={btnClass}
           >
-            <Heart size={14} strokeWidth={1.85} className="text-accent" />
-            <span>批量喜欢</span>
+            <Heart size={14} strokeWidth={1.85} className="shrink-0 text-accent" />
+            <span>喜欢</span>
           </button>
         )}
 
@@ -141,12 +148,13 @@ export function BatchActionBar({
           <button
             type="button"
             data-testid="batch-cache"
+            title="批量下载到本地"
             disabled={busy}
             onClick={onBatchCache}
             className={btnClass}
           >
-            <Download size={14} strokeWidth={1.85} className="text-secondary" />
-            <span>批量缓存</span>
+            <Download size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
+            <span>下载</span>
           </button>
         )}
 
@@ -154,27 +162,30 @@ export function BatchActionBar({
           <button
             type="button"
             data-testid="batch-remove"
+            title={removeLabel}
             disabled={busy}
             onClick={onBatchRemove}
-            className="flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12.5px] font-medium text-accent transition-colors hover:bg-accent/10 disabled:opacity-40"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent/10 disabled:opacity-40"
           >
-            <Trash2 size={14} strokeWidth={1.85} />
+            <Trash2 size={14} strokeWidth={1.85} className="shrink-0" />
             <span>{removeLabel}</span>
           </button>
         )}
 
-        <div className="mx-1 h-4 w-px bg-subtle" aria-hidden="true" />
+        <div className="mx-1 h-4 w-px shrink-0 bg-subtle" aria-hidden="true" />
 
         <button
           type="button"
           data-testid="batch-exit"
+          title="退出多选"
           onClick={onExit}
-          className="flex items-center gap-1 rounded-xl bg-fill px-3 py-1.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover"
+          className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-fill px-3 py-1.5 text-[12px] font-medium text-primary transition-colors hover:bg-hover"
         >
-          <X size={13} strokeWidth={2} />
+          <X size={13} strokeWidth={2} className="shrink-0" />
           <span>完成</span>
         </button>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

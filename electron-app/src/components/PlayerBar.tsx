@@ -259,10 +259,10 @@ export function PlayerBar({
 
       <footer
         data-immersive={isFocus ? 'true' : 'false'}
-        className={`relative z-50 grid h-[76px] shrink-0 grid-cols-3 items-center border-t px-6 backdrop-blur-2xl transition-colors duration-300 ${
+        className={`relative z-50 grid h-[76px] shrink-0 grid-cols-3 items-center border-t px-6 transition-colors duration-300 ${
           isFocus
-            ? 'border-focus-border bg-focus-bar text-focus-fg'
-            : 'border-subtle bg-playerbar-bg'
+            ? 'border-focus-border/50 bg-focus-bar/45 text-focus-fg backdrop-blur-md'
+            : 'border-subtle bg-playerbar-bg backdrop-blur-2xl'
         }`}
       >
         {/* 左：当前曲目（点封面进专注模式，再点退出 —— 对应 Flutter 播控栏封面手势） */}

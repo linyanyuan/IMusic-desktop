@@ -152,7 +152,7 @@ function ContinuePlayingCard({ song }: { song: Song }) {
   )
 }
 
-/** 高密度推荐歌曲行：48px 封面 + 歌名/歌手 + 时长 + 收藏红心 + 右键菜单 */
+/** 紧凑推荐歌曲行：42px 封面 + 歌名/歌手 + 时长 + 收藏红心 + 右键菜单 */
 function RecommendedSongRow({
   song,
   isCurrent,
@@ -176,10 +176,10 @@ function RecommendedSongRow({
       data-song-card={song.id}
       onDoubleClick={onPlay}
       onContextMenu={onContextMenu}
-      className="group flex items-center gap-3 rounded-xl p-2 transition-colors hover:bg-hover"
+      className="group flex items-center gap-3 rounded-xl px-2 py-1.5 transition-colors hover:bg-hover"
     >
       <div className="relative shrink-0">
-        <Cover src={songCover(song)} size={48} radius="rounded-lg" iconSize={16} seed={song.title} />
+        <Cover src={songCover(song)} size={42} radius="rounded-lg" iconSize={15} seed={song.title} />
         {isCurrent && isPlaying && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg bg-black/40 transition-opacity group-hover:opacity-0">
             <PlayingIndicator size={13} className="[&>span]:bg-white" />
@@ -310,7 +310,7 @@ function PlaylistCard({ playlist }: { playlist: Song }) {
           )}
         </button>
       </div>
-      <div className="mt-2 line-clamp-2 text-[13.5px] font-medium leading-snug text-primary">
+      <div className="mt-2 line-clamp-2 text-[13px] font-medium leading-snug text-primary">
         {playlist.title}
       </div>
       <div className="truncate text-[12px] text-secondary">
@@ -553,7 +553,8 @@ export function HomeView() {
 
   const quickFavorites = useMemo(() => library.likedSongs.slice(0, 6), [library.likedSongs])
   const recentPlayed = useMemo(() => library.history.slice(0, 10), [library.history])
-  const recommendedTop = useMemo(() => recommended.slice(0, 10), [recommended])
+  const recommendedTop = useMemo(() => recommended.slice(0, 8), [recommended])
+  const hotTop = useMemo(() => hot.playlists.slice(0, 6), [hot.playlists])
   const current = player.currentSong != null ? toSongs([player.currentSong])[0] : null
   const currentId = player.currentSong?.['id']?.toString() ?? null
 
@@ -628,116 +629,121 @@ export function HomeView() {
         </div>
       )}
 
-      {/* 热门歌单（远端合集，可点进详情）：取数与「换一批」轮换由 useHotPlaylists 负责 ——
-          分类 × 翻页窗口真轮换、跨批去重；来源标签写实际分类名（如「网易云 · 华语」）。 */}
-      <div data-home-section="hot-playlists">
-        <SectionTitle
-          aside={
-            hot.sourceLabel !== '' ? (
-              <span
-                data-testid="hot-source"
-                className="truncate text-[12px] font-normal text-secondary"
-              >
-                {hot.sourceLabel}
-              </span>
-            ) : undefined
-          }
-          action={
-            <button
-              type="button"
-              aria-label="换一批热门歌单"
-              onClick={() => void hot.next()}
-              disabled={hot.refreshing || hot.loading}
-              className="flex items-center gap-1.5 text-[12.5px] font-medium text-accent transition-opacity hover:opacity-80 disabled:opacity-50"
-            >
-              <RefreshCw size={13} strokeWidth={2} className={hot.refreshing ? 'animate-spin' : ''} />
-              {hot.refreshing ? '加载中…' : '换一批'}
-            </button>
-          }
-        >
-          热门歌单
-        </SectionTitle>
-        {hot.loading ? (
-          <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-secondary">
-            <Loader2 size={16} className="animate-spin" /> 正在加载热门歌单
-          </div>
-        ) : hot.playlists.length === 0 ? (
-          <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-secondary">
-            <ListMusic size={16} strokeWidth={1.75} />
-            暂无热门歌单
-          </div>
-        ) : (
-          <div className="grid grid-cols-3 gap-5 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
-            {hot.playlists.map((pl: Song) => (
-              <PlaylistCard key={pl.id} playlist={pl} />
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* 推荐歌曲（单曲 feed，换一批整体替换 —— 对照 BiliMusic 推荐页） */}
-      <div data-home-section="recommended">
-        <SectionTitle
-          aside={
-            <>
+      {/* 推荐歌曲（左栏 8 首紧凑列表）+ 热门歌单（右栏 6 张规整网格）双栏并排，1280×800 一屏齐平 */}
+      <div className="grid grid-cols-1 items-start gap-7 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)] xl:grid-cols-[minmax(0,1fr)_minmax(0,1.16fr)]">
+        {/* 左栏：推荐歌曲（单曲 feed，换一批整体替换 —— 对照 BiliMusic 推荐页） */}
+        <div data-home-section="recommended" className="min-w-0">
+          <SectionTitle
+            aside={
               <span
                 data-testid="taste-basis"
-                className="truncate text-[12px] font-normal text-secondary"
+                title={tasteSubtitle}
+                className="min-w-0 truncate text-[12px] font-normal text-secondary"
               >
                 {tasteSubtitle}
               </span>
+            }
+            action={
+              <div className="flex shrink-0 items-center gap-2.5">
+                <button
+                  type="button"
+                  data-testid="taste-adjust"
+                  onClick={() => setTasteModalOpen(true)}
+                  className="shrink-0 whitespace-nowrap text-[12px] font-medium text-secondary transition-colors hover:text-accent"
+                >
+                  调整口味
+                </button>
+                <span aria-hidden="true" className="h-3 w-px bg-subtle" />
+                <button
+                  type="button"
+                  aria-label="换一批推荐"
+                  onClick={() => refreshRecommended()}
+                  disabled={recRefreshing || loading}
+                  className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[12.5px] font-medium text-accent transition-opacity hover:opacity-80 disabled:opacity-50"
+                >
+                  <RefreshCw size={13} strokeWidth={2} className={recRefreshing ? 'animate-spin' : ''} />
+                  {recRefreshing ? '加载中…' : '换一批'}
+                </button>
+              </div>
+            }
+          >
+            推荐歌曲
+          </SectionTitle>
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 rounded-2xl border border-subtle/60 bg-card/55 py-16 text-[13px] text-secondary backdrop-blur-sm">
+              <Loader2 size={16} className="animate-spin" /> 加载中…
+            </div>
+          ) : recommended.length === 0 ? (
+            <div className="rounded-2xl border border-subtle/60 bg-card/55 py-16 text-center text-[13px] text-secondary backdrop-blur-sm">
+              暂无推荐内容，试试搜索一首歌
+            </div>
+          ) : (
+            <div className="space-y-0.5 rounded-2xl border border-subtle/60 bg-card/55 p-2 backdrop-blur-sm">
+              {recommendedTop.map((song, i) => (
+                <RecommendedSongRow
+                  key={song.id}
+                  song={song}
+                  isCurrent={currentId === song.id}
+                  isPlaying={player.isPlaying}
+                  liked={library.isLiked(song)}
+                  onPlay={() => playList(recommendedTop, i)}
+                  onToggleLike={() => toggleLikeGuarded(auth, library, song)}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    setRecMenu({ song, index: i, x: e.clientX, y: e.clientY })
+                  }}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 右栏：热门歌单（远端合集，可点进详情）：取前 6 张保证 2×3 / 3×2 零孤卡 */}
+        <div data-home-section="hot-playlists" className="min-w-0">
+          <SectionTitle
+            aside={
+              hot.sourceLabel !== '' ? (
+                <span
+                  data-testid="hot-source"
+                  title={hot.sourceLabel}
+                  className="min-w-0 truncate text-[12px] font-normal text-secondary"
+                >
+                  {hot.sourceLabel}
+                </span>
+              ) : undefined
+            }
+            action={
               <button
                 type="button"
-                data-testid="taste-adjust"
-                onClick={() => setTasteModalOpen(true)}
-                className="shrink-0 text-[12px] font-medium text-accent transition-opacity hover:opacity-80"
+                aria-label="换一批热门歌单"
+                onClick={() => void hot.next()}
+                disabled={hot.refreshing || hot.loading}
+                className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[12.5px] font-medium text-accent transition-opacity hover:opacity-80 disabled:opacity-50"
               >
-                调整口味
+                <RefreshCw size={13} strokeWidth={2} className={hot.refreshing ? 'animate-spin' : ''} />
+                {hot.refreshing ? '加载中…' : '换一批'}
               </button>
-            </>
-          }
-          action={
-            <button
-              type="button"
-              aria-label="换一批推荐"
-              onClick={() => refreshRecommended()}
-              disabled={recRefreshing || loading}
-              className="flex items-center gap-1.5 text-[12.5px] font-medium text-accent transition-opacity hover:opacity-80 disabled:opacity-50"
-            >
-              <RefreshCw size={13} strokeWidth={2} className={recRefreshing ? 'animate-spin' : ''} />
-              {recRefreshing ? '加载中…' : '换一批'}
-            </button>
-          }
-        >
-          推荐歌曲
-        </SectionTitle>
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-secondary">
-            <Loader2 size={16} className="animate-spin" /> 加载中…
-          </div>
-        ) : recommended.length === 0 ? (
-          <div className="py-8 text-center text-[13px] text-secondary">
-            暂无推荐内容，试试搜索一首歌
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-x-6 gap-y-1 xl:grid-cols-2">
-            {recommendedTop.map((song, i) => (
-              <RecommendedSongRow
-                key={song.id}
-                song={song}
-                isCurrent={currentId === song.id}
-                isPlaying={player.isPlaying}
-                liked={library.isLiked(song)}
-                onPlay={() => playList(recommendedTop, i)}
-                onToggleLike={() => toggleLikeGuarded(auth, library, song)}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  setRecMenu({ song, index: i, x: e.clientX, y: e.clientY })
-                }}
-              />
-            ))}
-          </div>
-        )}
+            }
+          >
+            热门歌单
+          </SectionTitle>
+          {hot.loading ? (
+            <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-secondary">
+              <Loader2 size={16} className="animate-spin" /> 正在加载热门歌单
+            </div>
+          ) : hotTop.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-secondary">
+              <ListMusic size={16} strokeWidth={1.75} />
+              暂无热门歌单
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-4 xl:grid-cols-3">
+              {hotTop.map((pl: Song) => (
+                <PlaylistCard key={pl.id} playlist={pl} />
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 最近播放（真实历史） */}

@@ -412,7 +412,9 @@ export function SongContextMenu({
   }
 
   const dangerGroup: ReactNode[] = []
-  if (onRemove != null) {
+  const isDuplicateUnlike =
+    liked && onToggleLike != null && onRemove != null && removeLabel.trim() === '取消喜欢'
+  if (onRemove != null && !isDuplicateUnlike) {
     dangerGroup.push(
       <button
         key="remove"

@@ -23,8 +23,7 @@ import { SongTable } from '../components/SongTable'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { Cover } from '../components/Cover'
 import { usePlayer } from '../contexts/PlayerContext'
-import { useAuth, useLibrary } from '../state/hooks'
-import { toggleLikeGuarded } from '../state/likeAction'
+import { useLibrary } from '../state/hooks'
 import { DeskRoute, useRoute } from '../state/route'
 import { durationSeconds, formatTotalDuration, playlistCover, songCover } from '../state/songUtils'
 import { formatBytes } from '../state/format'
@@ -601,7 +600,6 @@ function OfflinePanel() {
 export function LibraryView() {
   const player = usePlayer()
   const library = useLibrary()
-  const auth = useAuth()
   const route = useRoute()
   const downloads = useDownloadManager()
   const [tab, setTab] = useState<TabId>('liked')
@@ -701,8 +699,7 @@ export function LibraryView() {
             selectionScopeKey="library-liked"
             onPlay={(song) => playQueue(liked, liked.findIndex((s) => s.id === song.id))}
             onAddToPlaylist={(song) => setAddTarget(song)}
-            onRemove={(song) => toggleLikeGuarded(auth, library, song)}
-            removeLabel="取消喜欢"
+            hideBatchLike
             onBatchRemove={(list) =>
               void library.removeSongsFromLiked(new Set(list.map((s) => s.id)))
             }
