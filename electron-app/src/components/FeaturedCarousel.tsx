@@ -52,8 +52,8 @@ import type { Song } from '../services/models'
 /** 自动播放间隔（毫秒） */
 export const FEATURED_AUTOPLAY_MS = 6000
 
-/** 一屏并排的卡片数（PC 桌面固定 6 张，与热门歌单/最近播放同规格） */
-export const FEATURED_VISIBLE = 6
+/** 一屏并排的卡片数（PC 桌面固定 5 张，约 180px 封面，比下方 6 列歌单大一档建立主视觉层次） */
+export const FEATURED_VISIBLE = 5
 
 /**
  * 程序化滚动的挂钟兜底时长：`scrollTo({behavior:'smooth'})` 在隐藏窗口里可能

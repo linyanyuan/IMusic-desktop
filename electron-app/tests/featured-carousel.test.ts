@@ -48,14 +48,14 @@ test('wrapIndex：0/1 个位置、小数与非法输入安全归 0', () => {
   assert.equal(wrapIndex(Number.POSITIVE_INFINITY, 8), 0)
 })
 
-test('FEATURED_VISIBLE：PC 一屏并排 6 张卡', () => {
-  assert.equal(FEATURED_VISIBLE, 6)
+test('FEATURED_VISIBLE：PC 一屏并排 5 张卡', () => {
+  assert.equal(FEATURED_VISIBLE, 5)
 })
 
 test('maxStartIndex：最后停靠位置让末卡贴齐右缘', () => {
-  assert.equal(maxStartIndex(8), 2, '默认 6 可见：8 张 → 位置 0..2，末屏展示 3..8')
-  assert.equal(maxStartIndex(7), 1)
-  assert.equal(maxStartIndex(6), 0, '6 张一屏正好全显，不需要滑动')
+  assert.equal(maxStartIndex(8), 3, '默认 5 可见：8 张 → 位置 0..3，末屏展示 4..8')
+  assert.equal(maxStartIndex(6), 1)
+  assert.equal(maxStartIndex(5), 0, '5 张一屏正好全显，不需要滑动')
   assert.equal(maxStartIndex(8, 3), 5, '8 张 3 可见 → 位置 0..5，末屏展示 6/7/8')
   assert.equal(maxStartIndex(4, 3), 1)
   assert.equal(maxStartIndex(3, 3), 0, '一屏正好全显，不需要滑动')
@@ -72,8 +72,8 @@ test('maxStartIndex：非法输入安全归 0', () => {
 })
 
 test('slideBasisPercent：卡位占比 = 100 / 一屏张数', () => {
-  assert.ok(Math.abs(slideBasisPercent() - 100 / 6) < 1e-9)
-  assert.ok(Math.abs(slideBasisPercent(6) - 100 / 6) < 1e-9)
+  assert.ok(Math.abs(slideBasisPercent() - 100 / 5) < 1e-9)
+  assert.ok(Math.abs(slideBasisPercent(5) - 100 / 5) < 1e-9)
   assert.ok(Math.abs(slideBasisPercent(3) - 100 / 3) < 1e-9)
   assert.equal(slideBasisPercent(2), 50, '不足一屏时卡位等分拉宽（2 张各占一半）')
   assert.equal(slideBasisPercent(1), 100)
@@ -137,8 +137,8 @@ test('滚动位置与停靠位互为逆运算（每个停靠位都能精确回�
   }
 })
 
-test('不足一屏时没有可滚距离（≤6 张全部展示、无翻页控件）', () => {
-  for (const count of [0, 1, 2, 3, 4, 5, 6]) {
+test('不足一屏时没有可滚距离（≤5 张全部展示、无翻页控件）', () => {
+  for (const count of [0, 1, 2, 3, 4, 5]) {
     const positions = maxStartIndex(count, FEATURED_VISIBLE) + 1
     assert.equal(positions, 1)
     assert.equal(scrollLeftForIndex(0, 164, 0), 0)
@@ -191,9 +191,9 @@ test('revealStart 不变式：任意停靠位下 focus 任意卡，该卡必落�
 
 test('shouldAutoplay：只在一屏放不下、未暂停、未减少动画时成立', () => {
   assert.equal(shouldAutoplay(8, false, false), true)
-  assert.equal(shouldAutoplay(7, false, false), true, '7 张仍超出一屏，需要轮播')
-  assert.equal(shouldAutoplay(6, false, false), false, '6 张一屏全显，无需轮播')
-  assert.equal(shouldAutoplay(5, false, false), false)
+  assert.equal(shouldAutoplay(6, false, false), true, '6 张仍超出一屏，需要轮播')
+  assert.equal(shouldAutoplay(5, false, false), false, '5 张一屏全显，无需轮播')
+  assert.equal(shouldAutoplay(4, false, false), false)
   assert.equal(shouldAutoplay(3, false, false), false)
   assert.equal(shouldAutoplay(1, false, false), false)
   assert.equal(shouldAutoplay(0, false, false), false)
@@ -203,8 +203,8 @@ test('shouldAutoplay：只在一屏放不下、未暂停、未减少动画时成
 })
 
 test('循环：末尾再下一张回起始，起始再上一张到末尾', () => {
-  const positions = maxStartIndex(8, FEATURED_VISIBLE) + 1 // 3 个停靠位置
-  assert.equal(wrapIndex(positions, positions), 0, '末屏（start=2）再下一张 → 回第 1 屏')
+  const positions = maxStartIndex(8, FEATURED_VISIBLE) + 1 // 4 个停靠位置
+  assert.equal(wrapIndex(positions, positions), 0, '末屏（start=3）再下一张 → 回第 1 屏')
   assert.equal(wrapIndex(-1, positions), positions - 1, '第 1 屏再上一张 → 到末屏')
 })
 
