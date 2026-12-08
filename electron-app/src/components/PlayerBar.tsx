@@ -173,6 +173,12 @@ function PlayModeIcon({ mode }: { mode: PlayMode }) {
   return <Repeat size={17} strokeWidth={1.75} />
 }
 
+function playModeTitle(mode: PlayMode): string {
+  if (mode === PlayMode.Single) return '单曲循环'
+  if (mode === PlayMode.Shuffle) return '随机播放'
+  return '列表循环'
+}
+
 interface MoreMenuState {
   song: Song
   x: number
@@ -223,9 +229,17 @@ export function PlayerBar({
   const idleIconClass = isFocus
     ? 'text-focus-muted hover:text-focus-fg'
     : 'text-secondary hover:text-primary'
-  const transportIconClass = isFocus
-    ? 'text-focus-fg hover:text-accent'
-    : 'text-primary hover:text-accent'
+  const iconBtnBase =
+    'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors'
+  const iconBtnIdleClass = isFocus
+    ? 'text-focus-muted hover:bg-focus-surface hover:text-focus-fg'
+    : 'text-secondary hover:bg-hover hover:text-primary'
+  const iconBtnActiveClass = isFocus
+    ? 'text-accent hover:bg-focus-surface'
+    : 'text-accent hover:bg-hover'
+  const transportBtnClass = isFocus
+    ? 'text-focus-fg hover:bg-focus-surface hover:text-accent'
+    : 'text-primary hover:bg-hover hover:text-accent'
 
   const openMoreMenu = (e: ReactMouseEvent<HTMLButtonElement>) => {
     if (songModel == null) return
@@ -259,7 +273,7 @@ export function PlayerBar({
 
       <footer
         data-immersive={isFocus ? 'true' : 'false'}
-        className={`relative z-50 grid h-[76px] shrink-0 grid-cols-3 items-center border-t px-6 transition-colors duration-300 ${
+        className={`relative z-50 grid h-[76px] shrink-0 grid-cols-[minmax(0,1fr)_minmax(380px,540px)_minmax(0,1fr)] items-center gap-3 border-t px-6 transition-colors duration-300 ${
           isFocus
             ? 'border-focus-border/50 bg-focus-bar/45 text-focus-fg backdrop-blur-md'
             : 'border-subtle bg-playerbar-bg backdrop-blur-2xl'
@@ -335,8 +349,8 @@ export function PlayerBar({
           )}
         </div>
 
-        {/* 中：播控 + 进度 */}
-        <div className="flex flex-col items-center gap-0.5">
+        {/* 中：5 键严格对称播控 + 同轴居中进度条 */}
+        <div className="flex min-w-0 flex-col items-center gap-0.5">
           {player.error != null && (
             <button
               type="button"
@@ -358,13 +372,14 @@ export function PlayerBar({
               <span className="shrink-0 opacity-80">· 点击重试</span>
             </button>
           )}
-          <div className="flex items-center gap-5">
+          <div className="flex items-center justify-center gap-3">
             <button
               type="button"
               aria-label="播放模式"
+              title={playModeTitle(player.playMode)}
               onClick={() => player.cyclePlayMode()}
-              className={`transition-colors ${
-                player.playMode === PlayMode.List ? idleIconClass : 'text-accent'
+              className={`${iconBtnBase} ${
+                player.playMode === PlayMode.List ? iconBtnIdleClass : iconBtnActiveClass
               }`}
             >
               <PlayModeIcon mode={player.playMode} />
@@ -372,10 +387,11 @@ export function PlayerBar({
             <button
               type="button"
               aria-label="上一首"
+              title="上一首"
               onClick={() => player.prev()}
-              className={`transition-colors ${transportIconClass}`}
+              className={`${iconBtnBase} ${transportBtnClass}`}
             >
-              <SkipBack size={19} strokeWidth={1.75} fill="currentColor" />
+              <SkipBack size={18} strokeWidth={1.75} fill="currentColor" />
             </button>
             <button
               type="button"
@@ -383,7 +399,7 @@ export function PlayerBar({
               aria-busy={player.isLoading}
               title={player.isLoading ? '正在加载…' : undefined}
               onClick={() => player.togglePlay()}
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-white shadow-[0_4px_14px_rgba(250,35,59,0.35)] transition-transform hover:bg-accent-hover active:scale-95"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-white shadow-[0_4px_14px_rgba(250,35,59,0.35)] transition-transform hover:bg-accent-hover active:scale-95"
             >
               {player.isLoading ? (
                 <Loader2 size={17} strokeWidth={2.2} className="animate-spin" />
@@ -396,14 +412,28 @@ export function PlayerBar({
             <button
               type="button"
               aria-label="下一首"
+              title="下一首"
               onClick={() => player.next()}
-              className={`transition-colors ${transportIconClass}`}
+              className={`${iconBtnBase} ${transportBtnClass}`}
             >
-              <SkipForward size={19} strokeWidth={1.75} fill="currentColor" />
+              <SkipForward size={18} strokeWidth={1.75} fill="currentColor" />
+            </button>
+            <button
+              type="button"
+              data-testid="desktop-lyrics-toggle"
+              aria-label="桌面歌词"
+              aria-pressed={desktopLyricsOpen}
+              title="桌面歌词（Ctrl+Alt+D）"
+              onClick={() => {
+                void window.imusicAPI?.lyricsToggle().then((open) => setDesktopLyricsOpen(open))
+              }}
+              className={`${iconBtnBase} ${desktopLyricsOpen ? iconBtnActiveClass : iconBtnIdleClass}`}
+            >
+              <MonitorSmartphone size={17} strokeWidth={1.75} />
             </button>
           </div>
-          <div className="flex w-full max-w-[520px] items-center gap-3">
-            <span className={`w-9 text-right text-[11.5px] tabular-nums ${secondaryTextClass}`}>
+          <div className="flex w-full items-center gap-2.5">
+            <span className={`w-10 shrink-0 text-right text-[11.5px] tabular-nums ${secondaryTextClass}`}>
               {formatTime(time.currentTime)}
             </span>
             <Slider
@@ -414,21 +444,42 @@ export function PlayerBar({
               formatHoverLabel={formatTime}
               immersive={isFocus}
             />
-            <span className={`w-9 text-[11.5px] tabular-nums ${secondaryTextClass}`}>
+            <span className={`w-10 shrink-0 text-left text-[11.5px] tabular-nums ${secondaryTextClass}`}>
               {formatTime(time.duration)}
             </span>
           </div>
         </div>
 
-        {/* 右：专注/歌词/队列/音量 */}
-        <div className="flex items-center justify-end gap-4">
+        {/* 右：歌词抽屉 / 播放队列 / 专注模式 | 音量控制 */}
+        <div className="flex min-w-0 items-center justify-end gap-1">
+          <button
+            type="button"
+            aria-label="歌词"
+            aria-pressed={drawer === 'lyrics'}
+            title="歌词面板"
+            onClick={() => onDrawerChange(drawer === 'lyrics' ? null : 'lyrics')}
+            className={`${iconBtnBase} ${drawer === 'lyrics' ? iconBtnActiveClass : iconBtnIdleClass}`}
+          >
+            <Mic2 size={17} strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            aria-label="播放队列"
+            aria-pressed={drawer === 'queue'}
+            title="播放队列"
+            onClick={() => onDrawerChange(drawer === 'queue' ? null : 'queue')}
+            className={`${iconBtnBase} ${drawer === 'queue' ? iconBtnActiveClass : iconBtnIdleClass}`}
+          >
+            <ListMusic size={17} strokeWidth={1.75} />
+          </button>
           <button
             type="button"
             data-testid="focus-toggle"
             aria-label={isFocus ? '退出专注模式' : '专注模式'}
             aria-pressed={isFocus}
+            title={isFocus ? '退出专注模式（F）' : '沉浸播放（F）'}
             onClick={route.toggleFocus}
-            className={`transition-colors ${isFocus ? 'text-accent' : idleIconClass}`}
+            className={`${iconBtnBase} ${isFocus ? iconBtnActiveClass : iconBtnIdleClass}`}
           >
             {isFocus ? (
               <Minimize2 size={17} strokeWidth={1.75} />
@@ -436,51 +487,29 @@ export function PlayerBar({
               <Maximize2 size={17} strokeWidth={1.75} />
             )}
           </button>
-          <button
-            type="button"
-            aria-label="歌词"
-            onClick={() => onDrawerChange(drawer === 'lyrics' ? null : 'lyrics')}
-            className={`transition-colors ${drawer === 'lyrics' ? 'text-accent' : idleIconClass}`}
-          >
-            <Mic2 size={17} strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            data-testid="desktop-lyrics-toggle"
-            aria-label="桌面歌词"
-            aria-pressed={desktopLyricsOpen}
-            title="独立桌面歌词窗口（Ctrl+Alt+D）"
-            onClick={() => {
-              void window.imusicAPI?.lyricsToggle().then((open) => setDesktopLyricsOpen(open))
-            }}
-            className={`transition-colors ${desktopLyricsOpen ? 'text-accent' : idleIconClass}`}
-          >
-            <MonitorSmartphone size={17} strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            aria-label="播放队列"
-            onClick={() => onDrawerChange(drawer === 'queue' ? null : 'queue')}
-            className={`transition-colors ${drawer === 'queue' ? 'text-accent' : idleIconClass}`}
-          >
-            <ListMusic size={17} strokeWidth={1.75} />
-          </button>
-          <div className="flex w-[110px] items-center gap-2">
+          <div
+            aria-hidden="true"
+            className={`mx-1 h-4 w-px shrink-0 ${isFocus ? 'bg-focus-border' : 'bg-subtle'}`}
+          />
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               aria-label="静音"
+              title={player.isMuted || player.volume === 0 ? '取消静音' : '静音'}
               onClick={player.toggleMute}
-              className={`transition-colors ${idleIconClass}`}
+              className={`${iconBtnBase} ${iconBtnIdleClass}`}
             >
-              <VolumeIcon size={16} strokeWidth={1.75} />
+              <VolumeIcon size={17} strokeWidth={1.75} />
             </button>
-            <Slider
-              value={player.isMuted ? 0 : player.volume}
-              max={1}
-              ariaLabel="音量"
-              onSeek={(v) => player.setVolume(v)}
-              immersive={isFocus}
-            />
+            <div className="w-[96px] shrink-0">
+              <Slider
+                value={player.isMuted ? 0 : player.volume}
+                max={1}
+                ariaLabel="音量"
+                onSeek={(v) => player.setVolume(v)}
+                immersive={isFocus}
+              />
+            </div>
           </div>
         </div>
       </footer>
