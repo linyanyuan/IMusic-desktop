@@ -4,9 +4,9 @@
 // 这里钉住渲染与滚动都依赖的纯函数：它们错了，轮播就会指到不存在的位置、
 // 末尾对不齐留空白、Tab 到视口外卡片不 reveal、或在「减少动态效果」下仍自动播放。
 //
-// 关键几何：每个卡位 `flex: 0 0 100/3%`，视口带负外边距抵消卡内 gutter，
+// 关键几何：每个卡位 `flex: 0 0 100/6%`，视口带负外边距抵消卡内 gutter，
 // 所以 step（单卡宽）同时是停靠步长；scrollLeft = start × step，
-// 最大滚动距离 = (count - 3) × step —— 末卡右缘贴齐视口右缘。
+// 最大滚动距离 = (count - 6) × step —— 末卡右缘贴齐视口右缘。
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -48,11 +48,14 @@ test('wrapIndex：0/1 个位置、小数与非法输入安全归 0', () => {
   assert.equal(wrapIndex(Number.POSITIVE_INFINITY, 8), 0)
 })
 
-test('FEATURED_VISIBLE：PC 一屏并排 3 张卡', () => {
-  assert.equal(FEATURED_VISIBLE, 3)
+test('FEATURED_VISIBLE：PC 一屏并排 6 张卡', () => {
+  assert.equal(FEATURED_VISIBLE, 6)
 })
 
 test('maxStartIndex：最后停靠位置让末卡贴齐右缘', () => {
+  assert.equal(maxStartIndex(8), 2, '默认 6 可见：8 张 → 位置 0..2，末屏展示 3..8')
+  assert.equal(maxStartIndex(7), 1)
+  assert.equal(maxStartIndex(6), 0, '6 张一屏正好全显，不需要滑动')
   assert.equal(maxStartIndex(8, 3), 5, '8 张 3 可见 → 位置 0..5，末屏展示 6/7/8')
   assert.equal(maxStartIndex(4, 3), 1)
   assert.equal(maxStartIndex(3, 3), 0, '一屏正好全显，不需要滑动')
@@ -69,19 +72,21 @@ test('maxStartIndex：非法输入安全归 0', () => {
 })
 
 test('slideBasisPercent：卡位占比 = 100 / 一屏张数', () => {
+  assert.ok(Math.abs(slideBasisPercent() - 100 / 6) < 1e-9)
+  assert.ok(Math.abs(slideBasisPercent(6) - 100 / 6) < 1e-9)
   assert.ok(Math.abs(slideBasisPercent(3) - 100 / 3) < 1e-9)
-  assert.equal(slideBasisPercent(2), 50, '不足 3 张时卡位等分拉宽（2 张各占一半）')
+  assert.equal(slideBasisPercent(2), 50, '不足一屏时卡位等分拉宽（2 张各占一半）')
   assert.equal(slideBasisPercent(1), 100)
   assert.equal(slideBasisPercent(0), 100, '非法 visible 退化为 100% 安全值')
 })
 
 test('scrollLeftForIndex：停靠位 × 卡宽，末尾贴齐不留空白', () => {
-  const step = 320
+  const step = 164
   const count = 8
-  const positions = maxStartIndex(count, FEATURED_VISIBLE) + 1 // 6
+  const positions = maxStartIndex(count, FEATURED_VISIBLE) + 1 // 3
   const viewportWidth = FEATURED_VISIBLE * step
   const contentWidth = count * step
-  const maxScroll = contentWidth - viewportWidth // = 5 * step
+  const maxScroll = contentWidth - viewportWidth // = 2 * step
 
   assert.equal(scrollLeftForIndex(0, step, maxScroll), 0)
   assert.equal(scrollLeftForIndex(1, step, maxScroll), step)
@@ -119,9 +124,9 @@ test('startIndexFromScroll：滚动位置 → 最近停靠位（含四舍五入�
 
 test('滚动位置与停靠位互为逆运算（每个停靠位都能精确回来）', () => {
   for (const [count, step] of [
-    [8, 300],
-    [4, 333.3333],
-    [10, 427],
+    [8, 164],
+    [7, 166.6667],
+    [10, 213],
   ] as const) {
     const positions = maxStartIndex(count, FEATURED_VISIBLE) + 1
     const maxScroll = (count - FEATURED_VISIBLE) * step
@@ -132,12 +137,12 @@ test('滚动位置与停靠位互为逆运算（每个停靠位都能精确回�
   }
 })
 
-test('不足一屏时没有可滚距离（≤3 张全部展示、无翻页控件）', () => {
-  for (const count of [0, 1, 2, 3]) {
+test('不足一屏时没有可滚距离（≤6 张全部展示、无翻页控件）', () => {
+  for (const count of [0, 1, 2, 3, 4, 5, 6]) {
     const positions = maxStartIndex(count, FEATURED_VISIBLE) + 1
     assert.equal(positions, 1)
-    assert.equal(scrollLeftForIndex(0, 300, 0), 0)
-    assert.equal(startIndexFromScroll(0, 300, positions), 0)
+    assert.equal(scrollLeftForIndex(0, 164, 0), 0)
+    assert.equal(startIndexFromScroll(0, 164, positions), 0)
   }
 })
 
@@ -186,9 +191,10 @@ test('revealStart 不变式：任意停靠位下 focus 任意卡，该卡必落�
 
 test('shouldAutoplay：只在一屏放不下、未暂停、未减少动画时成立', () => {
   assert.equal(shouldAutoplay(8, false, false), true)
-  assert.equal(shouldAutoplay(4, false, false), true, '4 张仍超出一屏，需要轮播')
-  assert.equal(shouldAutoplay(3, false, false), false, '3 张一屏全显，无需轮播')
-  assert.equal(shouldAutoplay(2, false, false), false)
+  assert.equal(shouldAutoplay(7, false, false), true, '7 张仍超出一屏，需要轮播')
+  assert.equal(shouldAutoplay(6, false, false), false, '6 张一屏全显，无需轮播')
+  assert.equal(shouldAutoplay(5, false, false), false)
+  assert.equal(shouldAutoplay(3, false, false), false)
   assert.equal(shouldAutoplay(1, false, false), false)
   assert.equal(shouldAutoplay(0, false, false), false)
   assert.equal(shouldAutoplay(8, true, false), false, '悬停/焦点进入时暂停')
@@ -197,8 +203,8 @@ test('shouldAutoplay：只在一屏放不下、未暂停、未减少动画时成
 })
 
 test('循环：末尾再下一张回起始，起始再上一张到末尾', () => {
-  const positions = maxStartIndex(8, FEATURED_VISIBLE) + 1 // 6 个停靠位置
-  assert.equal(wrapIndex(positions, positions), 0, '末屏（start=5）再下一张 → 回第 1 屏')
+  const positions = maxStartIndex(8, FEATURED_VISIBLE) + 1 // 3 个停靠位置
+  assert.equal(wrapIndex(positions, positions), 0, '末屏（start=2）再下一张 → 回第 1 屏')
   assert.equal(wrapIndex(-1, positions), positions - 1, '第 1 屏再上一张 → 到末屏')
 })
 

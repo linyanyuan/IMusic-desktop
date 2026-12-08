@@ -1,19 +1,19 @@
 /**
  * 今日精选轮播 —— 日期种子分类精选歌单的多卡滑动窗。
  *
- * 形态：一屏并排 FEATURED_VISIBLE(3) 张横版编辑精选卡（左侧 88px 封面 + 右侧眉标/标题/副标题），
+ * 形态：一屏并排 FEATURED_VISIBLE(6) 张方封面歌单卡（上方正方形封面 + 下方单行标题/副标），
  * 左右箭头、圆点与自动轮播推动一条横向轨道逐卡滑动，到末尾循环回起始 —— 不是单张大横幅淡入淡出。
  *
  * 为什么用原生水平滚动而不是 transform：仓库约束「视图切换/动画不用 transform」。
- * 轨道放进 `overflow-x: auto` 的滚动视口，每个卡位 `flex: 0 0 100/3%` +
+ * 轨道放进 `overflow-x: auto` 的滚动视口，每个卡位 `flex: 0 0 100/6%` +
  * `snap-start`，翻页 = `viewport.scrollTo({ left: index * step })`。好处：
  * ① 触控板/触摸横向拖动天然可用；② 焦点落到视口外卡片时浏览器自己会把它滚进视口，
  * 再按停靠位对齐，不会出现「焦点在屏幕外却看不见」；③ 滚动位置是唯一真相，
  * 窗口尺寸变化只需按新卡宽重新对齐 —— 不像 translateX 百分比那样依赖轨道宽度假设。
  *
- * 对齐算式（单测钉住）：step = 卡位宽 = (视口宽 + 2×gutter) / 3 —— 视口带
- * `-mx-2.5` 负外边距抵消卡内 `px-2.5` gutter，卡片左右缘仍与内容区对齐；
- * 停在 start 时 scrollLeft = start × step；最后停靠位 maxStartIndex = count - 3，
+ * 对齐算式（单测钉住）：step = 卡位宽 = (视口宽 + 2×gutter) / 6 —— 视口带
+ * `-mx-2` 负外边距抵消卡内 `px-2` gutter，卡片左右缘仍与内容区对齐；
+ * 停在 start 时 scrollLeft = start × step；最后停靠位 maxStartIndex = count - 6，
  * 末卡右缘恰好贴齐视口右缘，不留空白。
  *
  * 交互约定：
@@ -52,8 +52,8 @@ import type { Song } from '../services/models'
 /** 自动播放间隔（毫秒） */
 export const FEATURED_AUTOPLAY_MS = 6000
 
-/** 一屏并排的卡片数（PC 桌面固定 3 张，卡片宽度随容器自适应） */
-export const FEATURED_VISIBLE = 3
+/** 一屏并排的卡片数（PC 桌面固定 6 张，与热门歌单/最近播放同规格） */
+export const FEATURED_VISIBLE = 6
 
 /**
  * 程序化滚动的挂钟兜底时长：`scrollTo({behavior:'smooth'})` 在隐藏窗口里可能
@@ -194,74 +194,59 @@ function maxScrollOf(viewport: HTMLElement): number {
   return Math.max(0, viewport.scrollWidth - viewport.clientWidth)
 }
 
-/** 精选歌单横版编辑卡 —— 88px 左侧封面 + 右侧眉标/标题/副标题；点卡片进合集详情，
- *  封面居中 hover 播放键整单播放（取不到曲目则进详情）。
+/** 精选歌单卡 —— 上方正方形封面 + 下方单行标题/副标（与热门歌单同规格）；点卡片进合集详情，
+ *  右下角 hover 播放键整单播放（取不到曲目则进详情）。
  *  整卡点击由末尾的透明覆盖按钮承担，播放键是独立 button 并抬到 z-10 浮在覆盖按钮之上（不能嵌套 button）。 */
 function FeaturedPlaylistCard({ playlist }: { playlist: Song }) {
   const route = useRoute()
   const { resolving, playAll } = usePlayPlaylist(playlist)
   const open = () => route.go(DeskRoute.PlaylistDetail, { playlistId: playlist.id })
-  const cover = songCover(playlist)
   const subtitle = playlist.extra['subtitle']?.toString() ?? playlist.artist
   const playCount = Number(playlist.extra['playCount'] ?? playlist.extra['play_count'] ?? 0)
   const playCountText = playCount > 0 ? formatPlayCount(playCount) : ''
 
   return (
-    <div className="group relative flex items-center gap-3.5 overflow-hidden rounded-2xl border border-subtle/75 bg-card/80 p-3 text-left transition-all duration-300 hover:border-subtle hover:bg-card-hover/90 hover:shadow-[0_10px_28px_rgba(0,0,0,0.08)]">
-      {cover != null && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -inset-4 bg-cover bg-center opacity-[0.09] blur-2xl saturate-150 transition-opacity duration-300 group-hover:opacity-[0.14]"
-          style={{ backgroundImage: `url("${cover.replace(/"/g, '%22')}")` }}
-        />
-      )}
-      <div className="relative h-[88px] w-[88px] shrink-0 overflow-hidden rounded-xl shadow-[0_6px_16px_rgba(0,0,0,0.12)]">
+    <div className="group relative text-left">
+      <div className="relative overflow-hidden rounded-xl shadow-[0_4px_16px_rgba(0,0,0,0.05)] transition-shadow duration-300 group-hover:shadow-[0_8px_24px_rgba(0,0,0,0.12)]">
         <Cover
-          src={cover}
-          size={88}
+          src={songCover(playlist)}
+          size={0}
           radius="rounded-xl"
           seed={playlist.title}
-          iconSize={24}
-          className="transition-transform duration-500 group-hover:scale-105"
+          className="!h-auto aspect-square w-full transition-transform duration-500 group-hover:scale-105"
+          iconSize={26}
         />
+        {playCountText !== '' && (
+          <span className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/50 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-white backdrop-blur-md">
+            <Play size={9} strokeWidth={2.2} fill="currentColor" />
+            {playCountText}
+          </span>
+        )}
         <button
           type="button"
           aria-label={`播放精选歌单 ${playlist.title}`}
           disabled={resolving}
           onClick={() => void playAll()}
-          className="pointer-events-none absolute inset-0 z-10 m-auto flex h-9 w-9 items-center justify-center rounded-full bg-card/90 text-accent opacity-0 shadow-md backdrop-blur-md transition-all duration-300 hover:scale-105 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:pointer-events-auto disabled:opacity-100"
+          className="pointer-events-none absolute bottom-2 right-2 z-10 flex h-8 w-8 translate-y-1 items-center justify-center rounded-full bg-card/85 text-accent opacity-0 shadow-md backdrop-blur-md transition-all duration-300 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:translate-y-0 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:pointer-events-auto disabled:translate-y-0 disabled:opacity-100"
         >
           {resolving ? (
-            <Loader2 size={15} strokeWidth={2} className="animate-spin" />
+            <Loader2 size={14} strokeWidth={2} className="animate-spin" />
           ) : (
-            <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
+            <Play size={14} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
           )}
         </button>
       </div>
-      <div className="relative min-w-0 flex-1">
-        <div className="flex items-center gap-1 text-[11px] font-medium text-accent/90">
-          <span className="shrink-0">精选合集</span>
-          {playCountText !== '' && (
-            <>
-              <span aria-hidden="true" className="text-secondary/60">
-                ·
-              </span>
-              <span className="truncate tabular-nums text-secondary">{playCountText}</span>
-            </>
-          )}
-        </div>
-        <div className="mt-1 line-clamp-2 text-[13.5px] font-semibold leading-snug text-primary">
-          {playlist.title}
-        </div>
-        <div className="mt-1 truncate text-[12px] text-secondary">{subtitle}</div>
+      <div className="mt-2 line-clamp-1 text-[13px] font-medium text-primary">
+        {playlist.title}
       </div>
+      <div className="mt-0.5 truncate text-[11.5px] text-secondary">{subtitle}</div>
       {/* 整卡点击进详情：透明按钮铺满卡片，放在最后 → 盖在封面与文字之上，播放键 z-10 浮其上 */}
       <button
         type="button"
         data-featured-card
         aria-label={`查看精选歌单 ${playlist.title}`}
         onClick={open}
-        className="absolute inset-0 rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
+        className="absolute inset-0 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
       />
     </div>
   )
@@ -269,9 +254,9 @@ function FeaturedPlaylistCard({ playlist }: { playlist: Song }) {
 
 export function FeaturedCarousel({ playlists }: { playlists: Song[] }) {
   const count = playlists.length
-  // 可停靠的起始位置数：8 张 × 3 可见 → 6 个位置（0..5，最后位置展示 6/7/8）
+  // 可停靠的起始位置数：8 张 × 6 可见 → 3 个位置（0..2，最后位置展示 3..8）
   const positions = maxStartIndex(count, FEATURED_VISIBLE) + 1
-  // 一屏内张数：不足 3 张时让卡位等分拉宽（2 张各占一半），而不是挤在左侧
+  // 一屏内张数：不足 6 张时让卡位等分拉宽，而不是挤在左侧
   const perView = Math.max(1, Math.min(FEATURED_VISIBLE, count))
   const [startIndex, setStartIndex] = useState(0)
   const [hovered, setHovered] = useState(false)
@@ -522,7 +507,7 @@ export function FeaturedCarousel({ playlists }: { playlists: Song[] }) {
     >
       <div className="relative">
         {/* 滚动视口：原生横向滚动 + 停靠吸附；负外边距抵消卡内 gutter 与上下悬停阴影留白，卡片边缘与内容区对齐 */}
-        <div className="-mx-2.5 -my-2">
+        <div className="-mx-2 -my-2">
           <div
             ref={viewportRef}
             data-testid="featured-viewport"
@@ -538,7 +523,7 @@ export function FeaturedCarousel({ playlists }: { playlists: Song[] }) {
                 role="group"
                 aria-roledescription="幻灯片"
                 aria-label={`第 ${i + 1} 张，共 ${count} 张`}
-                className="box-border shrink-0 grow-0 snap-start px-2.5"
+                className="box-border shrink-0 grow-0 snap-start px-2"
                 style={{ flex: `0 0 ${basis}%` }}
                 onFocusCapture={() => revealCard(i)}
               >
@@ -548,9 +533,9 @@ export function FeaturedCarousel({ playlists }: { playlists: Song[] }) {
           </div>
         </div>
 
-        {/* 上一张 / 下一张：悬停轮播或焦点落在按钮上时显现，贴于横版卡片视口左右缘垂直居中且不遮挡封面 */}
+        {/* 上一张 / 下一张：悬停轮播或焦点落在按钮上时显现，贴于视口左右缘偏上居中对齐封面区域 */}
         {showControls && (
-          <div className="pointer-events-none absolute inset-y-0 -left-4 z-20 flex items-center">
+          <div className="pointer-events-none absolute inset-y-0 -left-4 z-20 flex items-center pb-10">
             <button
               type="button"
               data-testid="featured-prev"
@@ -563,7 +548,7 @@ export function FeaturedCarousel({ playlists }: { playlists: Song[] }) {
           </div>
         )}
         {showControls && (
-          <div className="pointer-events-none absolute inset-y-0 -right-4 z-20 flex items-center">
+          <div className="pointer-events-none absolute inset-y-0 -right-4 z-20 flex items-center pb-10">
             <button
               type="button"
               data-testid="featured-next"
@@ -579,10 +564,9 @@ export function FeaturedCarousel({ playlists }: { playlists: Song[] }) {
 
       {/* 圆点直跳（每个可停靠位置一个点；放在卡片下方，颜色走设计 token）。
           按钮本身是 `h-6 w-6` = 24×24 的命中区（含焦点环），内部 span 才是 6px 视觉小点 /
-          20px 选中短线 —— 命中区与视觉尺寸解耦，点得准又不变丑。外边距取 3px：
-          3 + (24-6)/2 = 12，视觉小点顶边恰好落在原来 mt-3 的位置（间距观感与改动前一致）。 */}
+          20px 选中短线 —— 命中区与视觉尺寸解耦，点得准又不变丑。 */}
       {showControls && (
-        <div className="mt-[3px] flex justify-center">
+        <div className="mt-1 flex justify-center">
           {Array.from({ length: positions }, (_, i) => (
             <button
               key={i}

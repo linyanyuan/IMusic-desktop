@@ -65,8 +65,8 @@ function SectionTitle({
 }) {
   return (
     <div
-      className={`mb-3.5 flex items-baseline justify-between gap-3 ${
-        divided ? 'border-t border-subtle/50 pt-6' : ''
+      className={`mb-3 flex items-baseline justify-between gap-3 ${
+        divided ? 'border-t border-subtle/50 pt-4' : ''
       }`}
     >
       <div className="flex min-w-0 items-baseline gap-2.5">
@@ -619,7 +619,7 @@ export function HomeView() {
   const greeting = formatGreeting()
 
   return (
-    <div className="mx-auto max-w-[1360px] space-y-8">
+    <div className="mx-auto max-w-[1360px] space-y-5">
       {/* 单行紧凑 Header */}
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-baseline gap-3">
@@ -661,9 +661,24 @@ export function HomeView() {
       {/* 轻盈正在播放条（含单行当前歌词与 2px 进度条） */}
       {current != null && <ContinuePlayingCard song={current} />}
 
+      {/* 今日精选 —— 6 列方封面轮播（与热门歌单、最近播放同规格） */}
+      {featured.length > 0 && (
+        <div data-home-section="featured">
+          <SectionTitle
+            action={
+              <span className="text-[12px] text-secondary">主题 · {featuredTheme}</span>
+            }
+          >
+            今日精选
+          </SectionTitle>
+          <FeaturedCarousel playlists={featured} />
+        </div>
+      )}
+
       {/* A. 推荐歌曲（全宽双列 2×4 = 8 首，换一批整体替换） */}
       <div data-home-section="recommended">
         <SectionTitle
+          divided={featured.length > 0}
           aside={
             <div className="flex min-w-0 items-baseline gap-2.5">
               <span
@@ -771,21 +786,6 @@ export function HomeView() {
           </div>
         )}
       </div>
-
-      {/* C. 今日精选 —— 横版毛玻璃轮播（与上下 6 列方卡形成视觉反差） */}
-      {featured.length > 0 && (
-        <div data-home-section="featured">
-          <SectionTitle
-            divided
-            action={
-              <span className="text-[12px] text-secondary">主题 · {featuredTheme}</span>
-            }
-          >
-            今日精选
-          </SectionTitle>
-          <FeaturedCarousel playlists={featured} />
-        </div>
-      )}
 
       {/* B. 最近播放（单行最多 6 张，与热门歌单完全同规格） */}
       {recentPlayed.length > 0 && (

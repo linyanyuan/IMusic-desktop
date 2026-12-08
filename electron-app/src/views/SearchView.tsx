@@ -149,10 +149,12 @@ export function SearchView() {
 
   // 路由带来的预填关键词
   useEffect(() => {
-    if (route.searchSeed === '') return
+    const seed = route.searchSeed.trim()
+    if (seed === '') return
     setInput(route.searchSeed)
     // 已有同一关键词的结果 → 直接恢复（后退/专注模式回来不重复请求）
-    if (route.searchSeed.trim() === search.query.trim()) return
+    if (seed === search.query.trim()) return
+    setRecent(pushRecentSearch(route.searchSeed))
     void executeSearch(route.searchSeed, search.scope, activeTab, 1, false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.searchSeed])
