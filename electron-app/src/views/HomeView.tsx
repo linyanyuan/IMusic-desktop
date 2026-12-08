@@ -54,16 +54,23 @@ function SectionTitle({
   children,
   action,
   aside,
+  divided = false,
 }: {
   children: React.ReactNode
   action?: React.ReactNode
   /** 标题右侧的补充说明（如「根据 流行 · 摇滚 推荐」），不是交互区 */
   aside?: React.ReactNode
+  /** 次级分区顶部极细发丝分隔线 */
+  divided?: boolean
 }) {
   return (
-    <div className="mb-4 flex items-baseline justify-between gap-3">
+    <div
+      className={`mb-3.5 flex items-baseline justify-between gap-3 ${
+        divided ? 'border-t border-subtle/50 pt-6' : ''
+      }`}
+    >
       <div className="flex min-w-0 items-baseline gap-2.5">
-        <h2 className="shrink-0 text-[19px] font-bold tracking-tight text-primary">{children}</h2>
+        <h2 className="shrink-0 text-[17px] font-bold tracking-tight text-primary">{children}</h2>
         {aside}
       </div>
       {action}
@@ -84,7 +91,7 @@ function LyricPeek({ lyrics }: { lyrics: string }) {
 
   if (text === '') return null
   return (
-    <div data-home-lyric className="mt-1 line-clamp-2 text-[12.5px] leading-snug text-secondary">
+    <div data-home-lyric className="mt-0.5 truncate text-[12px] leading-snug text-secondary">
       {text}
     </div>
   )
@@ -98,7 +105,7 @@ function ContinueProgressBar() {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] bg-fill/60"
+      className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-fill/60"
     >
       <div
         className="h-full bg-accent transition-[width] duration-200 ease-linear"
@@ -108,20 +115,26 @@ function ContinueProgressBar() {
   )
 }
 
-/** 继续播放卡（对应 Dart _ContinuePlayingCard，额外带当前歌词行与底部细进度条） */
+/** 轻盈正在播放条（对应 Dart _ContinuePlayingCard，高度收敛至 ~80px，带单行歌词与 2px 细进度条） */
 function ContinuePlayingCard({ song }: { song: Song }) {
   const player = usePlayer()
   const route = useRoute()
 
   return (
-    <div className="relative flex items-center gap-5 overflow-hidden rounded-2xl border border-subtle bg-card/70 p-4 backdrop-blur-xl">
-      <Cover src={songCover(song)} size={84} radius="rounded-xl" iconSize={26} seed={song.title} />
+    <div className="relative flex items-center gap-4 overflow-hidden rounded-2xl border border-subtle/75 bg-card/75 px-4 py-3 backdrop-blur-xl">
+      <Cover src={songCover(song)} size={56} radius="rounded-xl" iconSize={20} seed={song.title} />
       <div className="min-w-0 flex-1">
-        <div className="text-[11px] font-semibold uppercase tracking-wider text-accent">
-          继续播放
+        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-accent">
+          {player.isPlaying ? '正在播放' : '继续播放'}
         </div>
-        <div className="truncate text-[17px] font-semibold text-primary">{song.title}</div>
-        <div className="truncate text-[13px] text-secondary">{song.artist}</div>
+        <div className="mt-0.5 flex min-w-0 items-baseline gap-1.5">
+          <span className="truncate text-[15px] font-semibold text-primary">{song.title}</span>
+          {song.artist !== '' && (
+            <span className="min-w-0 shrink truncate text-[12.5px] text-secondary">
+              · {song.artist}
+            </span>
+          )}
+        </div>
         <LyricPeek lyrics={player.lyrics} />
       </div>
       <div className="flex shrink-0 items-center gap-2">
@@ -129,22 +142,22 @@ function ContinuePlayingCard({ song }: { song: Song }) {
           type="button"
           aria-label={player.isPlaying ? '暂停' : '继续播放'}
           onClick={() => player.togglePlay()}
-          className="flex h-11 w-11 items-center justify-center rounded-full bg-accent text-white shadow-[0_6px_18px_rgba(250,35,59,0.28)] transition-transform hover:scale-105"
+          className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-white shadow-[0_4px_14px_color-mix(in_srgb,var(--color-accent)_30%,transparent)] transition-transform hover:scale-105 active:scale-95"
         >
           {player.isPlaying ? (
-            <Pause size={17} strokeWidth={2} fill="currentColor" />
+            <Pause size={15} strokeWidth={2} fill="currentColor" />
           ) : (
-            <Play size={17} strokeWidth={2} fill="currentColor" className="ml-[2px]" />
+            <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1.5px]" />
           )}
         </button>
         <button
           type="button"
           aria-label="打开歌词"
           onClick={() => route.go(DeskRoute.Focus)}
-          className="flex items-center gap-1.5 rounded-full bg-fill px-4 py-2.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover"
+          className="flex items-center gap-1 rounded-full bg-fill/90 px-3.5 py-1.5 text-[12px] font-medium text-primary transition-colors hover:bg-hover"
         >
-          歌词
-          <ChevronRight size={14} strokeWidth={2} />
+          沉浸歌词
+          <ChevronRight size={13} strokeWidth={2} />
         </button>
       </div>
       <ContinueProgressBar />
@@ -152,8 +165,8 @@ function ContinuePlayingCard({ song }: { song: Song }) {
   )
 }
 
-/** 紧凑推荐歌曲行：44px 封面 + 歌名/歌手 + 时长 + 收藏红心 + 右键菜单 */
-function RecommendedSongRow({
+/** 统一紧凑单曲行（推荐歌曲 & 我喜欢的音乐共用）：44px 封面 + 歌名/歌手 + 等宽时长 + 收藏红心 + 右键菜单 */
+function CompactSongRow({
   song,
   isCurrent,
   isPlaying,
@@ -230,22 +243,36 @@ function RecommendedSongRow({
   )
 }
 
-function SongCard({ song, onPlay }: { song: Song; onPlay: () => void }) {
+function SongCard({
+  song,
+  onPlay,
+  onContextMenu,
+}: {
+  song: Song
+  onPlay: () => void
+  onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void
+}) {
   const player = usePlayer()
   const isCurrent = player.currentSong?.['id']?.toString() === song.id
   return (
-    <button type="button" data-song-card={song.id} onClick={onPlay} className="group text-left">
-      {/* 封面 wrapper 负责圆角与阴影，缩放只作用在封面自己身上（对齐 CategoryPlaylistCard） */}
-      <div className="relative overflow-hidden rounded-xl shadow-[0_4px_16px_rgba(0,0,0,0.05)] transition-shadow duration-300 group-hover:shadow-[0_8px_24px_rgba(0,0,0,0.12)]">
+    <button
+      type="button"
+      data-song-card={song.id}
+      onClick={onPlay}
+      onContextMenu={onContextMenu}
+      className="group text-left"
+    >
+      {/* 封面 wrapper 负责圆角与阴影，缩放只作用在封面自己身上（对齐 PlaylistCard） */}
+      <div className="relative overflow-hidden rounded-xl shadow-[0_4px_14px_rgba(0,0,0,0.06)] transition-shadow duration-300 group-hover:shadow-[0_8px_22px_rgba(0,0,0,0.12)]">
         <Cover
           src={songCover(song)}
           size={0}
           radius="rounded-xl"
           className="!h-auto aspect-square w-full transition-transform duration-500 group-hover:scale-105"
-          iconSize={28}
+          iconSize={26}
         />
-        <div className="absolute bottom-2 right-2 flex h-9 w-9 translate-y-1 items-center justify-center rounded-full bg-card/80 text-accent opacity-0 shadow-md backdrop-blur-md transition-all duration-300 group-hover:translate-y-0 group-hover:opacity-100">
-          <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
+        <div className="absolute bottom-2 right-2 flex h-8 w-8 translate-y-1 items-center justify-center rounded-full bg-card/85 text-accent opacity-0 shadow-md backdrop-blur-md transition-all duration-300 group-hover:translate-y-0 group-hover:opacity-100">
+          <Play size={14} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
         </div>
         {isCurrent && (
           <div className="absolute left-2 top-2 rounded-md bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-white">
@@ -253,18 +280,24 @@ function SongCard({ song, onPlay }: { song: Song; onPlay: () => void }) {
           </div>
         )}
       </div>
-      <div className="mt-2 truncate text-[13.5px] font-medium text-primary">{song.title}</div>
-      <div className="truncate text-[12px] text-secondary">{song.artist}</div>
+      <div
+        className={`mt-2 line-clamp-1 text-[13px] font-medium leading-snug ${
+          isCurrent ? 'text-accent' : 'text-primary'
+        }`}
+      >
+        {song.title}
+      </div>
+      <div className="mt-0.5 truncate text-[11.5px] text-secondary">{song.artist}</div>
     </button>
   )
 }
 
 /**
- * 远端合集卡（热门歌单）：封面 + 标题 + 曲目数，点进歌单详情。
+ * 远端合集卡（热门歌单）：封面 + 单行标题 + 曲目数，点进歌单详情。
  *
- * 悬浮效果对齐「今日精选」：封面缓缓放大 + 右下角播放键滑入整单播放；
- * 结构与 CategoryPlaylistCard 一致 —— 整卡点击由末尾的透明覆盖按钮承担，
- * 播放键是独立 button 并抬到 z-10 浮在覆盖按钮之上（不能嵌套 button）。
+ * 与 SongCard 同规格（单行 6 卡，~148px 精致封面）：
+ * 封面缓缓放大 + 右下角播放键滑入整单播放；
+ * 整卡点击由末尾的透明覆盖按钮承担，播放键是独立 button 并抬到 z-10（不能嵌套 button）。
  */
 function PlaylistCard({ playlist }: { playlist: Song }) {
   const route = useRoute()
@@ -279,20 +312,20 @@ function PlaylistCard({ playlist }: { playlist: Song }) {
 
   return (
     <div data-playlist-card={playlist.id} className="group relative text-left">
-      <div className="relative overflow-hidden rounded-xl shadow-[0_4px_16px_rgba(0,0,0,0.05)] transition-shadow duration-300 group-hover:shadow-[0_8px_24px_rgba(0,0,0,0.12)]">
+      <div className="relative overflow-hidden rounded-xl shadow-[0_4px_14px_rgba(0,0,0,0.06)] transition-shadow duration-300 group-hover:shadow-[0_8px_22px_rgba(0,0,0,0.12)]">
         <Cover
           src={cover}
           size={0}
           radius="rounded-xl"
           className="!h-auto aspect-square w-full transition-transform duration-500 group-hover:scale-105"
-          iconSize={28}
+          iconSize={26}
         />
         {playCountText !== '' && (
           <span
             data-testid="playlist-play-count"
-            className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-md"
+            className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/50 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-white backdrop-blur-md"
           >
-            <Play size={10} strokeWidth={2.2} fill="currentColor" />
+            <Play size={9} strokeWidth={2.2} fill="currentColor" />
             {playCountText}
           </span>
         )}
@@ -301,19 +334,19 @@ function PlaylistCard({ playlist }: { playlist: Song }) {
           aria-label={`播放歌单 ${playlist.title}`}
           disabled={resolving}
           onClick={() => void playAll()}
-          className="pointer-events-none absolute bottom-2 right-2 z-10 flex h-9 w-9 translate-y-1 items-center justify-center rounded-full bg-card/85 text-accent opacity-0 shadow-md backdrop-blur-md transition-all duration-300 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 disabled:opacity-100"
+          className="pointer-events-none absolute bottom-2 right-2 z-10 flex h-8 w-8 translate-y-1 items-center justify-center rounded-full bg-card/85 text-accent opacity-0 shadow-md backdrop-blur-md transition-all duration-300 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 disabled:opacity-100"
         >
           {resolving ? (
-            <Loader2 size={15} strokeWidth={2} className="animate-spin" />
+            <Loader2 size={14} strokeWidth={2} className="animate-spin" />
           ) : (
-            <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
+            <Play size={14} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
           )}
         </button>
       </div>
-      <div className="mt-2 line-clamp-2 text-[13px] font-medium leading-snug text-primary">
+      <div className="mt-2 line-clamp-1 text-[13px] font-medium leading-snug text-primary">
         {playlist.title}
       </div>
-      <div className="truncate text-[12px] text-secondary">
+      <div className="mt-0.5 truncate text-[11.5px] text-secondary">
         {playlist.artist}
         {count > 0 ? ` · ${count} 首` : ''}
       </div>
@@ -463,12 +496,20 @@ export function HomeView() {
   const [featuredTheme, setFeaturedTheme] = useState('')
   // 推荐歌曲请求序号：过期响应（旧口味/旧 page 后到、连点换一批）直接丢弃
   const recReqRef = useRef(0)
-  // 推荐歌曲右键菜单与弹窗状态
-  const [recMenu, setRecMenu] = useState<{ song: Song; index: number; x: number; y: number } | null>(
-    null,
-  )
+  // 首页单曲右键菜单与弹窗状态（推荐歌曲 / 最近播放 / 我喜欢的音乐共用）
+  const [songMenu, setSongMenu] = useState<{
+    song: Song
+    queue: Song[]
+    index: number
+    x: number
+    y: number
+  } | null>(null)
   const [addTarget, setAddTarget] = useState<Song | null>(null)
-  const [infoSong, setInfoSong] = useState<Song | null>(null)
+  const [infoTarget, setInfoTarget] = useState<{
+    song: Song
+    queue: Song[]
+    index: number
+  } | null>(null)
 
   /**
    * 推荐歌曲加载：有口味偏好时调 getPersonalizedSongs（provider 内部失败会回退
@@ -552,9 +593,9 @@ export function HomeView() {
   }
 
   const quickFavorites = useMemo(() => library.likedSongs.slice(0, 6), [library.likedSongs])
-  const recentPlayed = useMemo(() => library.history.slice(0, 10), [library.history])
+  const recentPlayed = useMemo(() => library.history.slice(0, 6), [library.history])
   const recommendedTop = useMemo(() => recommended.slice(0, 8), [recommended])
-  const hotTop = useMemo(() => hot.playlists.slice(0, 5), [hot.playlists])
+  const hotTop = useMemo(() => hot.playlists.slice(0, 6), [hot.playlists])
   const current = player.currentSong != null ? toSongs([player.currentSong])[0] : null
   const currentId = player.currentSong?.['id']?.toString() ?? null
 
@@ -563,12 +604,22 @@ export function HomeView() {
     player.playSong(raw[index], raw)
   }
 
+  const openSongMenu = (
+    song: Song,
+    queue: Song[],
+    index: number,
+    e: React.MouseEvent,
+  ) => {
+    e.preventDefault()
+    setSongMenu({ song, queue, index, x: e.clientX, y: e.clientY })
+  }
+
   const user = auth.user
   const todayLabel = formatTodayLabel()
   const greeting = formatGreeting()
 
   return (
-    <div className="space-y-7">
+    <div className="mx-auto max-w-[1360px] space-y-8">
       {/* 单行紧凑 Header */}
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-baseline gap-3">
@@ -607,10 +658,10 @@ export function HomeView() {
         />
       )}
 
-      {/* 继续播放（含当前歌词行） */}
+      {/* 轻盈正在播放条（含单行当前歌词与 2px 进度条） */}
       {current != null && <ContinuePlayingCard song={current} />}
 
-      {/* 推荐歌曲（全宽无框双列 2×4 = 8 首，换一批整体替换 —— 对照 BiliMusic 推荐页） */}
+      {/* A. 推荐歌曲（全宽双列 2×4 = 8 首，换一批整体替换） */}
       <div data-home-section="recommended">
         <SectionTitle
           aside={
@@ -658,7 +709,7 @@ export function HomeView() {
         ) : (
           <div className="grid grid-cols-1 gap-x-8 gap-y-0.5 lg:grid-cols-2">
             {recommendedTop.map((song, i) => (
-              <RecommendedSongRow
+              <CompactSongRow
                 key={song.id}
                 song={song}
                 isCurrent={currentId === song.id}
@@ -666,19 +717,17 @@ export function HomeView() {
                 liked={library.isLiked(song)}
                 onPlay={() => playList(recommendedTop, i)}
                 onToggleLike={() => toggleLikeGuarded(auth, library, song)}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  setRecMenu({ song, index: i, x: e.clientX, y: e.clientY })
-                }}
+                onContextMenu={(e) => openSongMenu(song, recommendedTop, i, e)}
               />
             ))}
           </div>
         )}
       </div>
 
-      {/* 热门歌单（远端合集，可点进详情）：全宽单行 5 张大封面卡 */}
+      {/* B. 热门歌单（远端合集，单行 6 张精致封面卡） */}
       <div data-home-section="hot-playlists">
         <SectionTitle
+          divided
           aside={
             hot.sourceLabel !== '' ? (
               <span
@@ -715,7 +764,7 @@ export function HomeView() {
             暂无热门歌单
           </div>
         ) : (
-          <div className="grid grid-cols-3 gap-5 lg:grid-cols-5">
+          <div className="grid grid-cols-3 gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {hotTop.map((pl: Song) => (
               <PlaylistCard key={pl.id} playlist={pl} />
             ))}
@@ -723,12 +772,11 @@ export function HomeView() {
         )}
       </div>
 
-      {/* 今日精选 —— 以日期为种子的分类精选歌单轮播（当天固定，次日换分类）。
-          与「热门歌单」（换一批轮换的浏览网格）和「推荐歌曲」（单曲 feed）职责分开：
-          这里是编辑精选的大卡位，点击进入合集详情，hover 播放键整单播放。 */}
+      {/* C. 今日精选 —— 横版毛玻璃轮播（与上下 6 列方卡形成视觉反差） */}
       {featured.length > 0 && (
         <div data-home-section="featured">
           <SectionTitle
+            divided
             action={
               <span className="text-[12px] text-secondary">主题 · {featuredTheme}</span>
             }
@@ -739,10 +787,11 @@ export function HomeView() {
         </div>
       )}
 
-      {/* 最近播放（真实历史） */}
+      {/* B. 最近播放（单行最多 6 张，与热门歌单完全同规格） */}
       {recentPlayed.length > 0 && (
         <div data-home-section="recent">
           <SectionTitle
+            divided
             action={
               <button
                 type="button"
@@ -755,80 +804,83 @@ export function HomeView() {
           >
             最近播放
           </SectionTitle>
-          <div className="grid grid-cols-3 gap-5 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
+          <div className="grid grid-cols-3 gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {recentPlayed.map((song, i) => (
               <SongCard
                 key={`${song.id}-${i}`}
                 song={song}
                 onPlay={() => playList(recentPlayed, i)}
+                onContextMenu={(e) => openSongMenu(song, recentPlayed, i, e)}
               />
             ))}
           </div>
         </div>
       )}
 
-      {/* 快速畅听 */}
+      {/* A. 我喜欢的音乐（全宽双列 2×3 = 6 首，与推荐歌曲 100% 同源） */}
       <div data-home-section="favorites">
-        <SectionTitle>我喜欢的音乐 · 快速畅听</SectionTitle>
+        <SectionTitle
+          divided
+          action={
+            <div className="flex shrink-0 items-center gap-3.5">
+              {library.likedSongs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => playList(library.likedSongs, 0)}
+                  className="flex items-center gap-1 text-[12.5px] font-medium text-accent transition-opacity hover:opacity-80"
+                >
+                  <Play size={12} strokeWidth={2.2} fill="currentColor" />
+                  播放全部
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => route.go(DeskRoute.Favorites)}
+                className="text-[12.5px] font-medium text-secondary transition-colors hover:text-primary"
+              >
+                查看全部
+              </button>
+            </div>
+          }
+        >
+          我喜欢的音乐
+        </SectionTitle>
         {quickFavorites.length === 0 ? (
           <div className="py-6 text-center text-[13px] text-secondary">
             还没有喜欢的歌曲 —— 点歌曲右侧的 ♥ 收藏
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-x-8 gap-y-1">
-            {quickFavorites.map((song) => (
-              <div
+          <div className="grid grid-cols-1 gap-x-8 gap-y-0.5 lg:grid-cols-2">
+            {quickFavorites.map((song, i) => (
+              <CompactSongRow
                 key={song.id}
-                onDoubleClick={() => playList(quickFavorites, quickFavorites.indexOf(song))}
-                className="group flex items-center gap-3 rounded-xl p-2 transition-colors hover:bg-hover"
-              >
-                <div className="relative">
-                  <Cover src={songCover(song)} size={48} radius="rounded-lg" iconSize={16} seed={song.title} />
-                  <button
-                    type="button"
-                    aria-label={`播放 ${song.title}`}
-                    onClick={() => playList(quickFavorites, quickFavorites.indexOf(song))}
-                    className="absolute inset-0 flex items-center justify-center rounded-lg bg-black/35 text-white opacity-0 transition-opacity group-hover:opacity-100"
-                  >
-                    <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
-                  </button>
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13.5px] font-medium text-primary">
-                    {song.title}
-                  </div>
-                  <div className="truncate text-[12px] text-secondary">{song.artist}</div>
-                </div>
-                <span className="text-[12px] tabular-nums text-secondary">
-                  {formatTime(durationSeconds(song))}
-                </span>
-                <button
-                  type="button"
-                  aria-label="取消喜欢"
-                  onClick={() => toggleLikeGuarded(auth, library, song)}
-                  className="text-accent transition-transform active:scale-90"
-                >
-                  <Heart size={15} strokeWidth={1.75} fill="currentColor" />
-                </button>
-              </div>
+                song={song}
+                isCurrent={currentId === song.id}
+                isPlaying={player.isPlaying}
+                liked={library.isLiked(song)}
+                onPlay={() => playList(quickFavorites, i)}
+                onToggleLike={() => toggleLikeGuarded(auth, library, song)}
+                onContextMenu={(e) => openSongMenu(song, quickFavorites, i, e)}
+              />
             ))}
           </div>
         )}
       </div>
 
-      {/* 推荐歌曲右键菜单与弹窗 */}
+      {/* 共用单曲右键菜单与弹窗 */}
       <SongContextMenu
-        open={recMenu != null}
-        x={recMenu?.x ?? 0}
-        y={recMenu?.y ?? 0}
-        song={recMenu?.song ?? null}
-        liked={recMenu != null ? library.isLiked(recMenu.song) : false}
-        onClose={() => setRecMenu(null)}
+        open={songMenu != null}
+        x={songMenu?.x ?? 0}
+        y={songMenu?.y ?? 0}
+        song={songMenu?.song ?? null}
+        liked={songMenu != null ? library.isLiked(songMenu.song) : false}
+        onClose={() => setSongMenu(null)}
         onPlay={(song) => {
-          const idx =
-            recMenu?.song.id === song.id
-              ? recMenu.index
-              : recommendedTop.findIndex((s) => s.id === song.id)
+          if (songMenu != null && songMenu.song.id === song.id) {
+            playList(songMenu.queue, songMenu.index)
+            return
+          }
+          const idx = recommendedTop.findIndex((s) => s.id === song.id)
           playList(recommendedTop, idx >= 0 ? idx : 0)
         }}
         onPlayNext={(song) => {
@@ -841,7 +893,13 @@ export function HomeView() {
         }}
         onToggleLike={(song) => toggleLikeGuarded(auth, library, song)}
         onAddToPlaylist={(song) => setAddTarget(song)}
-        onShowInfo={(song) => setInfoSong(song)}
+        onShowInfo={(song) => {
+          if (songMenu != null) {
+            setInfoTarget({ song, queue: songMenu.queue, index: songMenu.index })
+          } else {
+            setInfoTarget({ song, queue: [song], index: 0 })
+          }
+        }}
         onSearchArtist={(artist) => route.openSearch(artist)}
       />
 
@@ -852,12 +910,15 @@ export function HomeView() {
       />
 
       <SongInfoModal
-        open={infoSong != null}
-        song={infoSong}
-        onClose={() => setInfoSong(null)}
+        open={infoTarget != null}
+        song={infoTarget?.song ?? null}
+        onClose={() => setInfoTarget(null)}
         onPlay={(song) => {
-          const idx = recommendedTop.findIndex((s) => s.id === song.id)
-          playList(recommendedTop, idx >= 0 ? idx : 0)
+          if (infoTarget != null && infoTarget.song.id === song.id) {
+            playList(infoTarget.queue, infoTarget.index)
+            return
+          }
+          playList([song], 0)
         }}
       />
 
