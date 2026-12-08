@@ -71,16 +71,29 @@ export interface HotWindow {
   round: number
 }
 
-/** 把任意输入折进 [0, HOT_WINDOW_COUNT) —— 负数、NaN、小数都安全 */
-export function normalizeHotCursor(cursor: number): number {
+function resolveHotCategories(categories?: readonly string[]): readonly string[] {
+  return categories != null && categories.length > 0 ? categories : HOT_CATEGORIES
+}
+
+/** 把任意输入折进 [0, windowCount) —— 负数、NaN、小数都安全 */
+export function normalizeHotCursor(
+  cursor: number,
+  categories: readonly string[] = HOT_CATEGORIES,
+): number {
+  const pool = resolveHotCategories(categories)
+  const windowCount = pool.length * HOT_PAGE_ROUNDS
   if (!Number.isFinite(cursor)) return 0
   const value = Math.floor(cursor)
-  return ((value % HOT_WINDOW_COUNT) + HOT_WINDOW_COUNT) % HOT_WINDOW_COUNT
+  return ((value % windowCount) + windowCount) % windowCount
 }
 
 /** 下一个窗口游标（末尾回绕到 0） */
-export function nextHotCursor(cursor: number): number {
-  return normalizeHotCursor(normalizeHotCursor(cursor) + 1)
+export function nextHotCursor(
+  cursor: number,
+  categories: readonly string[] = HOT_CATEGORIES,
+): number {
+  const pool = resolveHotCategories(categories)
+  return normalizeHotCursor(normalizeHotCursor(cursor, pool) + 1, pool)
 }
 
 /**
@@ -91,14 +104,19 @@ export function nextHotCursor(cursor: number): number {
  * 这样连续几次「换一批」看到的是**不同分类**（观感差别最大），
  * 一轮吃完才回到同一分类的更深页。
  */
-export function hotWindowFor(cursor: number, limit: number = DEFAULT_HOT_LIMIT): HotWindow {
+export function hotWindowFor(
+  cursor: number,
+  limit: number = DEFAULT_HOT_LIMIT,
+  categories: readonly string[] = HOT_CATEGORIES,
+): HotWindow {
+  const pool = resolveHotCategories(categories)
   const safeLimit = Math.max(
     1,
     Math.floor(Number.isFinite(limit) && limit > 0 ? limit : DEFAULT_HOT_LIMIT),
   )
-  const normalized = normalizeHotCursor(cursor)
-  const round = Math.floor(normalized / HOT_CATEGORIES.length)
-  const category = HOT_CATEGORIES[normalized % HOT_CATEGORIES.length] as string
+  const normalized = normalizeHotCursor(cursor, pool)
+  const round = Math.floor(normalized / pool.length)
+  const category = pool[normalized % pool.length] as string
   return { cursor: normalized, category, offset: round * safeLimit, limit: safeLimit, round }
 }
 
@@ -112,13 +130,15 @@ export function hotWindowCandidates(
   startCursor: number,
   limit: number,
   count: number,
+  categories: readonly string[] = HOT_CATEGORIES,
 ): HotWindow[] {
+  const pool = resolveHotCategories(categories)
   const size = Math.max(1, Math.floor(Number.isFinite(count) ? count : 1))
   const result: HotWindow[] = []
-  let cursor = normalizeHotCursor(startCursor)
+  let cursor = normalizeHotCursor(startCursor, pool)
   for (let i = 0; i < size; i++) {
-    result.push(hotWindowFor(cursor, limit))
-    cursor = nextHotCursor(cursor)
+    result.push(hotWindowFor(cursor, limit, pool))
+    cursor = nextHotCursor(cursor, pool)
   }
   return result
 }
@@ -237,6 +257,8 @@ export interface FillHotPlaylistsOptions<T extends HotPlaylistLike> {
   fetchWindow: (window: HotWindow) => Promise<readonly T[]>
   /** 最多问几个窗口，默认 HOT_MAX_WINDOWS_PER_LOAD */
   maxWindows?: number
+  /** 自定义分类池（可选；未传或空数组回落 HOT_CATEGORIES） */
+  categories?: readonly string[]
 }
 
 export interface FillHotPlaylistsResult<T extends HotPlaylistLike> {
@@ -333,7 +355,12 @@ export async function fillHotPlaylists<T extends HotPlaylistLike>(
       ? Math.floor(wantedMax)
       : HOT_MAX_WINDOWS_PER_LOAD
 
-  const candidates = hotWindowCandidates(options.startCursor, limit, maxWindows)
+  const candidates = hotWindowCandidates(
+    options.startCursor,
+    limit,
+    maxWindows,
+    options.categories,
+  )
   /** 已经收集到的原始 id（注意：请传 **id**，不是 `id:` key） */
   const collectedIds = new Set<string>()
   /** 成功窗口里出现过的可用候选 key（去重后才算「上游到底有没有货」） */

@@ -161,7 +161,7 @@ export function ProfileView() {
         {created.length === 0 ? (
           <p className="text-[13px] text-secondary">还没有创建的歌单</p>
         ) : (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-4 xl:grid-cols-3">
             {created.map((pl) => (
               <PlaylistCard
                 key={pl['id']?.toString() ?? ''}
@@ -184,7 +184,7 @@ export function ProfileView() {
         {collected.length === 0 ? (
           <p className="text-[13px] text-secondary">还没有收藏的歌单</p>
         ) : (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-4 xl:grid-cols-3">
             {collected.map((pl) => (
               <PlaylistCard
                 key={pl['id']?.toString() ?? ''}

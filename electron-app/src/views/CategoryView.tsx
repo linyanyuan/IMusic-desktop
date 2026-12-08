@@ -242,8 +242,8 @@ export function CategoryView() {
         className="relative overflow-hidden rounded-2xl px-8 py-9 text-white shadow-[0_12px_36px_rgba(0,0,0,0.14)]"
         style={{ background: `linear-gradient(135deg, ${genre.from}, ${genre.to})` }}
       >
-        <div className="text-[11px] font-semibold uppercase tracking-wider text-white/75">
-          Genre · {genre.neteaseCat}
+        <div className="text-[11px] font-semibold tracking-wider text-white/75">
+          分类 · {genre.neteaseCat}
         </div>
         <h1 className="mt-1 text-[38px] font-bold leading-tight tracking-tight">{genre.label}</h1>
         <p className="mt-1 text-[13px] text-white/80">网易云音乐 · {genre.neteaseCat}分类热门</p>
@@ -314,7 +314,7 @@ export function CategoryView() {
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-4 gap-5">
+              <div className="grid grid-cols-3 gap-5 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
                 {playlists.map((pl) => (
                   <CategoryPlaylistCard key={pl.id} playlist={pl} />
                 ))}

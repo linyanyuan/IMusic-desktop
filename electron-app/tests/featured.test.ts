@@ -129,3 +129,39 @@ test('精选列表上屏前：全是垃圾输入时得到空列表（页面自�
     [],
   )
 })
+
+// ── 口味驱动今日精选（preferredGenreKeys）───────────────────────────────
+
+test('已选口味时只从口味映射出的真实网易云分类池轮换', () => {
+  const start = Date.UTC(2026, 9, 15)
+  // focus 映射为「轻音乐」，rock 映射为「摇滚」
+  const preferred = ['rock', 'focus']
+  const allowed = new Set(['摇滚', '轻音乐'])
+  const seen = new Set<string>()
+  for (let i = 0; i < 6; i++) {
+    const daily = dailyFeatured(start + i * DAY, preferred)
+    assert.ok(allowed.has(daily.category), `第 ${i} 天不应落到口味池外：${daily.category}`)
+    assert.equal(daily.theme, `${daily.category}精选`)
+    assert.ok(daily.index >= 0 && daily.index < allowed.size)
+    seen.add(daily.category)
+  }
+  assert.deepEqual(seen, allowed, '连续天数应轮遍整个口味池')
+})
+
+test('口味数组顺序无关：["rock", "pop"] 与 ["pop", "rock"] 每天结果完全一致', () => {
+  const start = Date.UTC(2026, 9, 15)
+  for (let i = 0; i < 6; i++) {
+    const t = start + i * DAY
+    assert.deepEqual(dailyFeatured(t, ['rock', 'pop']), dailyFeatured(t, ['pop', 'rock']))
+  }
+})
+
+test('重复与无效 key 会被去重和过滤，全无效或空数组回落默认池', () => {
+  const t = Date.UTC(2026, 9, 15)
+  assert.deepEqual(
+    dailyFeatured(t, ['rock', 'rock', 'invalid-key', 'pop']),
+    dailyFeatured(t, ['pop', 'rock']),
+  )
+  assert.deepEqual(dailyFeatured(t, []), dailyFeatured(t))
+  assert.deepEqual(dailyFeatured(t, ['unknown-1', 'unknown-2']), dailyFeatured(t))
+})

@@ -466,3 +466,56 @@ test('buildFallbackBatch：兜底也没有可用条目时返回 null（不写空
   assert.equal(buildFallbackBatch([{ id: '', title: '空 id' }], startWindow), null)
   assert.equal(buildFallbackBatch([{ id: 'x', resultType: 'song' }], startWindow), null)
 })
+
+// ---------------------------------------------------------------------------
+// decideHotBatch：自定义分类池（口味过滤）的整轮完成判定
+// ---------------------------------------------------------------------------
+
+test('decideHotBatch：自定义分类池按池内窗口总数判定整轮完成并回绕游标', async () => {
+  const cats = ['民谣', '摇滚'] // 2 分类 × 3 轮 = 6 个窗口
+  const shown = pool('旧')
+  const shownIds = shown.map((item) => item.id)
+  const fake = {
+    fetchWindow: () => Promise.resolve(shown.map((item) => ({ ...item }))),
+  }
+
+  // 第 1 批覆盖窗口 0, 1, 2（共 3 / 6，未满整轮）
+  const r1 = await fillHotPlaylists({
+    startCursor: 0,
+    excludeIds: shownIds,
+    categories: cats,
+    fetchWindow: fake.fetchWindow,
+  })
+  const d1 = decideHotBatch(r1, 0, [], cats)
+  assert.equal(d1.kind, 'exhausted')
+  if (d1.kind !== 'exhausted') return
+  assert.equal(d1.roundComplete, false)
+  assert.equal(d1.coveredCount, 3)
+  assert.deepEqual(d1.coveredWindows, [0, 1, 2])
+  assert.equal(d1.nextCursor, 3)
+  assert.equal(d1.notice, HOT_NOTICE_BATCH_STALE)
+
+  // 第 2 批覆盖窗口 3, 4, 5（共 6 / 6，整轮完成，游标回绕 0，累计清零）
+  const r2 = await fillHotPlaylists({
+    startCursor: d1.nextCursor,
+    excludeIds: shownIds,
+    categories: cats,
+    fetchWindow: fake.fetchWindow,
+  })
+  const d2 = decideHotBatch(r2, d1.nextCursor, d1.coveredWindows, cats)
+  assert.equal(d2.kind, 'exhausted')
+  if (d2.kind !== 'exhausted') return
+  assert.equal(d2.roundComplete, true)
+  assert.equal(d2.coveredCount, 6)
+  assert.deepEqual(d2.coveredWindows, [])
+  assert.equal(d2.nextCursor, 0)
+  assert.equal(d2.notice, HOT_NOTICE_ROUND_DONE)
+})
+
+test('decideHotBatch：自定义分类池下 unavailable 原地重试与越界窗口过滤均按该池生效', () => {
+  const cats = ['民谣', '摇滚'] // 窗口范围 0..5
+  const unavailable = decideHotBatch(null, 5, [], cats)
+  assert.equal(unavailable.kind, 'unavailable')
+  assert.equal(unavailable.nextCursor, 5)
+  assert.equal(decideHotBatch(null, 7, [], cats).nextCursor, 1, '越界游标按自定义池取模')
+})

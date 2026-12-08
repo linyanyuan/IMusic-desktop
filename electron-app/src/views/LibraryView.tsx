@@ -623,8 +623,8 @@ export function LibraryView() {
       {/* 标题 */}
       <div className="flex items-end justify-between">
         <div>
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-secondary">
-            Library
+          <div className="text-[11px] font-semibold tracking-wider text-secondary">
+            曲库
           </div>
           <h1 className="mt-1 text-[32px] font-bold leading-tight tracking-tight text-primary">
             我的音乐
@@ -719,7 +719,7 @@ export function LibraryView() {
               还没有歌单 —— 在左侧「创建的歌单」点 + 新建
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-4 xl:grid-cols-3">
+            <div className="grid grid-cols-2 gap-4 xl:grid-cols-3 2xl:grid-cols-4">
               {playlists.map((pl) => {
                 const id = pl['id']?.toString() ?? ''
                 const name = pl['name']?.toString() ?? pl['title']?.toString() ?? '未命名歌单'

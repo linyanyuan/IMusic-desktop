@@ -90,3 +90,35 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 .lyrics-line-swap {
   animation: lyrics-line-in 160ms ease-out;
 }
+
+/* ---- 黑胶唱片旋转动画 ---- */
+@keyframes vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.vinyl-disc-spin {
+  animation: vinyl-spin 24s linear infinite;
+  animation-play-state: running;
+}
+.vinyl-disc-spin.vinyl-paused {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vinyl-disc-spin {
+    animation: none !important;
+  }
+}
+
+/* ---- 歌词纵向边缘渐变淡出遮罩 ---- */
+.lyric-fade-mask {
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 10%, #000 88%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 10%, #000 88%, transparent 100%);
+}
+.lyric-fade-mask-sm {
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 6%, #000 92%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 6%, #000 92%, transparent 100%);
+}

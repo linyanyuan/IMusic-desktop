@@ -601,3 +601,57 @@ test('selectHotPlaylists：空载荷 id 不会被摆到首页', () => {
     ['netease-playlist:1', 'netease-playlist:2'],
   )
 })
+
+// ---------------------------------------------------------------------------
+// 自定义分类池（口味驱动热门歌单轮换）
+// ---------------------------------------------------------------------------
+
+test('自定义分类池：游标归一化、回绕与窗口展开均按自定义池周期计算', () => {
+  const cats = ['摇滚', '民谣']
+  const totalWindows = cats.length * HOT_PAGE_ROUNDS // 6
+
+  assert.equal(normalizeHotCursor(totalWindows, cats), 0)
+  assert.equal(normalizeHotCursor(-1, cats), totalWindows - 1)
+  assert.equal(nextHotCursor(totalWindows - 1, cats), 0)
+
+  const round0Cat0 = hotWindowFor(0, 10, cats)
+  const round0Cat1 = hotWindowFor(1, 10, cats)
+  const round1Cat0 = hotWindowFor(2, 10, cats)
+  assert.deepEqual(round0Cat0, { cursor: 0, category: '摇滚', offset: 0, limit: 10, round: 0 })
+  assert.deepEqual(round0Cat1, { cursor: 1, category: '民谣', offset: 0, limit: 10, round: 0 })
+  assert.deepEqual(round1Cat0, { cursor: 2, category: '摇滚', offset: 10, limit: 10, round: 1 })
+
+  const candidates = hotWindowCandidates(totalWindows - 1, 10, 3, cats)
+  assert.deepEqual(
+    candidates.map((w) => `${w.cursor}:${w.category}#${w.offset}`),
+    ['5:民谣#20', '0:摇滚#0', '1:民谣#0'],
+  )
+})
+
+test('自定义分类池为空数组时回落默认 HOT_CATEGORIES', () => {
+  assert.equal(normalizeHotCursor(-1, []), HOT_WINDOW_COUNT - 1)
+  assert.equal(hotWindowFor(0, 10, []).category, HOT_CATEGORIES[0])
+})
+
+test('fillHotPlaylists：传入自定义 categories 时只请求该分类池', async () => {
+  const cats = ['摇滚', '民谣']
+  const upstream = fakeUpstream({
+    '摇滚#0': Array.from({ length: 4 }, (_, i) => playlist(`rock-${i}`)),
+    '民谣#0': Array.from({ length: 4 }, (_, i) => playlist(`folk-${i}`)),
+    '摇滚#10': Array.from({ length: 4 }, (_, i) => playlist(`rock-p2-${i}`)),
+  })
+
+  const result = await fillHotPlaylists({
+    startCursor: 0,
+    categories: cats,
+    fetchWindow: upstream.fetchWindow,
+  })
+
+  assert.deepEqual(upstream.asked, ['摇滚#0', '民谣#0', '摇滚#10'])
+  assert.equal(result.items.length, 10)
+  assert.deepEqual(result.sourceCategories, ['摇滚', '民谣'])
+  assert.ok(
+    result.windows.every((w) => cats.includes(w.category)),
+    '所有请求窗口都必须落在自定义口味池内',
+  )
+})

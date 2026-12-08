@@ -20,6 +20,8 @@
  * （与移动端 packages/core/src/state/featured.ts 保持一致。）
  */
 
+import { neteaseCatsForGenreKeys } from './genres'
+
 /** 精选主题池 —— 每一项都是网易云 `/api/playlist/catalogue` 里真实存在的分类名 */
 export const FEATURED_CATEGORIES = [
   '华语',
@@ -47,11 +49,17 @@ export interface DailyFeatured {
   index: number
 }
 
-export function dailyFeatured(now: number): DailyFeatured {
+export function dailyFeatured(
+  now: number,
+  preferredGenreKeys?: readonly string[],
+): DailyFeatured {
+  const preferredCats =
+    preferredGenreKeys != null && preferredGenreKeys.length > 0
+      ? [...new Set(neteaseCatsForGenreKeys([...preferredGenreKeys]))].sort()
+      : []
+  const pool: readonly string[] = preferredCats.length > 0 ? preferredCats : FEATURED_CATEGORIES
   const dayIndex = Math.floor(now / MS_PER_DAY)
-  const index =
-    ((dayIndex % FEATURED_CATEGORIES.length) + FEATURED_CATEGORIES.length) %
-    FEATURED_CATEGORIES.length
-  const category = FEATURED_CATEGORIES[index] as string
+  const index = ((dayIndex % pool.length) + pool.length) % pool.length
+  const category = pool[index] as string
   return { category, theme: `${category}精选`, index }
 }

@@ -3,12 +3,13 @@
  * 无时间戳的纯文本歌词退化为普通排版；字号/颜色读设置页（改动即时生效）。
  */
 
-import { useEffect, useMemo, useRef, type ReactNode } from 'react'
-import { Loader2, RefreshCw, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Loader2, Maximize2, MonitorSmartphone, RefreshCw, X } from 'lucide-react'
 import { usePlayer, usePlayerTime } from '../contexts/PlayerContext'
 import { useSettings } from '../state/hooks'
 import { activeLyricIndex, parseLyrics, plainLyricLines } from '../state/lyrics'
 import { argbToCss } from '../state/color'
+import { DeskRoute, useRoute } from '../state/route'
 import { toSong } from '../state/songUtils'
 
 export function LyricsDrawer({ onClose }: { onClose: () => void }) {
@@ -16,8 +17,18 @@ export function LyricsDrawer({ onClose }: { onClose: () => void }) {
   // 歌词高亮跟着播放进度走 —— 只有这些地方需要每 250ms 重渲染
   const time = usePlayerTime()
   const settings = useSettings()
+  const route = useRoute()
   const snapshot = settings.getSnapshot()
 
+  const [desktopLyricsOpen, setDesktopLyricsOpen] = useState(false)
+  useEffect(() => {
+    const api = window.imusicAPI
+    if (api?.onLyricsToggled == null) return
+    void api.lyricsIsOpen?.().then(setDesktopLyricsOpen).catch(() => {})
+    return api.onLyricsToggled(setDesktopLyricsOpen)
+  }, [])
+
+  const isFocus = route.route === DeskRoute.Focus
   const lines = useMemo(() => parseLyrics(player.lyrics), [player.lyrics])
   const plain = useMemo(() => plainLyricLines(player.lyrics), [player.lyrics])
   const active = lines.length > 0 ? activeLyricIndex(lines, time.currentTime) : -1
@@ -127,7 +138,7 @@ export function LyricsDrawer({ onClose }: { onClose: () => void }) {
 
   return (
     <>
-      <div className="flex items-center justify-between border-b border-subtle/70 px-5 py-3">
+      <div className="flex items-center justify-between gap-2 border-b border-subtle/70 px-5 py-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="text-[14px] font-semibold text-primary">歌词</h3>
@@ -147,17 +158,56 @@ export function LyricsDrawer({ onClose }: { onClose: () => void }) {
             </p>
           )}
         </div>
-        <button
-          type="button"
-          aria-label="关闭抽屉"
-          onClick={onClose}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"
-        >
-          <X size={15} strokeWidth={1.75} />
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            data-testid="drawer-desktop-lyrics-btn"
+            aria-label="桌面歌词"
+            aria-pressed={desktopLyricsOpen}
+            title="独立桌面歌词窗口"
+            onClick={() => {
+              void window.imusicAPI
+                ?.lyricsToggle()
+                .then((open) => setDesktopLyricsOpen(open))
+                .catch(() => {})
+            }}
+            className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+              desktopLyricsOpen
+                ? 'bg-accent/10 text-accent'
+                : 'text-secondary hover:bg-hover hover:text-primary'
+            }`}
+          >
+            <MonitorSmartphone size={14} strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            data-testid="drawer-enter-focus-btn"
+            aria-label="进入专注模式"
+            title={isFocus ? '已在专注模式' : '进入专注模式'}
+            disabled={isFocus}
+            onClick={() => {
+              onClose()
+              route.go(DeskRoute.Focus)
+            }}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-hover hover:text-primary disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-secondary"
+          >
+            <Maximize2 size={14} strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            aria-label="关闭抽屉"
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-hover hover:text-primary"
+          >
+            <X size={15} strokeWidth={1.75} />
+          </button>
+        </div>
       </div>
 
-      <div ref={scrollRef} className="relative h-[calc(100%-53px)] overflow-y-auto px-5 py-6">
+      <div
+        ref={scrollRef}
+        className="lyric-fade-mask-sm relative h-[calc(100%-53px)] overflow-y-auto px-5 py-6"
+      >
         {body}
       </div>
 

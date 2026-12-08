@@ -270,6 +270,8 @@ function mount(setup: Setup): Mounted {
       // 真实模块：歌曲归一化 / 时长 / 封面兜底都走生产实现
       case '../state/songUtils':
         return songUtils
+      case '../state/notice':
+        return { showNotice: () => {} }
       default:
         assert.fail(`PlaylistDetailView 新增了测试未桩接的 import「${specifier}」，请同步更新本测试`)
     }

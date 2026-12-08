@@ -24,15 +24,21 @@ import {
 import { Cover } from '../components/Cover'
 import { Modal } from '../components/Modal'
 import { TasteGenreChips } from '../components/TasteGenreChips'
+import { PlayingIndicator } from '../components/PlayingIndicator'
+import { SongContextMenu } from '../components/SongContextMenu'
+import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
+import { SongInfoModal } from '../components/SongInfoModal'
 import { usePlayer, usePlayerTime } from '../contexts/PlayerContext'
 import { useAuth, useLibrary, useTastePreferences } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
+import { showNotice } from '../state/notice'
 import { DeskRoute, useRoute } from '../state/route'
 import { genreLabel } from '../state/genres'
 import { usePlayPlaylist } from '../state/playPlaylist'
 import { shouldOfferTasteOnboarding } from '../services/tastePreferences'
 import { getServices } from '../services/runtime'
 import { toSongs, formatTime, durationSeconds, songCover } from '../state/songUtils'
+import { formatGreeting, formatPlayCount, formatTodayLabel } from '../state/format'
 import { activeLyricIndex, parseLyrics, plainLyricLines } from '../state/lyrics'
 import { dailyFeatured } from '../state/featured'
 import { selectHotPlaylists } from '../state/hotRotation'
@@ -84,13 +90,31 @@ function LyricPeek({ lyrics }: { lyrics: string }) {
   )
 }
 
-/** 继续播放卡（对应 Dart _ContinuePlayingCard，额外带当前歌词行） */
+/** 继续播放卡底部极细进度条 —— 单独订阅进度，避免 HomeView 主体被 4Hz 重渲染 */
+function ContinueProgressBar() {
+  const time = usePlayerTime()
+  const ratio =
+    time.duration > 0 ? Math.min(1, Math.max(0, time.currentTime / time.duration)) : 0
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] bg-fill/60"
+    >
+      <div
+        className="h-full bg-accent transition-[width] duration-200 ease-linear"
+        style={{ width: `${(ratio * 100).toFixed(2)}%` }}
+      />
+    </div>
+  )
+}
+
+/** 继续播放卡（对应 Dart _ContinuePlayingCard，额外带当前歌词行与底部细进度条） */
 function ContinuePlayingCard({ song }: { song: Song }) {
   const player = usePlayer()
   const route = useRoute()
 
   return (
-    <div className="flex items-center gap-5 rounded-2xl border border-subtle bg-card/70 p-4 backdrop-blur-xl">
+    <div className="relative flex items-center gap-5 overflow-hidden rounded-2xl border border-subtle bg-card/70 p-4 backdrop-blur-xl">
       <Cover src={songCover(song)} size={84} radius="rounded-xl" iconSize={26} seed={song.title} />
       <div className="min-w-0 flex-1">
         <div className="text-[11px] font-semibold uppercase tracking-wider text-accent">
@@ -123,6 +147,85 @@ function ContinuePlayingCard({ song }: { song: Song }) {
           <ChevronRight size={14} strokeWidth={2} />
         </button>
       </div>
+      <ContinueProgressBar />
+    </div>
+  )
+}
+
+/** 高密度推荐歌曲行：48px 封面 + 歌名/歌手 + 时长 + 收藏红心 + 右键菜单 */
+function RecommendedSongRow({
+  song,
+  isCurrent,
+  isPlaying,
+  liked,
+  onPlay,
+  onToggleLike,
+  onContextMenu,
+}: {
+  song: Song
+  isCurrent: boolean
+  isPlaying: boolean
+  liked: boolean
+  onPlay: () => void
+  onToggleLike: () => void
+  onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => void
+}) {
+  const seconds = durationSeconds(song)
+  return (
+    <div
+      data-song-card={song.id}
+      onDoubleClick={onPlay}
+      onContextMenu={onContextMenu}
+      className="group flex items-center gap-3 rounded-xl p-2 transition-colors hover:bg-hover"
+    >
+      <div className="relative shrink-0">
+        <Cover src={songCover(song)} size={48} radius="rounded-lg" iconSize={16} seed={song.title} />
+        {isCurrent && isPlaying && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg bg-black/40 transition-opacity group-hover:opacity-0">
+            <PlayingIndicator size={13} className="[&>span]:bg-white" />
+          </div>
+        )}
+        <button
+          type="button"
+          aria-label={`播放 ${song.title}`}
+          onClick={onPlay}
+          className={`absolute inset-0 flex items-center justify-center rounded-lg bg-black/40 text-white transition-opacity ${
+            isCurrent && !isPlaying
+              ? 'opacity-100'
+              : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+          }`}
+        >
+          <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
+        </button>
+      </div>
+      <div className="min-w-0 flex-1">
+        <div
+          className={`truncate text-[13.5px] font-medium ${
+            isCurrent ? 'text-accent' : 'text-primary'
+          }`}
+        >
+          {song.title}
+        </div>
+        <div className="truncate text-[12px] text-secondary">{song.artist}</div>
+      </div>
+      {seconds > 0 && (
+        <span className="shrink-0 text-[12px] tabular-nums text-secondary">
+          {formatTime(seconds)}
+        </span>
+      )}
+      <button
+        type="button"
+        aria-label={liked ? '取消喜欢' : '喜欢'}
+        onClick={(e) => {
+          e.stopPropagation()
+          onToggleLike()
+        }}
+        className={`shrink-0 p-1 transition-all active:scale-90 ${
+          liked ? 'text-accent' : 'text-secondary/60 hover:text-accent'
+        }`}
+      >
+        <Heart size={15} strokeWidth={1.75} fill={liked ? 'currentColor' : 'none'} />
+      </button>
     </div>
   )
 }
@@ -167,6 +270,9 @@ function PlaylistCard({ playlist }: { playlist: Song }) {
   const route = useRoute()
   const cover = songCover(playlist)
   const count = Number(playlist.extra['songCount'] ?? playlist.extra['song_count'] ?? 0)
+  const playCountText = formatPlayCount(
+    Number(playlist.extra['playCount'] ?? playlist.extra['play_count'] ?? 0),
+  )
   const { resolving, playAll } = usePlayPlaylist(playlist)
 
   const open = () => route.go(DeskRoute.PlaylistDetail, { playlistId: playlist.id })
@@ -181,6 +287,15 @@ function PlaylistCard({ playlist }: { playlist: Song }) {
           className="!h-auto aspect-square w-full transition-transform duration-500 group-hover:scale-105"
           iconSize={28}
         />
+        {playCountText !== '' && (
+          <span
+            data-testid="playlist-play-count"
+            className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-black/50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-md"
+          >
+            <Play size={10} strokeWidth={2.2} fill="currentColor" />
+            {playCountText}
+          </span>
+        )}
         <button
           type="button"
           aria-label={`播放歌单 ${playlist.title}`}
@@ -328,15 +443,7 @@ export function HomeView() {
   const [loading, setLoading] = useState(true)
   const [recBatch, setRecBatch] = useState(1)
   const [recRefreshing, setRecRefreshing] = useState(false)
-  // 热门歌单：取数 / 轮换 / 跨批去重全部由 useHotPlaylists 负责（纯逻辑核在 state/hotRotation.ts）
-  const hot = useHotPlaylists(getServices().music)
-  // 今日精选：以日期为种子的分类精选歌单（当天固定，次日换分类）
-  const [featured, setFeatured] = useState<Song[]>([])
-  const [featuredTheme, setFeaturedTheme] = useState('')
-  // 推荐歌曲请求序号：过期响应（旧口味/旧 page 后到、连点换一批）直接丢弃
-  const recReqRef = useRef(0)
-
-  // 音乐口味偏好（localStorage，实时读取）：有偏好 → 个性化推荐，否则沿用默认 feed
+  // 音乐口味偏好（localStorage，实时读取）：驱动今日精选、热门歌单与推荐歌曲三块联动
   const taste = useTastePreferences()
   const prefs = taste.get()
   const selectedGenres = prefs.genres
@@ -347,6 +454,21 @@ export function HomeView() {
       ? `根据 ${selectedGenres.map(genreLabel).join(' · ')} 推荐`
       : '热门推荐'
   const [tasteModalOpen, setTasteModalOpen] = useState(false)
+
+  // 热门歌单：按口味池与账号隔离缓存、分类 × 翻页窗口真轮换
+  const hotSessionKey = auth.user?.id != null ? String(auth.user.id) : 'guest'
+  const hot = useHotPlaylists(getServices().music, selectedGenres, hotSessionKey)
+  // 今日精选：以日期为种子的分类精选歌单（已选口味时从口味池轮换）
+  const [featured, setFeatured] = useState<Song[]>([])
+  const [featuredTheme, setFeaturedTheme] = useState('')
+  // 推荐歌曲请求序号：过期响应（旧口味/旧 page 后到、连点换一批）直接丢弃
+  const recReqRef = useRef(0)
+  // 推荐歌曲右键菜单与弹窗状态
+  const [recMenu, setRecMenu] = useState<{ song: Song; index: number; x: number; y: number } | null>(
+    null,
+  )
+  const [addTarget, setAddTarget] = useState<Song | null>(null)
+  const [infoSong, setInfoSong] = useState<Song | null>(null)
 
   /**
    * 推荐歌曲加载：有口味偏好时调 getPersonalizedSongs（provider 内部失败会回退
@@ -394,20 +516,15 @@ export function HomeView() {
 
   useEffect(() => {
     let alive = true
-    // 今日精选：日期种子 → 真实网易云分类 → 该分类按热度前 FEATURED_COUNT 个歌单。
-    // 必须按 daily.category 取（与移动端首页一致）：主题名与歌单来源分类是同一个值，
-    // 才不会出现「标题写粤语精选、卡片是韩语甜歌」的错位。
+    // 今日精选：日期种子 + 用户口味偏好 → 真实网易云分类 → 该分类按热度前 FEATURED_COUNT 个歌单。
+    // 主题名与歌单来源分类是同一个值，口味变更时自动重载匹配当前口味的今日精选。
     void (async () => {
       try {
-        const daily = dailyFeatured(Date.now())
+        const daily = dailyFeatured(Date.now(), taste.get().genres)
         const lists = await getServices().music.getCategoryPlaylists(daily.category, {
           limit: FEATURED_COUNT,
         })
         if (!alive) return
-        // 上游列表不能直接 slice 上屏：轮播以 id 作 React key 且每张卡都能点进详情，
-        // 重复 id 会让两个卡位并成一个，空 id（`bilibili:` 这种空载荷）点进去必然失败。
-        // 复热门歌单同一套筛选口径（selectHotPlaylists）：丢空 id、丢显式非 playlist、
-        // 批内去重，再按 FEATURED_COUNT 截断。
         setFeatured(toSongs(selectHotPlaylists(lists, { limit: FEATURED_COUNT })))
         setFeaturedTheme(daily.theme)
       } catch (e) {
@@ -418,7 +535,8 @@ export function HomeView() {
     return () => {
       alive = false
     }
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tasteKey])
 
   // 换一批：拉推荐 feed 的下一页并整体替换（对照 BiliMusic 的换一批，不追加）
   const refreshRecommended = () => {
@@ -435,7 +553,9 @@ export function HomeView() {
 
   const quickFavorites = useMemo(() => library.likedSongs.slice(0, 6), [library.likedSongs])
   const recentPlayed = useMemo(() => library.history.slice(0, 10), [library.history])
+  const recommendedTop = useMemo(() => recommended.slice(0, 10), [recommended])
   const current = player.currentSong != null ? toSongs([player.currentSong])[0] : null
+  const currentId = player.currentSong?.['id']?.toString() ?? null
 
   const playList = (songs: Song[], index: number) => {
     const raw = songs.map((s) => s.extra)
@@ -443,14 +563,31 @@ export function HomeView() {
   }
 
   const user = auth.user
+  const todayLabel = formatTodayLabel()
+  const greeting = formatGreeting()
 
   return (
     <div className="space-y-9">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <h1 className="text-3xl font-bold tracking-tight text-primary">首页</h1>
-        <div className="flex items-center gap-3">
-          <div className="text-right">
+      {/* 个性化动态 Header */}
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <div data-testid="home-date" className="text-[12.5px] text-secondary">
+            {todayLabel}
+          </div>
+          <h1
+            data-testid="home-greeting"
+            className="mt-0.5 text-[28px] font-bold tracking-tight text-primary"
+          >
+            {greeting}
+          </h1>
+        </div>
+        <button
+          type="button"
+          data-testid="home-profile-entry"
+          onClick={() => route.go(DeskRoute.Profile)}
+          className="flex items-center gap-3 rounded-xl px-2.5 py-1.5 text-right transition-colors hover:bg-hover"
+        >
+          <div>
             <div className="text-[13.5px] font-medium text-primary">
               {user?.nickname ?? user?.username ?? '未登录'}
             </div>
@@ -459,7 +596,7 @@ export function HomeView() {
             </div>
           </div>
           <UserAvatar user={user} size={36} />
-        </div>
+        </button>
       </div>
 
       {/* 首次口味引导 —— 从未设置且未跳过时出现。
@@ -530,7 +667,7 @@ export function HomeView() {
             暂无热门歌单
           </div>
         ) : (
-          <div className="grid grid-cols-5 gap-5">
+          <div className="grid grid-cols-3 gap-5 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
             {hot.playlists.map((pl: Song) => (
               <PlaylistCard key={pl.id} playlist={pl} />
             ))}
@@ -583,9 +720,21 @@ export function HomeView() {
             暂无推荐内容，试试搜索一首歌
           </div>
         ) : (
-          <div className="grid grid-cols-5 gap-5">
-            {recommended.slice(0, 10).map((song, i) => (
-              <SongCard key={song.id} song={song} onPlay={() => playList(recommended.slice(0, 10), i)} />
+          <div className="grid grid-cols-1 gap-x-6 gap-y-1 xl:grid-cols-2">
+            {recommendedTop.map((song, i) => (
+              <RecommendedSongRow
+                key={song.id}
+                song={song}
+                isCurrent={currentId === song.id}
+                isPlaying={player.isPlaying}
+                liked={library.isLiked(song)}
+                onPlay={() => playList(recommendedTop, i)}
+                onToggleLike={() => toggleLikeGuarded(auth, library, song)}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  setRecMenu({ song, index: i, x: e.clientX, y: e.clientY })
+                }}
+              />
             ))}
           </div>
         )}
@@ -607,7 +756,7 @@ export function HomeView() {
           >
             最近播放
           </SectionTitle>
-          <div className="grid grid-cols-5 gap-5">
+          <div className="grid grid-cols-3 gap-5 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
             {recentPlayed.map((song, i) => (
               <SongCard
                 key={`${song.id}-${i}`}
@@ -667,6 +816,51 @@ export function HomeView() {
           </div>
         )}
       </div>
+
+      {/* 推荐歌曲右键菜单与弹窗 */}
+      <SongContextMenu
+        open={recMenu != null}
+        x={recMenu?.x ?? 0}
+        y={recMenu?.y ?? 0}
+        song={recMenu?.song ?? null}
+        liked={recMenu != null ? library.isLiked(recMenu.song) : false}
+        onClose={() => setRecMenu(null)}
+        onPlay={(song) => {
+          const idx =
+            recMenu?.song.id === song.id
+              ? recMenu.index
+              : recommendedTop.findIndex((s) => s.id === song.id)
+          playList(recommendedTop, idx >= 0 ? idx : 0)
+        }}
+        onPlayNext={(song) => {
+          player.enqueueNext(song.extra)
+          showNotice('已添加到下一首播放')
+        }}
+        onAddToQueue={(song) => {
+          player.enqueue(song.extra)
+          showNotice('已添加到播放队列')
+        }}
+        onToggleLike={(song) => toggleLikeGuarded(auth, library, song)}
+        onAddToPlaylist={(song) => setAddTarget(song)}
+        onShowInfo={(song) => setInfoSong(song)}
+        onSearchArtist={(artist) => route.openSearch(artist)}
+      />
+
+      <AddToPlaylistModal
+        song={addTarget}
+        open={addTarget != null}
+        onClose={() => setAddTarget(null)}
+      />
+
+      <SongInfoModal
+        open={infoSong != null}
+        song={infoSong}
+        onClose={() => setInfoSong(null)}
+        onPlay={(song) => {
+          const idx = recommendedTop.findIndex((s) => s.id === song.id)
+          playList(recommendedTop, idx >= 0 ? idx : 0)
+        }}
+      />
 
       {/* 调整口味弹窗（条件渲染，避开 initial 同步问题） */}
       {tasteModalOpen && (

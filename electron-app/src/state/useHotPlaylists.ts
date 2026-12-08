@@ -32,10 +32,12 @@
  *   session 已有批次则直接复用 —— 两条路径 loading 都会收敛，不会卡死。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import {
   DEFAULT_HOT_LIMIT,
+  HOT_CATEGORIES,
+  HOT_PAGE_ROUNDS,
   HOT_WINDOW_COUNT,
   advanceHotCursor,
   boundShownIds,
@@ -48,6 +50,7 @@ import {
   type HotPlaylistLike,
   type HotWindow,
 } from './hotRotation'
+import { neteaseCatsForGenreKeys } from './genres'
 import { showNotice } from './notice'
 import { toSongs } from './songUtils'
 import type { Song } from '../services/models'
@@ -57,11 +60,14 @@ import type { MusicService } from '../services/musicService'
 /** 一次展示几个（与首页歌单网格一屏 10 个一致） */
 export const HOME_HOT_LIMIT = DEFAULT_HOT_LIMIT
 
-/** 跨批去重历史上限：一整轮窗口 × 每批条数（有界，且足够覆盖完整一轮轮换） */
+/** 默认跨批去重历史上限：一整轮窗口 × 每批条数（有界，且足够覆盖完整一轮轮换） */
 const SHOWN_IDS_CAP = HOT_WINDOW_COUNT * HOME_HOT_LIMIT
 
+/** 模块级会话池 LRU 上限：覆盖多账号 + 多种口味切换而不无限增长 */
+const MAX_HOT_SESSIONS = 16
+
 /**
- * 会话级缓存 —— 模块级而不是 useState。
+ * 会话级批次 —— 存放在模块级池中而不是 useState。
  *
  * 为什么：DeskRoute 切换视图、进出专注模式都会卸载重建首页组件，
  * 放在 useState 里的「当前这一批 + 已经从哪个游标取的」会一起丢掉，
@@ -83,40 +89,63 @@ export interface HotSession {
   shownIds: string[]
 }
 
-let session: HotSession | null = null
-/** 冷启动游标：一个进程只推进一次（advanceHotCursor 会写盘） */
-let sessionStartCursor: number | null = null
-/**
- * 下一批从哪个游标开始（**不是** `session.window.cursor`，两者刻意的差别见 load()）。
- *
- * 为什么单独记：
- *   - `fillHotPlaylists` 一次可能吃掉 2–3 个窗口（主窗口取不满时补），
- *     只对 window.cursor +1 会让下一批把已经问过的窗口再问一遍；
- *   - 去重耗尽（exhausted）时也必须前进：cursor 是纯函数输入，停在原地就会永久撞
- *     同一批老面孔；
- *   - **但请求失败 / 上游空响应（unavailable）时绝不能前进**：用户一个条目都没看到，
- *     前进等于把没看过的窗口跳过（网络抖动时连点几次还能白走一整轮）。这时它保持在
- *     本批起点，下次点击就是「原地重试同一窗口」。
- */
-let sessionNextCursor: number | null = null
-/**
- * 本轮已经确认「所有尝试窗口都成功、候选全是已展示过的旧面孔」的窗口游标。
- *
- * 为什么要它：`fillHotPlaylists` 一次只问最多 3 个窗口，`result.exhausted` 只能证明
- * **这 3 个**窗口没新面孔；一轮却有 `HOT_WINDOW_COUNT`（39）个窗口。若一批就说
- * 「已轮完一轮」并收缩 shownIds，其余 36 个窗口里可能的新歌单没看到，之前看过的
- * 1–20 却会过早重新上屏。所以累计到 39 个不同窗口后才算真的一轮。
- *
- * 有界：只存 0..HOT_WINDOW_COUNT-1 的游标，生命周期 = 模块会话（与 session 同步复位）。
- */
-let exhaustedWindows = new Set<number>()
+interface HotPoolSession {
+  categories: readonly string[]
+  batch: HotSession | null
+  /**
+   * 下一批从哪个游标开始（**不是** `batch.window.cursor`，两者刻意的差别见 load()）。
+   *
+   * - `fillHotPlaylists` 一次可能吃掉 2–3 个窗口（主窗口取不满时补），
+   *   只对 window.cursor +1 会让下一批把已经问过的窗口再问一遍；
+   * - 去重耗尽（exhausted）时也必须前进：cursor 是纯函数输入，停在原地就会永久撞
+   *   同一批老面孔；
+   * - **但请求失败 / 上游空响应（unavailable）时绝不能前进**：保持在本批起点，
+   *   下次点击就是「原地重试同一窗口」。
+   */
+  nextCursor: number | null
+  /** 本轮已经确认「所有尝试窗口都成功、候选全是已展示过的旧面孔」的窗口游标 */
+  exhaustedWindows: Set<number>
+}
 
-/** 仅供测试/调试：清空会话缓存（含本轮「已确认无新面孔」的窗口累计） */
+/** 按 `[sessionKey, categories]` 隔离的热门会话池（LRU 上限 MAX_HOT_SESSIONS） */
+const sessions = new Map<string, HotPoolSession>()
+/** 冷启动游标种子：一个进程只推进一次（advanceHotCursor 会写盘） */
+let sessionSeed: number | null = null
+
+function getPoolSession(key: string): HotPoolSession | undefined {
+  const entry = sessions.get(key)
+  if (entry == null) return undefined
+  sessions.delete(key)
+  sessions.set(key, entry)
+  return entry
+}
+
+function ensurePoolSession(key: string, categories: readonly string[]): HotPoolSession {
+  const existing = getPoolSession(key)
+  if (existing != null) return existing
+  const created: HotPoolSession = {
+    categories,
+    batch: null,
+    nextCursor: null,
+    exhaustedWindows: new Set(),
+  }
+  sessions.set(key, created)
+  while (sessions.size > MAX_HOT_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
+  return created
+}
+
+/** 仅供测试/调试：清空全部会话池缓存与冷启动游标种子 */
 export function resetHotSessionForTests(): void {
-  session = null
-  sessionStartCursor = null
-  sessionNextCursor = null
-  exhaustedWindows = new Set()
+  sessions.clear()
+  sessionSeed = null
+}
+
+function resolveEffectiveCategories(categories?: readonly string[]): readonly string[] {
+  return categories != null && categories.length > 0 ? categories : HOT_CATEGORIES
 }
 
 /**
@@ -126,20 +155,24 @@ export function resetHotSessionForTests(): void {
  * 主窗口取不满时补问的窗口也一起跳过，免得下一批重复请求。一个窗口都没有时退化成 +1，
  * 保证空输入下也能往前走一格 —— unavailable（失败/空响应）不走这里，它在原地重试。
  */
-function cursorAfter(windows: readonly HotWindow[], fallback: number): number {
+function cursorAfter(
+  windows: readonly HotWindow[],
+  fallback: number,
+  categories: readonly string[] = HOT_CATEGORIES,
+): number {
   const last = windows[windows.length - 1]
-  return nextHotCursor(last != null ? last.cursor : fallback)
+  return nextHotCursor(last != null ? last.cursor : fallback, categories)
 }
 
-function startCursor(): number {
-  if (sessionStartCursor == null) {
+function readSessionSeed(): number {
+  if (sessionSeed == null) {
     try {
-      sessionStartCursor = advanceHotCursor()
+      sessionSeed = advanceHotCursor()
     } catch {
-      sessionStartCursor = 0
+      sessionSeed = 0
     }
   }
-  return sessionStartCursor
+  return sessionSeed
 }
 
 export interface UseHotPlaylistsResult {
@@ -250,11 +283,11 @@ export type HotBatchDecision<T extends HotPlaylistLike> =
       notice: string
     }
 
-/** 窗口游标集合归一：只收 `0..HOT_WINDOW_COUNT-1` 的整数（集合因此天然有界） */
-function normalizeCoveredWindows(cursors: Iterable<number>): Set<number> {
+/** 窗口游标集合归一：只收 `0..windowCount-1` 的整数（集合因此天然有界） */
+function normalizeCoveredWindows(cursors: Iterable<number>, windowCount: number): Set<number> {
   const result = new Set<number>()
   for (const cursor of cursors) {
-    if (Number.isInteger(cursor) && cursor >= 0 && cursor < HOT_WINDOW_COUNT) result.add(cursor)
+    if (Number.isInteger(cursor) && cursor >= 0 && cursor < windowCount) result.add(cursor)
   }
   return result
 }
@@ -263,30 +296,37 @@ export function decideHotBatch<T extends HotPlaylistLike>(
   result: FillHotPlaylistsResult<T> | null,
   startCursor: number,
   coveredWindows: Iterable<number> = [],
+  categories: readonly string[] = HOT_CATEGORIES,
 ): HotBatchDecision<T> {
+  const effectiveCategories = resolveEffectiveCategories(categories)
+  const windowCount = effectiveCategories.length * HOT_PAGE_ROUNDS
+
   // 有内容就上屏：部分窗口失败不影响已经拿到的这几个；本轮累计到此作废
   if (result != null && result.items.length > 0) {
     return {
       kind: 'fill',
       items: result.items,
       sourceCategories: result.sourceCategories,
-      nextCursor: cursorAfter(result.windows, startCursor),
+      nextCursor: cursorAfter(result.windows, startCursor, effectiveCategories),
       coveredWindows: [],
     }
   }
   // 真拿到过候选、只是全被跨批历史排除（且每个窗口都成功、都给过候选）
   if (result != null && result.exhausted) {
-    const covered = normalizeCoveredWindows(coveredWindows)
-    for (const window of result.windows) covered.add(window.cursor)
+    const covered = normalizeCoveredWindows(coveredWindows, windowCount)
+    for (const window of result.windows) {
+      if (Number.isInteger(window.cursor) && window.cursor >= 0 && window.cursor < windowCount) {
+        covered.add(window.cursor)
+      }
+    }
     /*
-      只有覆盖完一整轮不同窗口（39 个）才敢说「轮完一轮」：一批最多 3 个窗口，
-      刚翻 3 个就说「轮完一轮」等于宣告其余 36 个窗口不存在 —— 用户会看到旧歌单
-      过早重复，而真正的新歌单一次都没看。没覆盖完时只累加窗口、保留全部历史。
+      只有覆盖完一整轮不同窗口（windowCount 个）才敢说「轮完一轮」：一批最多 3 个窗口，
+      没覆盖完时只累加窗口、保留全部历史，避免过早收缩历史导致看过的歌单重复上屏。
     */
-    const roundComplete = covered.size >= HOT_WINDOW_COUNT
+    const roundComplete = covered.size >= windowCount
     return {
       kind: 'exhausted',
-      nextCursor: cursorAfter(result.windows, startCursor),
+      nextCursor: cursorAfter(result.windows, startCursor, effectiveCategories),
       notice: roundComplete ? HOT_NOTICE_ROUND_DONE : HOT_NOTICE_BATCH_STALE,
       // 覆盖完整一轮 → 累计清零（下一个窗口重新计），否则继续累加
       coveredWindows: roundComplete ? [] : [...covered],
@@ -306,7 +346,7 @@ export function decideHotBatch<T extends HotPlaylistLike>(
   return {
     kind: 'unavailable',
     // 原地重试：cursor 是纯函数输入，前进就等于把用户没看过的窗口跳过
-    nextCursor: normalizeHotCursor(startCursor),
+    nextCursor: normalizeHotCursor(startCursor, effectiveCategories),
     notice: failed ? HOT_NOTICE_REFRESH_FAILED : HOT_NOTICE_UNAVAILABLE,
   }
 }
@@ -347,20 +387,37 @@ async function fetchWindowRows(music: MusicService, win: HotWindow): Promise<Raw
   })
 }
 
-export function useHotPlaylists(music: MusicService): UseHotPlaylistsResult {
-  const [items, setItems] = useState<Song[]>(() => session?.items ?? [])
-  const [label, setLabel] = useState(() => session?.label ?? '')
-  const [loading, setLoading] = useState(() => session == null)
+export function useHotPlaylists(
+  music: MusicService,
+  genres: readonly string[] = [],
+  sessionKey: string = 'guest',
+): UseHotPlaylistsResult {
+  const selectedCategories = [...new Set(neteaseCatsForGenreKeys([...genres]))].sort()
+  const hasTasteFilter = selectedCategories.length > 0
+  const rawCategories = hasTasteFilter ? selectedCategories : HOT_CATEGORIES
+  const poolKey = JSON.stringify([sessionKey, rawCategories])
+  const categories = useMemo<readonly string[]>(
+    () => rawCategories,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [poolKey],
+  )
+
+  const [items, setItems] = useState<Song[]>(() => sessions.get(poolKey)?.batch?.items ?? [])
+  const [label, setLabel] = useState(() => sessions.get(poolKey)?.batch?.label ?? '')
+  const [loading, setLoading] = useState(() => sessions.get(poolKey)?.batch == null)
   const [refreshing, setRefreshing] = useState(false)
 
   /** 请求序号：过期响应直接丢弃（与首页推荐区同一套做法） */
   const reqRef = useRef(0)
 
-  const apply = useCallback((next: HotSession) => {
-    session = next
-    setItems(next.items)
-    setLabel(next.label)
-  }, [])
+  const apply = useCallback(
+    (pool: HotPoolSession, next: HotSession) => {
+      pool.batch = next
+      setItems(next.items)
+      setLabel(next.label)
+    },
+    [],
+  )
 
   /**
    * 载入一批。
@@ -375,45 +432,50 @@ export function useHotPlaylists(music: MusicService): UseHotPlaylistsResult {
       if (mode === 'initial') setLoading(true)
       else setRefreshing(true)
 
-      const startWindow = hotWindowFor(cursor, HOME_HOT_LIMIT)
+      const shownIdsCap = Math.max(
+        HOME_HOT_LIMIT,
+        categories.length * HOT_PAGE_ROUNDS * HOME_HOT_LIMIT,
+      )
+      const startWindow = hotWindowFor(cursor, HOME_HOT_LIMIT, categories)
       let result: FillHotPlaylistsResult<RawSong> | null = null
       try {
         result = await fillHotPlaylists<RawSong>({
           startCursor: cursor,
           limit: HOME_HOT_LIMIT,
           excludeIds,
+          categories,
           fetchWindow: (window) => fetchWindowRows(music, window),
         })
       } catch {
         result = null
       }
-      // 过期响应（更新的请求已发出 / 组件已卸载）直接丢弃，不碰任何状态与 session
+      // 过期响应（更新的请求已发出 / 池已切换 / 组件已卸载）直接丢弃，不碰任何状态与 session
       if (requestId !== reqRef.current) return
 
+      const pool = ensurePoolSession(poolKey, categories)
+
       // 结局判定全交给纯函数：三种「没有内容」的处理方式完全不同，见 decideHotBatch。
-      // exhaustedWindows 传进去是为了回答「这 3 个窗口之外的一整轮都确认过了吗」。
-      const decision = decideHotBatch(result, cursor, exhaustedWindows)
+      const decision = decideHotBatch(result, cursor, pool.exhaustedWindows, categories)
       // 下一批的起点：fill/exhausted 按实际消费的窗口前进；unavailable 停在本批起点，
       // 下次点击就是「原地重试同一窗口」（网络故障不能把没看过的窗口跳过）。
-      sessionNextCursor = decision.nextCursor
+      pool.nextCursor = decision.nextCursor
 
       /*
         `getHotPlaylists()` 兜底（桌面走 Hybrid provider 链，内容可能来自 B 站）。
 
-        只在「还没有任何内容可看」时用：首屏请求失败 / 上游回空列表，以及首屏之后
-        再点「换一批」仍然没拿到内容。兜底不影响游标 —— sessionNextCursor 上面已经
-        指向本批起点，兜底之后的「换一批」会从失败的那个窗口重试，而不是退回窗口 0。
+        只在「未选口味过滤 且 还没有任何内容可看」时用：
+        当用户显式选择了口味，全部失败时绝不回落「全部」热榜（不能冒充已选口味）。
       */
       const applyFallback = async (): Promise<boolean> => {
-        if (session != null) return false
+        if (hasTasteFilter || pool.batch != null) return false
         try {
           const lists = await music.getHotPlaylists({ limit: HOME_HOT_LIMIT })
           if (requestId !== reqRef.current) return false
           const batch = buildFallbackBatch(lists, startWindow)
           if (batch == null) return false
-          apply(batch)
+          apply(pool, batch)
           // 兜底内容也是「新内容上屏」：本轮「已确认无新面孔」的累计作废
-          exhaustedWindows = new Set()
+          pool.exhaustedWindows = new Set()
           return true
         } catch {
           /* 兜底也失败：页面显示空态 */
@@ -423,14 +485,9 @@ export function useHotPlaylists(music: MusicService): UseHotPlaylistsResult {
 
       if (decision.kind === 'fill') {
         // 有新内容上屏：上一轮「已确认无新面孔」的累计不再成立（否则会把历史过早收缩）。
-        exhaustedWindows = new Set(decision.coveredWindows)
-        // 来源必须写“真的贡献了内容的窗口”，不是“起始窗口”：
-        // fillHotPlaylists 会在主窗口整窗被 excludeIds 过滤掉、或主窗口请求失败时
-        // 继续问下一个窗口，那些情况下内容来自后面那个分类。
-        // 标签以「所有贡献分类」为准（sourceCategories）：补窗跨分类时只写第一个
-        // 分类就是把别的分类的内容误标。
+        pool.exhaustedWindows = new Set(decision.coveredWindows)
         const source = result?.sourceWindow ?? startWindow
-        apply({
+        apply(pool, {
           items: toSongs([...decision.items]),
           window: source,
           label: describeHotCategories(
@@ -438,52 +495,32 @@ export function useHotPlaylists(music: MusicService): UseHotPlaylistsResult {
               ? decision.sourceCategories
               : [source.category],
           ),
-          shownIds: boundShownIds(excludeIds, decision.items.map(rawId), SHOWN_IDS_CAP),
+          shownIds: boundShownIds(excludeIds, decision.items.map(rawId), shownIdsCap),
         })
-      } else if (decision.kind === 'exhausted' && session != null) {
-        /*
-          本批窗口都成功、都真的给过候选，但候选全是已展示过的旧面孔。
-
-          注意「本批都是旧面孔」≠「一整轮翻完了」：一轮有 HOT_WINDOW_COUNT（39）个窗口，
-          一批最多看 3 个。所以先把本批窗口记入累计，**只有覆盖完 39 个不同窗口**
-          才允许收缩去重历史；否则保留当前歌单与全部历史，提示用户继续换一批
-          （收缩历史会让 1–20 这些看过的歌单过早重新上屏，而其余窗口的新内容
-          一次都没看到）。
-        */
-        /*
-          exhaustedWindows 直接取决策结果：有新内容时是 `[]`（清零），覆盖完整一轮时
-          也是 `[]`（清零，下一轮重新计），未覆盖完时是累加后的集合。一次赋值就同时
-          满足「新内容重置」「完整一轮清空」「unavailable 不动」。
-        */
-        exhaustedWindows = new Set(decision.coveredWindows)
-        const kept = session
+      } else if (decision.kind === 'exhausted' && pool.batch != null) {
+        pool.exhaustedWindows = new Set(decision.coveredWindows)
+        const kept = pool.batch
         if (decision.roundComplete) {
-          /*
-            整轮确认无新面孔：这时才把跨批排除表收缩成「当前屏幕上的这几个」——
-            配合 shownIds 的硬上界，让「换一批」真的能从开头重新开始。
-          */
-          apply({
+          apply(pool, {
             items: kept.items,
             window: kept.window,
             label: kept.label,
-            shownIds: boundShownIds([], kept.items.map((song) => song.id), SHOWN_IDS_CAP),
+            shownIds: boundShownIds(
+              [],
+              kept.items.map((song) => song.id),
+              shownIdsCap,
+            ),
           })
         }
         showNotice(decision.notice)
-      } else if (session == null) {
-        // 还没有任何内容可看：先试 getHotPlaylists 兜底
-        await applyFallback()
-        // await 边界之后必须再判一次序号：等待期间组件可能已卸载 / 新请求已发出，
-        // 此时模块级 session 可能已被新实例写入 —— 继续往下走会让旧实例的
-        // apply/提示盖到新会话上（applyFallback 内部的序号检查只保护它自己那段）。
-        if (requestId !== reqRef.current) return
+      } else if (pool.batch == null) {
+        if (!hasTasteFilter) {
+          await applyFallback()
+          if (requestId !== reqRef.current) return
+        } else if (mode === 'refresh') {
+          showNotice(decision.notice)
+        }
       } else {
-        /*
-          已有批次但没有新内容可上屏（请求失败 / 上游空响应）：旧列表、**全部**跨批
-          去重历史、已记窗口一律原样保留，只提示这次真的没取到 —— 既不能静默失败，
-          也不能说成「已轮完一轮」（那是另一回事，见上一条分支）。清掉历史会让恢复后
-          把 1–20 这些已经看过的歌单重新摆回首页。
-        */
         showNotice(decision.notice)
       }
 
@@ -492,34 +529,40 @@ export function useHotPlaylists(music: MusicService): UseHotPlaylistsResult {
         setRefreshing(false)
       }
     },
-    [apply, music],
+    [apply, categories, hasTasteFilter, music, poolKey],
   )
 
-  // 首屏：会话里已有批次就直接复用（路由/专注模式往返不跳变、不重复请求）
+  // 首屏 & 切换口味/账号池：已有缓存直接复用，无缓存立刻 loading 并加载新池首屏
   useEffect(() => {
-    if (session != null) return
-    void load(startCursor(), [], 'initial')
-  }, [load])
-
-  // 卸载让在途请求失效（过期响应不会复写状态，也不会污染 session）
-  useEffect(
-    () => () => {
+    const existing = getPoolSession(poolKey)
+    if (existing?.batch != null) {
+      setItems(existing.batch.items)
+      setLabel(existing.batch.label)
+      setLoading(false)
+      setRefreshing(false)
+    } else {
+      setItems([])
+      setLabel('')
+      setRefreshing(false)
+      setLoading(true)
+      const initialCursor = normalizeHotCursor(readSessionSeed(), categories)
+      void load(initialCursor, [], 'initial')
+    }
+    return () => {
+      // 切换池或卸载时作废旧池在途请求（过期响应不会复写状态，也不会污染 session）
       reqRef.current += 1
-    },
-    [],
-  )
+    }
+  }, [categories, load, poolKey])
 
   const next = useCallback(async () => {
-    // 首屏还在路上时忽略：既避免两条请求互相作废（首屏那次的响应会被丢掉，
-    // 而它的 loading 也不会再有人复位），也避免「换一批」把首屏窗口白白消耗掉。
     if (loading || refreshing) return
-    const current = session
-    // 起点用「上一批吃到哪儿」而不是 window.cursor：fillHotPlaylists 一次可能
-    // 问 2–3 个窗口，整批落空时也没有新 window 可读。请求失败/空响应时
-    // sessionNextCursor 停在本批起点 —— 这里就是「原地重试同一窗口」的入口。
-    const from = sessionNextCursor ?? current?.window.cursor ?? startCursor()
-    await load(from, current?.shownIds ?? [], 'refresh')
-  }, [load, loading, refreshing])
+    const pool = getPoolSession(poolKey)
+    const from =
+      pool?.nextCursor ??
+      pool?.batch?.window.cursor ??
+      normalizeHotCursor(readSessionSeed(), categories)
+    await load(from, pool?.batch?.shownIds ?? [], 'refresh')
+  }, [categories, load, loading, poolKey, refreshing])
 
   return {
     playlists: items,

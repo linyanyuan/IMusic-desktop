@@ -34,8 +34,8 @@ export function FavoritesView() {
           <Heart size={72} strokeWidth={1.5} fill="white" className="text-white" />
         </div>
         <div className="pb-2">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-secondary">
-            Playlist
+          <div className="text-[11px] font-semibold tracking-wider text-secondary">
+            歌单
           </div>
           <h1 className="mt-1 text-[40px] font-bold leading-tight tracking-tight text-primary">
             我喜欢的音乐

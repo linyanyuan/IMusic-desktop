@@ -23,6 +23,13 @@
   --color-fill: var(--color-fill);
   --color-hover: var(--color-hover);
   --color-playerbar-bg: var(--color-playerbar-bg);
+  --color-focus-bg: var(--color-focus-bg);
+  --color-focus-bar: var(--color-focus-bar);
+  --color-focus-fg: var(--color-focus-fg);
+  --color-focus-muted: var(--color-focus-muted);
+  --color-focus-border: var(--color-focus-border);
+  --color-focus-surface: var(--color-focus-surface);
+  --color-focus-surface-hover: var(--color-focus-surface-hover);
 }
 
 @theme {
@@ -43,26 +50,35 @@
   --color-card: #ffffff;
   --color-card-hover: #f5f5f7;
   /* 药丸/次级按钮的表面色：暗色下需要比卡片更亮一档才能与卡片区分 */
-  --color-fill: #f5f5f7;
-  --color-hover: rgba(0, 0, 0, 0.05);
-  --color-playerbar-bg: rgba(255, 255, 255, 0.8);
+  --color-fill: #f2f2f7;
+  --color-hover: rgba(0, 0, 0, 0.045);
+  --color-playerbar-bg: rgba(255, 255, 255, 0.82);
   /* 兼容既有引用：--playerbar-bg 始终跟随当前主题 */
   --playerbar-bg: var(--color-playerbar-bg);
+  /* Focus 沉浸态（亮暗主题一致，深邃电影感暗幕，确保模糊封面 + 白色歌词高对比可读） */
+  --color-focus-bg: #0c0c10;
+  --color-focus-bar: rgba(12, 12, 16, 0.78);
+  --color-focus-fg: #f5f5f7;
+  --color-focus-muted: rgba(245, 245, 247, 0.62);
+  --color-focus-border: rgba(255, 255, 255, 0.1);
+  --color-focus-surface: rgba(255, 255, 255, 0.1);
+  --color-focus-surface-hover: rgba(255, 255, 255, 0.18);
 }
 
-/* ---- 暗色（由 AppSettings.applyTheme 切换 html.dark） ---- */
+/* ---- 暗色（由 AppSettings.applyTheme 切换 html.dark，Apple Music / iOS 18 OLED 层级） ---- */
 html.dark {
-  --color-bg-main: #1c1c1e;
-  --color-sidebar: #2c2c2e;
-  --color-primary: #f2f2f7;
+  --color-bg-main: #111113;
+  --color-sidebar: #18181b;
+  --color-primary: #f5f5f7;
   --color-secondary: #98989d;
-  /* 品牌红两种模式下保持一致 */
-  --color-accent: #fa233b;
-  --color-accent-hover: #ff4d5e;
-  --color-subtle: #3a3a3c;
-  --color-card: #2c2c2e;
-  --color-card-hover: #3a3a3c;
-  --color-fill: #3a3a3c;
+  --color-accent: #fa2d48;
+  --color-accent-hover: #ff455e;
+  --color-subtle: rgba(255, 255, 255, 0.09);
+  --color-card: #1e1e22;
+  --color-card-hover: #27272c;
+  --color-fill: #2c2c2e;
   --color-hover: rgba(255, 255, 255, 0.08);
-  --color-playerbar-bg: rgba(28, 28, 30, 0.82);
+  --color-playerbar-bg: rgba(17, 17, 19, 0.84);
+  --color-focus-bg: #09090d;
+  --color-focus-bar: rgba(9, 9, 13, 0.82);
 }

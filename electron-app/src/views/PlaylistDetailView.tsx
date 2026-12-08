@@ -17,6 +17,7 @@ import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { Cover } from '../components/Cover'
 import { usePlayer } from '../contexts/PlayerContext'
 import { useLibrary } from '../state/hooks'
+import { showNotice } from '../state/notice'
 import { useRoute, DeskRoute } from '../state/route'
 import { getServices } from '../services/runtime'
 import { toSongs, durationSeconds, formatTotalDuration, playlistCover } from '../state/songUtils'
@@ -175,8 +176,8 @@ export function PlaylistDetailView() {
         ...(source !== '' ? { source, sourceLabel } : {}),
       })
     } catch (e) {
-      // 项目里没有全局 toast；写库依赖云端（未登录会 401），失败必须让用户知道
-      window.alert(`收藏失败：${e instanceof Error ? e.message : String(e)}`)
+      // 写库依赖云端（未登录会 401），失败通过全局提示条告知用户
+      showNotice(`收藏失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setCollectBusy(false)
     }
@@ -200,8 +201,8 @@ export function PlaylistDetailView() {
           </div>
         )}
         <div className="pb-2">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-secondary">
-            {editable ? 'Playlist' : 'Collection'}
+          <div className="text-[11px] font-semibold tracking-wider text-secondary">
+            {editable ? '自建歌单' : '精选歌单'}
           </div>
           <h1
             data-playlist-title
