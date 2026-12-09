@@ -340,10 +340,13 @@ export function applyLyricsCacheToSong(
 
 // ---------------- Context ----------------
 
+export type QueueTag = 'default' | 'casual'
+
 export interface PlayerState {
   currentSong: RawSong | null
   queue: RawSong[]
   currentIndex: number
+  queueTag: QueueTag
   isPlaying: boolean
   isLoading: boolean
   volume: number
@@ -358,7 +361,7 @@ export interface PlayerState {
 }
 
 export interface PlayerActions {
-  playSong: (song: RawSong, queue?: RawSong[]) => void
+  playSong: (song: RawSong, queue?: RawSong[], options?: { queueTag?: QueueTag }) => void
   /** 跳到队列中指定下标（播放队列抽屉用） */
   playAt: (index: number) => void
   /** 追加到队尾 */
@@ -383,6 +386,7 @@ export interface PlayerActions {
   /** 音量增减一步（快捷键用，步长 0.08 对齐 Flutter playbackVolumeStep） */
   stepVolume: (delta: number) => void
   toggleMute: () => void
+  setPlayMode: (mode: PlayMode) => void
   cyclePlayMode: () => void
   /** 重新触发当前曲歌词加载 */
   retryLyrics: () => void
@@ -440,6 +444,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [currentSong, setCurrentSong] = useState<RawSong | null>(null)
   const [queue, setQueue] = useState<RawSong[]>([])
   const [currentIndex, setCurrentIndex] = useState(-1)
+  const [queueTag, setQueueTag] = useState<QueueTag>('default')
   const [isPlaying, setIsPlaying] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
@@ -447,7 +452,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [volume, setVolumeState] = useState(1)
   const [isMuted, setIsMuted] = useState(false)
   const lastVolumeRef = useRef(1)
-  const [playMode, setPlayMode] = useState<PlayMode>(PlayMode.List)
+  const [playMode, setPlayModeState] = useState<PlayMode>(PlayMode.List)
   const [lyrics, setLyrics] = useState('')
   const [lyricsStatus, setLyricsStatus] = useState<LyricsStatus>('idle')
   const [lyricsEstimated, setLyricsEstimated] = useState(false)
@@ -459,6 +464,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     currentSong,
     queue,
     currentIndex,
+    queueTag,
     playMode,
     volume,
     isPlaying,
@@ -469,6 +475,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     currentSong,
     queue,
     currentIndex,
+    queueTag,
     playMode,
     volume,
     isPlaying,
@@ -822,6 +829,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     stateRef.current.queue = []
     stateRef.current.currentIndex = -1
     stateRef.current.currentSong = null
+    stateRef.current.queueTag = 'default'
     stateRef.current.isPlaying = false
     stateRef.current.isLoading = false
     stateRef.current.lyrics = ''
@@ -833,6 +841,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setQueue([])
     setCurrentIndex(-1)
     setCurrentSong(null)
+    setQueueTag('default')
     setIsPlaying(false)
     setIsLoading(false)
     setCurrentTime(0)
@@ -896,9 +905,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   )
 
   const playSong = useCallback(
-    (song: RawSong, newQueue?: RawSong[]) => {
+    (song: RawSong, newQueue?: RawSong[], options?: { queueTag?: QueueTag }) => {
       const q = newQueue ?? [song]
       const sameQueue = newQueue != null && newQueue === stateRef.current.queue
+      const nextTag: QueueTag =
+        options?.queueTag != null
+          ? options.queueTag
+          : sameQueue
+            ? stateRef.current.queueTag
+            : 'default'
+      stateRef.current.queueTag = nextTag
+      setQueueTag(nextTag)
       const targetIdentity = rawSongIdentity(song)
       const fallbackId = songKey(song)
       let idx =
@@ -1040,7 +1057,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   const clearQueue = useCallback(() => {
     const { queue: q, currentIndex: idx } = stateRef.current
-    if (q.length === 0) return
+    if (q.length === 0) {
+      if (stateRef.current.queueTag !== 'default') {
+        stateRef.current.queueTag = 'default'
+        setQueueTag('default')
+      }
+      return
+    }
     clearNextTrackPrefetch()
     const patch = clearQueueKeepingCurrent({
       queue: q,
@@ -1054,8 +1077,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     shuffleHistoryRef.current = patch.history
     stateRef.current.queue = patch.queue
     stateRef.current.currentIndex = patch.index
+    stateRef.current.queueTag = 'default'
     setQueue(patch.queue)
     setCurrentIndex(patch.index)
+    setQueueTag('default')
   }, [clearNextTrackPrefetch, stopAndResetPlayback])
 
   const moveInQueue = useCallback(
@@ -1164,16 +1189,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     getAudio().volume = 0
   }, [getAudio, isMuted])
 
+  const setPlayMode = useCallback(
+    (mode: PlayMode) => {
+      if (stateRef.current.playMode === mode) return
+      clearNextTrackPrefetch()
+      stateRef.current.playMode = mode
+      setPlayModeState(mode)
+    },
+    [clearNextTrackPrefetch],
+  )
+
   const cyclePlayMode = useCallback(() => {
-    clearNextTrackPrefetch()
-    setPlayMode((m) =>
-      m === PlayMode.List
+    const current = stateRef.current.playMode
+    const nextMode =
+      current === PlayMode.List
         ? PlayMode.Single
-        : m === PlayMode.Single
+        : current === PlayMode.Single
           ? PlayMode.Shuffle
-          : PlayMode.List,
-    )
-  }, [clearNextTrackPrefetch])
+          : PlayMode.List
+    setPlayMode(nextMode)
+  }, [setPlayMode])
 
   const retryLyrics = useCallback(() => {
     const { currentSong: song } = stateRef.current
@@ -1334,6 +1369,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       currentSong,
       queue,
       currentIndex,
+      queueTag,
       isPlaying,
       isLoading,
       volume,
@@ -1360,6 +1396,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setVolume,
       stepVolume,
       toggleMute,
+      setPlayMode,
       cyclePlayMode,
       retryLyrics,
     }),
@@ -1367,6 +1404,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       currentSong,
       queue,
       currentIndex,
+      queueTag,
       isPlaying,
       isLoading,
       volume,
@@ -1393,6 +1431,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setVolume,
       stepVolume,
       toggleMute,
+      setPlayMode,
       cyclePlayMode,
       retryLyrics,
     ],

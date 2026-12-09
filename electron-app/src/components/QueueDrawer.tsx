@@ -7,6 +7,7 @@ import { GripVertical, ListMusic, Trash2, X } from 'lucide-react'
 import { Cover } from './Cover'
 import { PlayingIndicator } from './PlayingIndicator'
 import { usePlayer } from '../contexts/PlayerContext'
+import { getCasualChannel, useCasualListen } from '../state/casualListen'
 import {
   nextBadgeLabel,
   nextSongIndex,
@@ -17,6 +18,7 @@ import { durationSeconds, formatTime, songCover, toSong } from '../state/songUti
 
 export function QueueDrawer({ onClose }: { onClose: () => void }) {
   const player = usePlayer()
+  const casual = useCasualListen()
   const scrollRef = useRef<HTMLDivElement>(null)
   const currentRef = useRef<HTMLDivElement>(null)
   const [dragFrom, setDragFrom] = useState<number | null>(null)
@@ -38,6 +40,14 @@ export function QueueDrawer({ onClose }: { onClose: () => void }) {
   })
   const badgeLabel = nextBadgeLabel(player.playMode)
   const modeHint = playbackModeHint(player.playMode)
+  const isCasual = casual.active && player.queueTag === 'casual'
+  const casualChannelLabel = getCasualChannel(casual.channelId).label
+  const queueSubtitle =
+    player.queue.length > 0
+      ? isCasual
+        ? `随便听听 · ${casualChannelLabel} · 共 ${player.queue.length} 首 · 自动续播`
+        : `共 ${player.queue.length} 首 · 总时长 ${formatTime(totalDurationSec)} · ${modeHint}`
+      : '队列为空'
 
   // 打开时（以及切歌后）把当前曲目滚到可视区
   useEffect(() => {
@@ -52,11 +62,19 @@ export function QueueDrawer({ onClose }: { onClose: () => void }) {
     <div className="relative flex h-full flex-col">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-subtle/70 px-4 py-3">
         <div className="min-w-0 flex-1">
-          <h3 className="text-[14px] font-semibold text-primary">播放队列</h3>
-          <p className="truncate text-[11.5px] text-secondary" title={player.queue.length > 0 ? `共 ${player.queue.length} 首 · 总时长 ${formatTime(totalDurationSec)} · ${modeHint}` : '队列为空'}>
-            {player.queue.length > 0
-              ? `共 ${player.queue.length} 首 · 总时长 ${formatTime(totalDurationSec)} · ${modeHint}`
-              : '队列为空'}
+          <div className="flex items-center gap-2">
+            <h3 className="text-[14px] font-semibold text-primary">播放队列</h3>
+            {isCasual && (
+              <span
+                data-testid="queue-casual-badge"
+                className="shrink-0 rounded-full bg-accent/10 px-2 py-0.5 text-[10.5px] font-medium leading-none text-accent"
+              >
+                漫游续播
+              </span>
+            )}
+          </div>
+          <p className="truncate text-[11.5px] text-secondary" title={queueSubtitle}>
+            {queueSubtitle}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1">

@@ -44,7 +44,9 @@ import { dailyFeatured } from '../state/featured'
 import { selectHotPlaylists } from '../state/hotRotation'
 import { useHotPlaylists } from '../state/useHotPlaylists'
 import { FeaturedCarousel } from '../components/FeaturedCarousel'
+import { CasualListenCard } from '../components/CasualListenCard'
 import { UserAvatar } from '../components/UserAvatar'
+import { casualListen, useCasualListen } from '../state/casualListen'
 import type { Song } from '../services/models'
 
 /** 今日精选展示数量：日期种子分类下按热度取前 8 个歌单做轮播（对齐移动端 FEATURED_COUNT） */
@@ -121,7 +123,7 @@ function ContinuePlayingCard({ song }: { song: Song }) {
   const route = useRoute()
 
   return (
-    <div className="relative flex items-center gap-4 overflow-hidden rounded-2xl border border-subtle/75 bg-card/75 px-4 py-3 backdrop-blur-xl">
+    <div className="relative flex h-full items-center gap-4 overflow-hidden rounded-2xl border border-subtle/75 bg-card/75 px-4 py-3 backdrop-blur-xl">
       <Cover src={songCover(song)} size={56} radius="rounded-xl" iconSize={20} seed={song.title} />
       <div className="min-w-0 flex-1">
         <div className="text-[10.5px] font-semibold uppercase tracking-wider text-accent">
@@ -471,6 +473,7 @@ export function HomeView() {
   const library = useLibrary()
   const auth = useAuth()
   const route = useRoute()
+  const casual = useCasualListen()
 
   const [recommended, setRecommended] = useState<Song[]>([])
   const [loading, setLoading] = useState(true)
@@ -598,6 +601,25 @@ export function HomeView() {
   const hotTop = useMemo(() => hot.playlists.slice(0, 6), [hot.playlists])
   const current = player.currentSong != null ? toSongs([player.currentSong])[0] : null
   const currentId = player.currentSong?.['id']?.toString() ?? null
+  const isCasualActive = casual.active && player.queueTag === 'casual' && current != null
+  // 推荐加载中不把旧口味缓存喂给「随便听听」即时种子，确保按最新口味拉歌
+  const seedRecommended = useMemo(
+    () => (loading ? [] : recommended.map((s) => s.extra)),
+    [loading, recommended],
+  )
+
+  // 为「随便听听」待机态层叠封面提供真实专辑封面（优先推荐曲，不足时用红心补位）
+  useEffect(() => {
+    const covers: string[] = []
+    for (const song of [...recommended, ...library.likedSongs]) {
+      const url = songCover(song)
+      if (url != null && url.trim() !== '' && !covers.includes(url)) {
+        covers.push(url)
+        if (covers.length >= 3) break
+      }
+    }
+    casualListen.setPreviewCovers(covers)
+  }, [recommended, library.likedSongs])
 
   const playList = (songs: Song[], index: number) => {
     const raw = songs.map((s) => s.extra)
@@ -658,8 +680,33 @@ export function HomeView() {
         />
       )}
 
-      {/* 轻盈正在播放条（含单行当前歌词与 2px 进度条） */}
-      {current != null && <ContinuePlayingCard song={current} />}
+      {/* 首屏「随便听听」三态自适应：未播单卡横铺 / 播普通歌 Bento 双栏并排 / 漫游中与继续播放合二为一 */}
+      {isCasualActive ? (
+        <CasualListenCard
+          variant="active"
+          selectedGenres={selectedGenres}
+          seedRecommended={seedRecommended}
+          currentSong={current}
+          onOpenTasteModal={() => setTasteModalOpen(true)}
+        />
+      ) : current != null ? (
+        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[1.15fr_1fr]">
+          <ContinuePlayingCard song={current} />
+          <CasualListenCard
+            variant="compact"
+            selectedGenres={selectedGenres}
+            seedRecommended={seedRecommended}
+            onOpenTasteModal={() => setTasteModalOpen(true)}
+          />
+        </div>
+      ) : (
+        <CasualListenCard
+          variant="full"
+          selectedGenres={selectedGenres}
+          seedRecommended={seedRecommended}
+          onOpenTasteModal={() => setTasteModalOpen(true)}
+        />
+      )}
 
       {/* 今日精选 —— 6 列方封面轮播（与热门歌单、最近播放同规格） */}
       {featured.length > 0 && (

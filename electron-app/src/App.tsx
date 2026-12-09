@@ -28,6 +28,7 @@ import { UpdateDialog } from './components/UpdateDialog'
 import { NoticeToast } from './components/NoticeToast'
 import { DesktopLyricsBridge } from './components/DesktopLyricsBridge'
 import { MediaSessionBridge } from './components/MediaSessionBridge'
+import { CasualListenBridge } from './components/CasualListenBridge'
 import {
   BACKGROUND_UPDATE_CHECK_INTERVAL_MS,
   checkForUpdate,
@@ -193,6 +194,7 @@ function Shell() {
     <>
       <Bootstrap />
       <PlaybackHistoryBridge />
+      <CasualListenBridge />
       <DesktopLyricsBridge />
       <MediaSessionBridge />
       <UpdateDialog />
