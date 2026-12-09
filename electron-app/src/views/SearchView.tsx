@@ -1,17 +1,25 @@
 /**
  * 搜索视图 —— 空关键词显示最近搜索 + 36 分类（4 维度胶囊筛选）；
  * 有关键词显示结果 Tabs（全源聚合下为「全部 / 单曲 / 歌手 / 歌单」，指定单源下为「单曲 / 歌单」）。
- * 「全部」页采用苹果风模块化卡片流 + 智能歌手置顶：
- * - 精准命中歌手时顶部展示单条紧凑「最佳匹配」横卡（~68px），不抢首屏歌曲；
- * - 搜具体歌名时歌曲直接居首，相关歌手以单行横向紧凑卡置于歌曲下方；
- * - 卡片容器不使用 `backdrop-filter` / `transform`，确保内部 SongTable 的右键菜单与弹窗固定定位正确。
+ *
+ * 「全部」页采用 Apple Music 桌面画廊式非对称焦点布局（与首页设计语言统一，不给歌曲/歌单套大盒子）：
+ * - 精准命中歌手时：首屏采用 `300px 左艺人焦点 + 右 4 首紧凑画廊单曲行` 非对称双栏，消除长空白带；
+ * - 搜具体歌名（无置顶歌手）时：首屏全宽 `2×4` 双列紧凑单曲网格（与首页「推荐歌曲」同款基因）；
+ * - 下方衔接单行紧凑相关歌手带与 6 列方封面歌单网格；完整多选表格留给「单曲」Tab。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Search, X, Play, Loader2, KeyRound, ChevronRight } from 'lucide-react'
+import { Search, X, Play, Heart, Loader2, KeyRound, ChevronRight } from 'lucide-react'
 import { Cover } from '../components/Cover'
+import { PlayingIndicator } from '../components/PlayingIndicator'
 import { SongTable } from '../components/SongTable'
+import { SongContextMenu } from '../components/SongContextMenu'
+import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
+import { SongInfoModal } from '../components/SongInfoModal'
 import { usePlayer } from '../contexts/PlayerContext'
+import { useAuth, useLibrary } from '../state/hooks'
+import { toggleLikeGuarded } from '../state/likeAction'
+import { showNotice } from '../state/notice'
 import { getServices } from '../services/runtime'
 import {
   MusicSearchScope,
@@ -21,7 +29,7 @@ import {
 import { planScopeChange, SearchScopeSelector } from '../components/SearchScopeSelector'
 import { DeskRoute, useRoute } from '../state/route'
 import { usePlayPlaylist } from '../state/playPlaylist'
-import { toSongs, songCover } from '../state/songUtils'
+import { toSongs, songCover, formatTime, durationSeconds } from '../state/songUtils'
 import {
   BROWSE_CATEGORIES,
   BROWSE_CATEGORY_GROUPS,
@@ -53,29 +61,30 @@ const BROWSE_GROUP_TABS: readonly { key: BrowseGroupFilter; label: string }[] = 
 ]
 
 /** 「全部」页各模块精选条数上限 */
-const ALL_FEATURED_SONGS = 6
-const ALL_FEATURED_ARTISTS = 3
+const SPOTLIGHT_SONGS_COUNT = 4
+const GALLERY_SONGS_COUNT = 8
+const ALL_FEATURED_ARTISTS = 4
 const ALL_FEATURED_PLAYLISTS = 6
 
-/** 统一无框色差结果卡片容器（浅色：雾灰画布上的纯白柔影浮卡；暗色：OLED 纯色差浮层；不加边框、backdrop-blur 与 transform） */
-function SearchSectionCard({
+/** 开放式结果分区（与首页 SectionTitle 视觉一致：发丝顶部分隔线 + 标题/数量 + 右侧操作） */
+function SearchSection({
   title,
   count,
+  divided = false,
   action,
-  footer,
   children,
 }: {
   title: string
   count?: number
+  divided?: boolean
   action?: ReactNode
-  footer?: ReactNode
   children: ReactNode
 }) {
   return (
-    <section className="rounded-2xl bg-surface shadow-[var(--shadow-surface)]">
-      <div className="flex items-center justify-between gap-3 px-5 pb-2.5 pt-4">
+    <section className={divided ? 'border-t border-subtle/50 pt-5' : ''}>
+      <div className="mb-3 flex items-baseline justify-between gap-3">
         <div className="flex items-baseline gap-2">
-          <h2 className="text-[15.5px] font-semibold tracking-tight text-primary">{title}</h2>
+          <h2 className="text-[16.5px] font-bold tracking-tight text-primary">{title}</h2>
           {count != null && count > 0 && (
             <span className="text-[12px] tabular-nums text-secondary">{count}</span>
           )}
@@ -83,35 +92,95 @@ function SearchSectionCard({
         {action}
       </div>
       {children}
-      {footer}
     </section>
   )
 }
 
-/** 卡片底部通栏「查看全部」收口行（借鉴汽水音乐高扫视效率的底栏收口，贴合苹果风语义 token） */
-function SectionFooterLink({
-  label,
-  testId,
-  onClick,
+/** 首页同源画廊式紧凑单曲行：44px 圆角封面 + 播放态/悬浮播放 + 歌名/歌手 + 等宽时长 + 红心 + 右键菜单 */
+function SearchCompactSongRow({
+  song,
+  isCurrent,
+  isPlaying,
+  liked,
+  onPlay,
+  onToggleLike,
+  onContextMenu,
 }: {
-  label: string
-  testId: string
-  onClick: () => void
+  song: Song
+  isCurrent: boolean
+  isPlaying: boolean
+  liked: boolean
+  onPlay: () => void
+  onToggleLike: () => void
+  onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => void
 }) {
+  const seconds = durationSeconds(song)
   return (
-    <button
-      type="button"
-      data-testid={testId}
-      onClick={onClick}
-      className="flex w-full items-center justify-between rounded-b-2xl border-t border-subtle/60 px-5 py-2.5 text-[12.5px] font-medium text-secondary transition-colors hover:bg-hover hover:text-primary"
+    <div
+      data-testid="song-row"
+      data-song-card={song.id}
+      onDoubleClick={onPlay}
+      onContextMenu={onContextMenu}
+      className={`group flex items-center gap-3 rounded-xl px-2 py-1.5 transition-colors hover:bg-hover ${
+        isCurrent ? 'bg-accent/[0.06]' : ''
+      }`}
     >
-      <span>{label}</span>
-      <ChevronRight size={14} strokeWidth={2} />
-    </button>
+      <div className="relative shrink-0">
+        <Cover src={songCover(song)} size={44} radius="rounded-lg" iconSize={16} seed={song.title} />
+        {isCurrent && isPlaying && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg bg-black/40 transition-opacity group-hover:opacity-0">
+            <PlayingIndicator size={13} className="[&>span]:bg-white" />
+          </div>
+        )}
+        <button
+          type="button"
+          aria-label={`播放 ${song.title}`}
+          onClick={onPlay}
+          className={`absolute inset-0 flex items-center justify-center rounded-lg bg-black/40 text-white transition-opacity ${
+            isCurrent && !isPlaying
+              ? 'opacity-100'
+              : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+          }`}
+        >
+          <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1px]" />
+        </button>
+      </div>
+      <div className="min-w-0 flex-1">
+        <div
+          title={song.title}
+          className={`truncate text-[13.5px] font-medium ${
+            isCurrent ? 'text-accent' : 'text-primary'
+          }`}
+        >
+          {song.title}
+        </div>
+        <div title={song.artist} className="truncate text-[12px] text-secondary">
+          {song.artist}
+        </div>
+      </div>
+      {seconds > 0 && (
+        <span className="shrink-0 text-[12px] tabular-nums text-secondary">
+          {formatTime(seconds)}
+        </span>
+      )}
+      <button
+        type="button"
+        aria-label={liked ? '取消喜欢' : '喜欢'}
+        onClick={(e) => {
+          e.stopPropagation()
+          onToggleLike()
+        }}
+        className={`shrink-0 p-1 transition-all active:scale-90 ${
+          liked ? 'text-accent' : 'text-secondary/60 hover:text-accent'
+        }`}
+      >
+        <Heart size={15} strokeWidth={1.75} fill={liked ? 'currentColor' : 'none'} />
+      </button>
+    </div>
   )
 }
 
-/** 紧凑横向歌手卡（44px 圆头像 + 名称 + 右箭头，纵向占位较旧大圆卡缩减 65%+） */
+/** 紧凑横向歌手项（48px 带轻影圆头像 + 名称 + 右箭头，直接铺在画布上，单行紧凑不占高） */
 function CompactArtistRow({
   artist,
   onOpen,
@@ -125,30 +194,31 @@ function CompactArtistRow({
       type="button"
       data-testid="search-artist-card"
       onClick={onOpen}
-      className="group flex items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors hover:bg-hover"
+      className="group flex items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-hover"
     >
       <Cover
         src={songCover(artist)}
-        size={44}
+        size={48}
         radius="rounded-full"
         iconSize={18}
+        className="shadow-[0_4px_12px_rgba(0,0,0,0.08)]"
         seed={name}
       />
       <div className="min-w-0 flex-1">
         <div className="truncate text-[13.5px] font-medium text-primary">{name}</div>
-        <div className="text-[11.5px] text-secondary">歌手</div>
+        <div className="mt-0.5 text-[11.5px] text-secondary">歌手</div>
       </div>
       <ChevronRight
         size={14}
         strokeWidth={1.85}
-        className="shrink-0 text-secondary/50 transition-colors group-hover:text-primary"
+        className="shrink-0 text-secondary/45 transition-colors group-hover:text-primary"
       />
     </button>
   )
 }
 
-/** 顶部单条置顶歌手横卡（浅色纯白柔影浮卡 / 暗色纯色差浮层，无边框、无多余提示） */
-function TopArtistMatchCard({
+/** 首屏左侧 300px 精巧艺人焦点区（Apple Music 桌面范式：轻盈微雾底 + 极淡环境光晕，与右侧 4 首歌曲等高对齐） */
+function ArtistSpotlightPanel({
   artist,
   onOpen,
 }: {
@@ -161,25 +231,32 @@ function TopArtistMatchCard({
       type="button"
       data-testid="search-top-match"
       onClick={onOpen}
-      className="group flex w-full items-center gap-3.5 rounded-2xl bg-surface px-4 py-3 text-left shadow-[var(--shadow-surface)] transition-colors hover:bg-card-hover"
+      className="group relative flex h-full w-full flex-col justify-between overflow-hidden rounded-2xl bg-fill/55 p-5 text-left transition-colors hover:bg-fill/80"
     >
-      <Cover
-        src={songCover(artist)}
-        size={48}
-        radius="rounded-full"
-        iconSize={20}
-        seed={name}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-gradient-to-br from-accent/[0.045] via-transparent to-transparent"
       />
-      <div className="min-w-0 flex-1" data-testid="search-artist-card">
-        <div className="truncate text-[15px] font-semibold tracking-tight text-primary">
+      <div className="relative z-10" data-testid="search-artist-card">
+        <Cover
+          src={songCover(artist)}
+          size={76}
+          radius="rounded-full"
+          iconSize={28}
+          className="shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
+          seed={name}
+        />
+        <div className="mt-4 line-clamp-2 text-[19px] font-bold leading-snug tracking-tight text-primary">
           {name}
         </div>
-        <div className="mt-0.5 text-[12px] text-secondary">歌手</div>
+        <span className="mt-1.5 inline-flex items-center rounded-full bg-card/75 px-2.5 py-0.5 text-[11px] font-medium text-secondary">
+          歌手
+        </span>
       </div>
-      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-fill/80 px-3 py-1.5 text-[12px] font-medium text-secondary transition-colors group-hover:bg-hover group-hover:text-primary">
-        进入主页
-        <ChevronRight size={13} strokeWidth={2} />
-      </span>
+      <div className="relative z-10 mt-5 flex items-center justify-between border-t border-subtle/40 pt-3 text-[12.5px] font-medium text-secondary transition-colors group-hover:text-accent">
+        <span>进入歌手主页</span>
+        <ChevronRight size={14} strokeWidth={2} />
+      </div>
     </button>
   )
 }
@@ -239,6 +316,8 @@ function SearchPlaylistCard({ playlist }: { playlist: Song }) {
 export function SearchView() {
   const route = useRoute()
   const player = usePlayer()
+  const auth = useAuth()
+  const library = useLibrary()
 
   // 搜索结果状态走模块级 store：路由切换（前进/后退、进出专注模式）会卸载重建
   // SearchView，状态放组件内会丢 —— 对齐 Dart 的模块级 Riverpod provider。
@@ -248,6 +327,14 @@ export function SearchView() {
   const [recent, setRecent] = useState<string[]>(() => loadRecentSearches())
   const [browseGroup, setBrowseGroup] = useState<BrowseGroupFilter>('all')
   const inputRef = useRef<HTMLInputElement>(null)
+  const [songMenu, setSongMenu] = useState<{
+    song: Song
+    index: number
+    x: number
+    y: number
+  } | null>(null)
+  const [addTarget, setAddTarget] = useState<Song | null>(null)
+  const [infoTarget, setInfoTarget] = useState<{ song: Song; index: number } | null>(null)
 
   const isAllScope = search.scope === MusicSearchScope.All
   const activeTab: SearchTabId =
@@ -374,9 +461,16 @@ export function SearchView() {
     [browseGroup],
   )
 
+  const currentId = player.currentSong?.['id']?.toString() ?? null
+
   const playFrom = (song: Song, index: number) => {
     const raw = songs.map((s) => s.extra)
     player.playSong(raw[index] ?? song.extra, raw)
+  }
+
+  const openSongMenu = (song: Song, index: number, e: React.MouseEvent) => {
+    e.preventDefault()
+    setSongMenu({ song, index, x: e.clientX, y: e.clientY })
   }
 
   const showArtistTab = isAllScope && (artists.length > 0 || activeTab === 'artist')
@@ -448,72 +542,152 @@ export function SearchView() {
         </div>
       )
     } else {
-      const featuredSongs = songs.slice(0, ALL_FEATURED_SONGS)
+      const spotlightSongs = songs.slice(0, SPOTLIGHT_SONGS_COUNT)
+      const gallerySongs = songs.slice(0, GALLERY_SONGS_COUNT)
       const featuredOtherArtists = otherArtists.slice(0, ALL_FEATURED_ARTISTS)
       const featuredPlaylists = playlists.slice(0, ALL_FEATURED_PLAYLISTS)
-      resultsBody = (
-        <div className="space-y-4">
-          {/* 1. 最佳匹配：仅关键词精准/强前缀命中歌手时置顶为单条 68px 紧凑横卡 */}
-          {topArtist != null && (
-            <TopArtistMatchCard
-              artist={topArtist}
-              onOpen={() => route.openArtist(topArtist.id)}
-            />
-          )}
+      const hasSpotlightPair = topArtist != null && songs.length > 0
+      const hasTopSection = topArtist != null || songs.length > 0
 
-          {/* 2. 歌曲主卡片块：稳居首屏核心位 */}
-          {songs.length > 0 && (
-            <SearchSectionCard
+      resultsBody = (
+        <div className="space-y-6">
+          {/* 1. 首屏核心区：命中歌手时采用 Apple Music 左 300px 艺人焦点 + 右 4 首紧凑画廊单曲；
+                 搜纯歌名（无置顶歌手）时全宽铺开 2×4 双列紧凑歌曲网格（对齐首页推荐歌曲） */}
+          {hasSpotlightPair ? (
+            <div className="grid grid-cols-1 gap-7 lg:grid-cols-[300px_minmax(0,1fr)]">
+              <div className="flex flex-col">
+                <div className="mb-3 flex items-baseline justify-between gap-3">
+                  <h2 className="text-[16.5px] font-bold tracking-tight text-primary">艺人</h2>
+                </div>
+                <div className="flex-1">
+                  <ArtistSpotlightPanel
+                    artist={topArtist}
+                    onOpen={() => route.openArtist(topArtist.id)}
+                  />
+                </div>
+              </div>
+
+              <section className="min-w-0">
+                <div className="mb-3 flex items-baseline justify-between gap-3">
+                  <div className="flex items-baseline gap-2">
+                    <h2 className="text-[16.5px] font-bold tracking-tight text-primary">
+                      热门单曲
+                    </h2>
+                    <span className="text-[12px] tabular-nums text-secondary">{songs.length}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3.5">
+                    <button
+                      type="button"
+                      onClick={() => playFrom(songs[0], 0)}
+                      className="flex items-center gap-1 text-[12.5px] font-medium text-accent transition-opacity hover:opacity-80"
+                    >
+                      <Play size={12} strokeWidth={2.2} fill="currentColor" />
+                      播放全部
+                    </button>
+                    {songs.length > SPOTLIGHT_SONGS_COUNT && (
+                      <button
+                        type="button"
+                        data-testid="search-view-all-songs"
+                        onClick={() => handleTabChange('song')}
+                        className="flex items-center gap-0.5 text-[12.5px] font-medium text-secondary transition-colors hover:text-primary"
+                      >
+                        查看全部
+                        <ChevronRight size={13} strokeWidth={2} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="space-y-0.5">
+                  {spotlightSongs.map((song, i) => (
+                    <SearchCompactSongRow
+                      key={`${song.id}-${i}`}
+                      song={song}
+                      isCurrent={currentId === song.id}
+                      isPlaying={player.isPlaying}
+                      liked={library.isLiked(song)}
+                      onPlay={() => playFrom(song, i)}
+                      onToggleLike={() => toggleLikeGuarded(auth, library, song)}
+                      onContextMenu={(e) => openSongMenu(song, i, e)}
+                    />
+                  ))}
+                </div>
+              </section>
+            </div>
+          ) : topArtist != null ? (
+            <SearchSection title="艺人">
+              <div className="max-w-[320px]">
+                <ArtistSpotlightPanel
+                  artist={topArtist}
+                  onOpen={() => route.openArtist(topArtist.id)}
+                />
+              </div>
+            </SearchSection>
+          ) : songs.length > 0 ? (
+            <SearchSection
               title="歌曲"
               count={songs.length}
               action={
-                <button
-                  type="button"
-                  onClick={() => playFrom(songs[0], 0)}
-                  className="flex items-center gap-1.5 rounded-full bg-accent/10 px-3.5 py-1.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent/15"
-                >
-                  <Play size={12} strokeWidth={2} fill="currentColor" />
-                  播放全部
-                </button>
-              }
-              footer={
-                songs.length > ALL_FEATURED_SONGS ? (
-                  <SectionFooterLink
-                    testId="search-view-all-songs"
-                    label={`查看全部 ${songs.length} 首歌曲`}
-                    onClick={() => handleTabChange('song')}
-                  />
-                ) : undefined
+                <div className="flex shrink-0 items-center gap-3.5">
+                  <button
+                    type="button"
+                    onClick={() => playFrom(songs[0], 0)}
+                    className="flex items-center gap-1 text-[12.5px] font-medium text-accent transition-opacity hover:opacity-80"
+                  >
+                    <Play size={12} strokeWidth={2.2} fill="currentColor" />
+                    播放全部
+                  </button>
+                  {songs.length > GALLERY_SONGS_COUNT && (
+                    <button
+                      type="button"
+                      data-testid="search-view-all-songs"
+                      onClick={() => handleTabChange('song')}
+                      className="flex items-center gap-0.5 text-[12.5px] font-medium text-secondary transition-colors hover:text-primary"
+                    >
+                      查看全部
+                      <ChevronRight size={13} strokeWidth={2} />
+                    </button>
+                  )}
+                </div>
               }
             >
-              <div className="px-2 pb-2">
-                <SongTable
-                  songs={featuredSongs}
-                  showAlbum={false}
-                  embedded
-                  onPlay={playFrom}
-                  selectionScopeKey={`search-all:${search.query}`}
-                />
+              <div className="grid grid-cols-1 gap-x-8 gap-y-0.5 lg:grid-cols-2">
+                {gallerySongs.map((song, i) => (
+                  <SearchCompactSongRow
+                    key={`${song.id}-${i}`}
+                    song={song}
+                    isCurrent={currentId === song.id}
+                    isPlaying={player.isPlaying}
+                    liked={library.isLiked(song)}
+                    onPlay={() => playFrom(song, i)}
+                    onToggleLike={() => toggleLikeGuarded(auth, library, song)}
+                    onContextMenu={(e) => openSongMenu(song, i, e)}
+                  />
+                ))}
               </div>
-            </SearchSectionCard>
-          )}
+            </SearchSection>
+          ) : null}
 
-          {/* 3. 相关歌手：单行横向紧凑卡（最多 3 个），更多收进独立「歌手」Tab */}
+          {/* 2. 相关歌手：单行横向紧凑项（最多 4 个），更多进「歌手」Tab */}
           {otherArtists.length > 0 && (
-            <SearchSectionCard
+            <SearchSection
               title={topArtist != null ? '相关歌手' : '歌手'}
               count={otherArtists.length}
-              footer={
+              divided={hasTopSection}
+              action={
                 otherArtists.length > ALL_FEATURED_ARTISTS ? (
-                  <SectionFooterLink
-                    testId="search-view-all-artists"
-                    label={`查看全部 ${artists.length} 位歌手`}
+                  <button
+                    type="button"
+                    data-testid="search-view-all-artists"
                     onClick={() => handleTabChange('artist')}
-                  />
+                    className="flex items-center gap-0.5 text-[12.5px] font-medium text-secondary transition-colors hover:text-primary"
+                  >
+                    查看全部
+                    <ChevronRight size={13} strokeWidth={2} />
+                  </button>
                 ) : undefined
               }
             >
-              <div className="grid grid-cols-1 gap-1.5 px-3 pb-3 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                 {featuredOtherArtists.map((artist, i) => (
                   <CompactArtistRow
                     key={`${artist.id}-${i}`}
@@ -522,30 +696,35 @@ export function SearchView() {
                   />
                 ))}
               </div>
-            </SearchSectionCard>
+            </SearchSection>
           )}
 
-          {/* 4. 歌单：保持桌面宽屏单行 5-6 列精致方封面网格 */}
+          {/* 3. 歌单：与首页一致的单行 5-6 列方封面网格 */}
           {playlists.length > 0 && (
-            <SearchSectionCard
+            <SearchSection
               title="歌单"
               count={playlists.length}
-              footer={
+              divided={hasTopSection || otherArtists.length > 0}
+              action={
                 playlists.length > ALL_FEATURED_PLAYLISTS ? (
-                  <SectionFooterLink
-                    testId="search-view-all-playlists"
-                    label={`查看全部 ${playlists.length} 个歌单`}
+                  <button
+                    type="button"
+                    data-testid="search-view-all-playlists"
                     onClick={() => handleTabChange('playlist')}
-                  />
+                    className="flex items-center gap-0.5 text-[12.5px] font-medium text-secondary transition-colors hover:text-primary"
+                  >
+                    查看全部
+                    <ChevronRight size={13} strokeWidth={2} />
+                  </button>
                 ) : undefined
               }
             >
-              <div className="grid grid-cols-3 gap-4 px-5 pb-4 pt-1 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              <div className="grid grid-cols-3 gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
                 {featuredPlaylists.map((pl, i) => (
                   <SearchPlaylistCard key={`${pl.id}-${i}`} playlist={pl} />
                 ))}
               </div>
-            </SearchSectionCard>
+            </SearchSection>
           )}
         </div>
       )
@@ -567,16 +746,14 @@ export function SearchView() {
           没有找到匹配的歌手
         </div>
       ) : (
-        <div className="rounded-2xl bg-surface p-3 shadow-[var(--shadow-surface)]">
-          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-            {artists.map((artist, i) => (
-              <CompactArtistRow
-                key={`${artist.id}-${i}`}
-                artist={artist}
-                onOpen={() => route.openArtist(artist.id)}
-              />
-            ))}
-          </div>
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+          {artists.map((artist, i) => (
+            <CompactArtistRow
+              key={`${artist.id}-${i}`}
+              artist={artist}
+              onOpen={() => route.openArtist(artist.id)}
+            />
+          ))}
         </div>
       )
   } else if (playlists.length === 0) {
@@ -737,7 +914,7 @@ export function SearchView() {
       {/* 结果 */}
       {search.query.trim() !== '' && (
         <div>
-          <div role="tablist" className="mb-4 flex items-center gap-6 border-b border-subtle">
+          <div role="tablist" className="mb-5 flex items-center gap-1.5">
             {tabs.map(([key, label]) => (
               <button
                 key={key}
@@ -746,10 +923,10 @@ export function SearchView() {
                 aria-selected={activeTab === key}
                 data-testid={`search-tab-${key}`}
                 onClick={() => handleTabChange(key)}
-                className={`-mb-px border-b-2 pb-2 text-[13.5px] transition-colors ${
+                className={`rounded-full px-3.5 py-1.5 text-[13px] transition-colors ${
                   activeTab === key
-                    ? 'border-accent font-medium text-accent'
-                    : 'border-transparent text-secondary hover:text-primary'
+                    ? 'bg-accent/12 font-semibold text-accent'
+                    : 'text-secondary hover:bg-hover hover:text-primary'
                 }`}
               >
                 {label}
@@ -803,6 +980,58 @@ export function SearchView() {
           )}
         </div>
       )}
+
+      {/* 「全部」页画廊单曲行的共用右键菜单与弹窗 */}
+      <SongContextMenu
+        open={songMenu != null}
+        x={songMenu?.x ?? 0}
+        y={songMenu?.y ?? 0}
+        song={songMenu?.song ?? null}
+        liked={songMenu != null ? library.isLiked(songMenu.song) : false}
+        onClose={() => setSongMenu(null)}
+        onPlay={(song) => {
+          if (songMenu != null && songMenu.song.id === song.id) {
+            playFrom(song, songMenu.index)
+            return
+          }
+          const idx = songs.findIndex((s) => s.id === song.id)
+          playFrom(song, idx >= 0 ? idx : 0)
+        }}
+        onPlayNext={(song) => {
+          player.enqueueNext(song.extra)
+          showNotice('已添加到下一首播放')
+        }}
+        onAddToQueue={(song) => {
+          player.enqueue(song.extra)
+          showNotice('已添加到播放队列')
+        }}
+        onToggleLike={(song) => toggleLikeGuarded(auth, library, song)}
+        onAddToPlaylist={(song) => setAddTarget(song)}
+        onShowInfo={(song) => {
+          if (songMenu != null) {
+            setInfoTarget({ song, index: songMenu.index })
+          } else {
+            const idx = songs.findIndex((s) => s.id === song.id)
+            setInfoTarget({ song, index: idx >= 0 ? idx : 0 })
+          }
+        }}
+        onSearchArtist={(artist) => submit(artist)}
+      />
+
+      <AddToPlaylistModal
+        song={addTarget}
+        open={addTarget != null}
+        onClose={() => setAddTarget(null)}
+      />
+
+      <SongInfoModal
+        open={infoTarget != null}
+        song={infoTarget?.song ?? null}
+        onClose={() => setInfoTarget(null)}
+        onPlay={(song) => {
+          playFrom(song, infoTarget?.index ?? 0)
+        }}
+      />
     </div>
   )
 }

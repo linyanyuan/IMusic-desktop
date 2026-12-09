@@ -7,8 +7,8 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { durationSeconds } from '../src/state/songUtils'
-import type { Song } from '../src/services/models'
+import { durationSeconds, toSong } from '../src/state/songUtils'
+import { decodeHtmlEntities, type Song } from '../src/services/models'
 
 function song(patch: Partial<Song> & { extra?: Record<string, unknown> }): Song {
   return {
@@ -44,4 +44,17 @@ test('"m:ss" 展示字符串按分秒解析', () => {
 test('缺失/非法 duration 回落到 0', () => {
   assert.equal(durationSeconds(song({ duration: '0:00' })), 0)
   assert.equal(durationSeconds(song({ extra: { duration: 'abc' } })), 0)
+})
+
+test('decodeHtmlEntities 与 toSong 解码上游残留 HTML 实体', () => {
+  assert.equal(decodeHtmlEntities('朴信惠&amp;李敏镐《继承者们》'), '朴信惠&李敏镐《继承者们》')
+  assert.equal(decodeHtmlEntities('Rock &apos;n&apos; &quot;Roll&quot; &#39;Live&#x27;'), `Rock 'n' "Roll" 'Live'`)
+  const parsed = toSong({
+    id: 'pl:1',
+    title: '朴信惠&amp;李敏镐 OST',
+    artist: 'A &amp; B',
+    resultType: 'playlist',
+  })
+  assert.equal(parsed.title, '朴信惠&李敏镐 OST')
+  assert.equal(parsed.artist, 'A & B')
 })

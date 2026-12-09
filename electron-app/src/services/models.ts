@@ -30,12 +30,37 @@ export function sourceLabel(song: Song): string {
   return song.metaSource == null ? song.source : `${song.metaSource} · ${song.source} 播放`
 }
 
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+}
+
+/** 解码 B站/上游接口标题中残留的常见 HTML 实体（如 `朴信惠&amp;李敏镐` → `朴信惠&李敏镐`） */
+export function decodeHtmlEntities(text: string): string {
+  if (!text.includes('&')) return text
+  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, body: string) => {
+    if (body.startsWith('#x') || body.startsWith('#X')) {
+      const code = Number.parseInt(body.slice(2), 16)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full
+    }
+    if (body.startsWith('#')) {
+      const code = Number.parseInt(body.slice(1), 10)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full
+    }
+    return HTML_NAMED_ENTITIES[body.toLowerCase()] ?? full
+  })
+}
+
 export function songFromJson(json: Record<string, unknown>): Song {
   const rawDuration = json['duration']
   return {
     id: json['id']?.toString() ?? '',
-    title: json['title']?.toString() ?? '未知歌曲',
-    artist: json['artist']?.toString() ?? '未知艺人',
+    title: decodeHtmlEntities(json['title']?.toString() ?? '未知歌曲'),
+    artist: decodeHtmlEntities(json['artist']?.toString() ?? '未知艺人'),
     source: json['source']?.toString() ?? 'Unknown',
     metaSource: json['metaSource']?.toString(),
     duration: rawDuration?.toString() ?? '0:00',
