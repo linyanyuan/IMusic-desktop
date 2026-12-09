@@ -224,16 +224,16 @@ export class MetingMusicProvider implements MusicProvider, LyricSearchProvider {
         seen.add(songId)
         deduped.push(MetingMusicProvider.withCoverUrl(item))
       }
-      const next: RawSong = {
+      const next: RawSong = MetingMusicProvider.withCoverUrl({
         ...collection,
         songs: deduped,
-      }
+      })
       if (typeof collection['songCount'] === 'number' && collection['songCount'] === songs.length) {
         next['songCount'] = deduped.length
       }
       return next
     }
-    return collection
+    return MetingMusicProvider.withCoverUrl(collection)
   }
 
   async getSongDetail(id: string): Promise<RawSong> {
@@ -320,38 +320,64 @@ export class MetingMusicProvider implements MusicProvider, LyricSearchProvider {
   }
 
   /**
-   * 把 meting 封面字段（picUrl / pic / pic_id）归一化为 coverUrl。
-   * 裸 id 拼成 vendor CDN url；完整 url 直通（http:// 升级为 https://）。
+   * 规范化已知 URL：替换酷狗等 `{size}` 模板变量，并将外部 `http://` 升级为 `https://`
+   * （避免被 index.html 的 `img-src https:` CSP 拦截；自家网关 `60.205.218.90` 保持原协议）。
+   */
+  private static normalizeCoverUrl(raw: string): string {
+    const cleaned = raw.trim().replace(/\{size\}/gi, '400')
+    if (cleaned === '') return ''
+    if (cleaned.startsWith('http://')) {
+      if (cleaned.startsWith('http://60.205.218.90:')) return cleaned
+      return `https://${cleaned.substring(7)}`
+    }
+    return cleaned
+  }
+
+  /**
+   * 把 meting 封面字段（coverUrl / picUrl / pic / pic_id / img1v1Url / avatar / coverImgUrl）归一化为 coverUrl。
+   * 裸 id 拼成 vendor CDN url；完整 url 替换 `{size}` 并升级 `http://` → `https://`。
    * 无 pic → 原样返回（走占位图）。
    */
   static withCoverUrl(item: Record<string, unknown>): RawSong {
-    const existing = item['coverUrl']?.toString().trim() ?? ''
-    if (existing !== '') return item
+    const existingRaw = item['coverUrl']?.toString().trim() ?? ''
+    if (existingRaw !== '') {
+      const normalized = MetingMusicProvider.normalizeCoverUrl(existingRaw)
+      if (normalized === existingRaw) return item
+      if (normalized.startsWith('http')) return { ...item, coverUrl: normalized }
+    }
 
     const vendor = firstNonEmpty(
       item['source'],
       MetingMusicProvider.vendorFromId(item['id']?.toString() ?? ''),
     )
-    // 跳过 null/undefined/空白串，依次回退 picUrl → pic → pic_id
-    const raw = firstNonEmpty(item['picUrl'], item['pic'], item['pic_id'])
+    // 跳过 null/undefined/空白串，依次回退 picUrl → pic → pic_id → img1v1Url → avatar → coverImgUrl
+    const raw = firstNonEmpty(
+      item['picUrl'],
+      item['pic'],
+      item['pic_id'],
+      item['img1v1Url'],
+      item['avatar'],
+      item['coverImgUrl'],
+    )
     if (raw === '') return item
 
-    let cover: string
-    if (raw.startsWith('http://')) {
-      cover = `https://${raw.substring(7)}`
-    } else if (raw.startsWith('http')) {
-      cover = raw
-    } else {
-      cover = MetingMusicProvider.vendorCoverUrl(vendor, raw)
-    }
+    const normalized = MetingMusicProvider.normalizeCoverUrl(raw)
+    const cover = normalized.startsWith('http')
+      ? normalized
+      : MetingMusicProvider.vendorCoverUrl(vendor, normalized)
     if (cover === '') return item
     return { ...item, coverUrl: cover }
   }
 
   private static vendorFromId(id: string): string {
-    // meting:{vendor}:{rawId}
+    // meting:{vendor}:{rawId} | meting-artist:{vendor}:{rawId} | meting-playlist:{vendor}:{rawId}
     const parts = id.split(':')
-    if (parts.length < 2 || parts[0] !== 'meting') return ''
+    if (
+      parts.length < 2 ||
+      (parts[0] !== 'meting' && parts[0] !== 'meting-artist' && parts[0] !== 'meting-playlist')
+    ) {
+      return ''
+    }
     return parts[1]
   }
 

@@ -428,6 +428,48 @@ export class NeteasePublicClient {
   }
 
   /**
+   * 公开歌手搜索（`/api/cloudsearch/pc?type=100`，免鉴权）：
+   * 专用于为搜索结果中缺头像的歌手（如 Meting 酷狗/腾讯无封面艺人）按名补齐高清头像。
+   */
+  async searchCloudArtists(query: string, limit = 10): Promise<RawSong[]> {
+    const keywords = query.trim()
+    if (keywords === '') return []
+    const safeLimit = Math.max(1, Math.floor(limit))
+    const cacheKey = `cloudsearch-artist:${keywords}:${safeLimit}`
+
+    const cached = this.readCache<RawSong[]>(cacheKey)
+    if (cached != null) return cached
+
+    const url = `${API_BASE}/api/cloudsearch/pc?s=${encodeURIComponent(
+      keywords,
+    )}&type=100&limit=${safeLimit}&offset=0`
+    const json = await this.fetchJson(url)
+    const result = isRecord(json['result']) ? json['result'] : null
+    const rows = result != null && Array.isArray(result['artists']) ? result['artists'] : []
+    const mapped: RawSong[] = []
+    for (const row of rows) {
+      if (!isRecord(row)) continue
+      const name = asString(row['name']).trim()
+      if (name === '') continue
+      const rawPic = asString(row['picUrl']).trim() || asString(row['img1v1Url']).trim()
+      const coverUrl = normalizeNeteaseCover(httpToHttps(rawPic))
+      if (coverUrl === '') continue
+      const rawId = asString(row['id']).trim()
+      mapped.push({
+        id: rawId !== '' ? `netease-artist:${rawId}` : `netease-artist:${name}`,
+        title: name,
+        artist: name,
+        resultType: 'artist',
+        source: 'netease',
+        coverUrl,
+      })
+    }
+
+    if (mapped.length > 0) this.writeCache(cacheKey, mapped)
+    return mapped
+  }
+
+  /**
    * 搜索歌单（公开接口，免鉴权）：`/api/search/get?type=1000`。
    * 返回结构与分类歌单一致，复用 `mapPlaylistRow`，产出 `netease-playlist:` 前缀 id。
    */

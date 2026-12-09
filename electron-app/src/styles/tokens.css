@@ -20,6 +20,7 @@
   --color-subtle: var(--color-subtle);
   --color-card: var(--color-card);
   --color-card-hover: var(--color-card-hover);
+  --color-surface: var(--color-surface);
   --color-fill: var(--color-fill);
   --color-hover: var(--color-hover);
   --color-playerbar-bg: var(--color-playerbar-bg);
@@ -38,7 +39,7 @@
   --radius-item: 8px;
 }
 
-/* ---- 亮色（默认） ---- */
+/* ---- 亮色（默认：保持全站纯白清爽画布，搜索卡片采用纯白微柔影浮卡） ---- */
 :root {
   --color-bg-main: #ffffff;
   --color-sidebar: #f5f5f7;
@@ -49,6 +50,9 @@
   --color-subtle: #e5e5ea;
   --color-card: #ffffff;
   --color-card-hover: #f5f5f7;
+  /* 搜索结果卡片表面：浅色为纯白柔影浮卡（无灰块/无硬边框），暗色为 OLED 色差浮层 */
+  --color-surface: #ffffff;
+  --shadow-surface: 0 2px 12px rgba(15, 23, 42, 0.055), 0 0 0 1px rgba(15, 23, 42, 0.04);
   /* 药丸/次级按钮的表面色：暗色下需要比卡片更亮一档才能与卡片区分 */
   --color-fill: #f2f2f7;
   --color-hover: rgba(0, 0, 0, 0.045);
@@ -75,7 +79,9 @@ html.dark {
   --color-accent-hover: #ff455e;
   --color-subtle: rgba(255, 255, 255, 0.09);
   --color-card: #1e1e22;
-  --color-card-hover: #27272c;
+  --color-card-hover: #242429;
+  --color-surface: #1a1a1e;
+  --shadow-surface: none;
   --color-fill: #2c2c2e;
   --color-hover: rgba(255, 255, 255, 0.08);
   --color-playerbar-bg: rgba(17, 17, 19, 0.84);

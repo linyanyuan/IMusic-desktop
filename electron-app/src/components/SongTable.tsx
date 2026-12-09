@@ -49,6 +49,8 @@ export interface SongTableProps {
   selectionScopeKey?: string
   /** 隐藏批量操作栏中的「批量喜欢」（例如「我喜欢的音乐」页避免与「取消喜欢」冲突） */
   hideBatchLike?: boolean
+  /** 嵌入在色差卡片容器内时使用透明非吸顶表头，与卡片背景自然融合 */
+  embedded?: boolean
 }
 
 interface ContextMenuState {
@@ -93,6 +95,7 @@ export function SongTable({
   batchRemoveLabel,
   selectionScopeKey,
   hideBatchLike = false,
+  embedded = false,
 }: SongTableProps) {
   const player = usePlayer()
   const library = useLibrary()
@@ -296,7 +299,11 @@ export function SongTable({
     <div className="pb-2">
       {/* 表头 */}
       <div
-        className={`sticky top-0 z-10 grid ${grid} items-center gap-4 border-b border-subtle bg-card/85 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-secondary backdrop-blur-xl`}
+        className={`grid ${grid} items-center gap-4 border-b px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-secondary ${
+          embedded
+            ? 'border-subtle/60 bg-transparent'
+            : 'sticky top-0 z-10 border-subtle bg-card/85 backdrop-blur-xl'
+        }`}
       >
         <div className="flex items-center justify-center">
           {selectable ? (
@@ -337,10 +344,8 @@ export function SongTable({
             <div className="text-center">#</div>
           )}
         </div>
-        {/* 「喜欢」列表头：心形图标（与行内的喜欢按钮同列，保持列宽固定） */}
-        <div className="text-center">
-          <Heart size={13} strokeWidth={1.75} className="mx-auto" />
-        </div>
+        {/* 「喜欢」列表头留空占位，保持与行内红心按钮列宽对齐，不在标题行画多余心形 */}
+        <div aria-hidden="true" />
         <div>标题</div>
         <div>歌手</div>
         {showAlbum && <div>专辑</div>}

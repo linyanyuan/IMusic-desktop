@@ -498,6 +498,13 @@ export class HybridMusicProvider implements MusicProvider {
             () => this.netease.searchPlaylists(q, 1),
           ).catch(() => [] as RawSong[])
         : null
+    const neteaseArtistCoversPromise: Promise<RawSong[]> | null =
+      safePage === 1 && typeof this.netease.searchCloudArtists === 'function'
+        ? this.cachedSourceSearch(
+            `netease-artists:${q}:1`,
+            () => this.netease.searchCloudArtists(q, 10),
+          ).catch(() => [] as RawSong[])
+        : null
 
     const sources = await this.fetchUnifiedSongSources(q, safePage, {
       hasFallbackSongs: () => fallbackHasSongs,
@@ -563,6 +570,16 @@ export class HybridMusicProvider implements MusicProvider {
       extraPlaylists = neteaseFallbackRaw.map(withSourceLabel)
     }
 
+    const hasMissingArtistCover = sources.metadata.some(
+      (item) =>
+        item['resultType']?.toString() === 'artist' &&
+        (item['coverUrl']?.toString().trim() ?? '') === '',
+    )
+    const artistCovers =
+      hasMissingArtistCover && neteaseArtistCoversPromise != null
+        ? ((await settleWithin(neteaseArtistCoversPromise, 400)) ?? [])
+        : []
+
     const merged = mergeUnifiedAllResults(q, {
       chkszNetease: sources.chkszNetease,
       chkszQq: sources.chkszQq,
@@ -571,6 +588,7 @@ export class HybridMusicProvider implements MusicProvider {
       metadata: sources.metadata,
       playback: playbackRes.items,
       extraPlaylists,
+      artistCovers,
     })
 
     const songsToCache = merged.filter(isSongResult)

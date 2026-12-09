@@ -23,7 +23,7 @@ import { useSyncExternalStore } from 'react'
 import { ChkszApiKeyMissingError } from '../services/chksz'
 import { MusicSearchScope, type MusicSearchScope as Scope, type Song } from '../services/models'
 
-export type SearchTabId = 'all' | 'song' | 'playlist'
+export type SearchTabId = 'all' | 'song' | 'artist' | 'playlist'
 
 export interface SearchState {
   query: string
@@ -94,7 +94,7 @@ export function setSearchTab(tab: SearchTabId): void {
 /**
  * 按当前结果 Tab 与用户选择的音源范围，计算实际下发给搜索接口的 scope：
  * - 当 `selectedScope === MusicSearchScope.All`（默认全源聚合）时：
- *   - `'all'` → `MusicSearchScope.All`（歌手 → 精选歌曲 → 精选歌单）
+ *   - `'all'` / `'artist'` → `MusicSearchScope.All`（包含歌手、精选歌曲与精选歌单）
  *   - `'song'` → `MusicSearchScope.MetadataSongs`（聚合三源单曲）
  *   - `'playlist'` → `MusicSearchScope.BilibiliPlaylists`（歌单 + 网易云歌单兜底）
  * - 当用户主动指定了具体音源（非 `All`）时，保持用户指定的 `selectedScope`。
@@ -107,8 +107,68 @@ export function effectiveSearchScope(tab: SearchTabId, selectedScope: Scope): Sc
     case 'playlist':
       return MusicSearchScope.BilibiliPlaylists
     case 'all':
+    case 'artist':
       return MusicSearchScope.All
   }
+}
+
+/** 归一化比对文本：忽略大小写、空白与常见标点括号 */
+function normalizeMatchKey(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, '')
+    .replace(/（[^）]*）/g, '')
+    .replace(/[\s\-_·・.,，。!！?？'"“”‘’/\\|]+/g, '')
+    .trim()
+}
+
+export interface PartitionedSearchArtists {
+  /** 仅当关键词精准/高度命中某位歌手时置顶为「最佳匹配」，搜具体歌名时为 null */
+  topArtist: Song | null
+  /** 其余相关歌手（展示在歌曲卡片下方） */
+  otherArtists: Song[]
+}
+
+/**
+ * 智能分层搜索结果中的歌手：
+ * - 精准命中（如搜「AOA」命中 AOA、搜「周杰伦」命中周杰伦）：置顶为唯一「最佳匹配」横卡；
+ * - 高度前缀命中（关键词 >= 2 字符、首位歌手名以关键词开头且占比 >= 0.45）：置顶为「最佳匹配」；
+ * - 搜具体歌名等非精准命中场景：不置顶，全部归入 `otherArtists` 放到歌曲卡片下方，避免挡住首屏歌曲。
+ */
+export function partitionSearchArtists(
+  query: string,
+  artists: readonly Song[],
+): PartitionedSearchArtists {
+  if (artists.length === 0) return { topArtist: null, otherArtists: [] }
+  const normQuery = normalizeMatchKey(query)
+  if (normQuery === '') return { topArtist: null, otherArtists: [...artists] }
+
+  const nameOf = (item: Song) => normalizeMatchKey(item.title || item.artist)
+
+  // 1) 优先查找完全精准匹配的歌手
+  const exactIdx = artists.findIndex((a) => nameOf(a) === normQuery)
+  if (exactIdx >= 0) {
+    return {
+      topArtist: artists[exactIdx] as Song,
+      otherArtists: artists.filter((_, i) => i !== exactIdx),
+    }
+  }
+
+  // 2) 其次检查首位歌手是否为强前缀匹配（例如搜「周杰」→「周杰伦」、「Taylor」→「Taylor Swift」）
+  const first = artists[0] as Song
+  const firstNorm = nameOf(first)
+  if (
+    normQuery.length >= 2 &&
+    firstNorm.startsWith(normQuery) &&
+    normQuery.length / firstNorm.length >= 0.45
+  ) {
+    return {
+      topArtist: first,
+      otherArtists: artists.slice(1),
+    }
+  }
+
+  return { topArtist: null, otherArtists: [...artists] }
 }
 
 /**

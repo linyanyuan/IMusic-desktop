@@ -6,7 +6,8 @@
 
 import { useEffect, useState } from 'react'
 import { ChevronDown, Minus, Square, X, Copy } from 'lucide-react'
-import { useRoute } from '../state/route'
+import { DeskRoute, useRoute } from '../state/route'
+import { BrandMark } from './BrandMark'
 import { NavHistoryControls } from './NavHistoryControls'
 
 export function TitleBar({ immersive = false }: { immersive?: boolean }) {
@@ -47,15 +48,25 @@ export function TitleBar({ immersive = false }: { immersive?: boolean }) {
           </button>
         </div>
       ) : (
-        <>
-          <div className="pl-4 text-[13px] font-medium tracking-tight text-secondary">
-            IMusic
-          </div>
-          {/* 前进/后退：顶在侧栏右沿（侧栏区 240px 内右对齐，右内边距 12px） */}
-          <div className="no-drag absolute left-0 top-0 flex h-full w-[240px] items-center justify-end pr-3">
+        /* 左侧 240px 与侧栏精准对齐：左上角纯图形 iM 品牌标（点回首页）+ 中间可拖拽留白 + 右沿前进/后退 */
+        <div className="flex h-full w-[240px] shrink-0 items-center justify-between px-3">
+          <button
+            type="button"
+            data-testid="titlebar-brand"
+            aria-label="IMusic · 返回首页"
+            title="返回首页"
+            onClick={() => route.go(DeskRoute.Home)}
+            className="no-drag group flex h-7 items-center rounded-lg px-1.5 transition-colors hover:bg-hover active:scale-95"
+          >
+            <BrandMark
+              height={20}
+              className="transition-opacity duration-200 group-hover:opacity-90"
+            />
+          </button>
+          <div className="no-drag flex items-center">
             <NavHistoryControls />
           </div>
-        </>
+        </div>
       )}
       <div className="no-drag flex h-full items-center">
         <button

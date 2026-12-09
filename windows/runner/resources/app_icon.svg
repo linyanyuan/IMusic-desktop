@@ -1,17 +1,120 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="gradient" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" style="stop-color:#00D4FF;stop-opacity:1" />
-      <stop offset="35%" style="stop-color:#5B7FFF;stop-opacity:1" />
-      <stop offset="70%" style="stop-color:#C74CFF;stop-opacity:1" />
-      <stop offset="100%" style="stop-color:#FF4081;stop-opacity:1" />
+    <!-- Pure Apple Ceramic White Gradient -->
+    <linearGradient id="ceramicBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#F7F8FC"/>
+      <stop offset="100%" stop-color="#ECEFF6"/>
     </linearGradient>
+
+    <!-- Subtle top-to-bottom porcelain edge stroke for crisp legibility on light & dark Windows taskbars -->
+    <linearGradient id="tileBorder" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E4E8F2"/>
+      <stop offset="100%" stop-color="#CBD3E3"/>
+    </linearGradient>
+
+    <radialGradient id="causticRed" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FA233B" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FA233B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="causticViolet" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7B5CFF" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#7B5CFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="segI" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FF5A70"/>
+      <stop offset="50%" stop-color="#FA233B"/>
+      <stop offset="100%" stop-color="#D40E30"/>
+    </linearGradient>
+
+    <radialGradient id="dotRuby" cx="34%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#FF8A9B"/>
+      <stop offset="45%" stop-color="#FA233B"/>
+      <stop offset="100%" stop-color="#C20C2B"/>
+    </radialGradient>
+
+    <linearGradient id="mLeftStem" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#D91032"/>
+      <stop offset="55%" stop-color="#FA233B"/>
+      <stop offset="100%" stop-color="#FF4769"/>
+    </linearGradient>
+
+    <linearGradient id="mLeftDiag" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF5272"/>
+      <stop offset="52%" stop-color="#F2226E"/>
+      <stop offset="100%" stop-color="#C91D8A"/>
+    </linearGradient>
+
+    <linearGradient id="mRightDiag" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#B81F8E"/>
+      <stop offset="55%" stop-color="#8C3AE0"/>
+      <stop offset="100%" stop-color="#6B5BF0"/>
+    </linearGradient>
+
+    <linearGradient id="mRightStem" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7E5BFF"/>
+      <stop offset="52%" stop-color="#5B5CF0"/>
+      <stop offset="100%" stop-color="#3E6BF4"/>
+    </linearGradient>
+
+    <linearGradient id="glossLine" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.56"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <filter id="tileShadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#1A2033" flood-opacity="0.18"/>
+    </filter>
+
+    <filter id="cardDrop" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="24" stdDeviation="22" flood-color="#2A1638" flood-opacity="0.14"/>
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#FA233B" flood-opacity="0.12"/>
+    </filter>
+
+    <filter id="foldDepth" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="-6" dy="10" stdDeviation="12" flood-color="#300626" flood-opacity="0.26"/>
+    </filter>
+
+    <filter id="foldDepthRight" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="6" dy="10" stdDeviation="12" flood-color="#1A1048" flood-opacity="0.24"/>
+    </filter>
   </defs>
 
-  <!-- Rounded square background with gradient -->
-  <rect x="0" y="0" width="512" height="512" rx="110" ry="110" fill="url(#gradient)"/>
+  <!-- Rounded Squircle Porcelain Tile for Windows Desktop & Taskbar -->
+  <g filter="url(#tileShadow)">
+    <rect x="32" y="28" width="960" height="960" rx="220" ry="220" fill="url(#ceramicBg)" stroke="url(#tileBorder)" stroke-width="10"/>
+  </g>
 
-  <!-- White "IM" text -->
-  <text x="256" y="340" font-family="Arial, sans-serif" font-size="240" font-weight="bold" fill="white" text-anchor="middle">IM</text>
+  <!-- Centered IM-3 Sculptural Folded-Ribbon "iM" Monogram -->
+  <g transform="translate(512, 508) scale(1.02) translate(-512, -512)">
+    <ellipse cx="385" cy="762" rx="190" ry="38" fill="url(#causticRed)"/>
+    <ellipse cx="675" cy="762" rx="170" ry="36" fill="url(#causticViolet)"/>
+
+    <g filter="url(#cardDrop)">
+      <circle cx="272" cy="342" r="45" fill="url(#dotRuby)"/>
+      <ellipse cx="258" cy="326" rx="15" ry="10" transform="rotate(-28 258 326)" fill="#FFFFFF" opacity="0.62"/>
+
+      <rect x="230" y="428" width="84" height="288" rx="42" fill="url(#segI)"/>
+      <rect x="245" y="446" width="16" height="252" rx="8" fill="url(#glossLine)"/>
+
+      <rect x="382" y="308" width="84" height="408" rx="42" fill="url(#mLeftStem)"/>
+      <rect x="397" y="326" width="16" height="372" rx="8" fill="url(#glossLine)" opacity="0.72"/>
+
+      <path d="M 588 564 L 748 350" fill="none" stroke="url(#mRightDiag)" stroke-width="84" stroke-linecap="round"/>
+      <path d="M 596 554 L 742 358" fill="none" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="14" stroke-linecap="round"/>
+
+      <g filter="url(#foldDepthRight)">
+        <rect x="706" y="308" width="84" height="408" rx="42" fill="url(#mRightStem)"/>
+        <rect x="721" y="326" width="16" height="372" rx="8" fill="url(#glossLine)"/>
+      </g>
+
+      <g filter="url(#foldDepth)">
+        <path d="M 424 350 L 588 564" fill="none" stroke="url(#mLeftDiag)" stroke-width="84" stroke-linecap="round"/>
+        <path d="M 430 348 L 580 546" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="14" stroke-linecap="round"/>
+      </g>
+    </g>
+  </g>
 </svg>

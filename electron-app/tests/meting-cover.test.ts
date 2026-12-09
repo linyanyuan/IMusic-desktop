@@ -153,3 +153,29 @@ test('已有非空 coverUrl 时原样返回不覆盖；所有封面字段均为�
   })
   assert.equal('coverUrl' in noFields, false)
 })
+
+test('已有 http:// 或含 {size} 模板的 coverUrl 会归一化为 https:// 与 400 尺寸，并支持 meting-artist 前缀与 img1v1Url/avatar 回退', () => {
+  const upgradedHttp = MetingMusicProvider.withCoverUrl({
+    id: 'meting-artist:kugou:99',
+    coverUrl: 'http://singerimg.kugou.com/uploadpic/softhead/{size}/20200101.jpg',
+  })
+  assert.equal(
+    upgradedHttp.coverUrl,
+    'https://singerimg.kugou.com/uploadpic/softhead/400/20200101.jpg',
+  )
+
+  const fromArtistPicId = MetingMusicProvider.withCoverUrl({
+    id: 'meting-artist:tencent:88',
+    pic_id: '003AOAMID',
+  })
+  assert.equal(
+    fromArtistPicId.coverUrl,
+    'https://y.gtimg.cn/music/photo_new/T002R300x300M000003AOAMID.jpg',
+  )
+
+  const fromImg1v1 = MetingMusicProvider.withCoverUrl({
+    id: 'meting-artist:netease:126312',
+    img1v1Url: 'http://p1.music.126.net/hash/aoa.jpg',
+  })
+  assert.equal(fromImg1v1.coverUrl, 'https://p1.music.126.net/hash/aoa.jpg')
+})

@@ -224,3 +224,55 @@ test('mergeUnifiedAllResults：按 歌手 → 歌曲 → 歌单 顺序聚合，�
     ],
   )
 })
+
+test('mergeUnifiedAllResults：为缺封面歌手优先用 artistCovers 补齐，其次用同歌手歌曲封面兜底，并升级 http 与 {size}', () => {
+  const merged = mergeUnifiedAllResults('AOA', {
+    metadata: [
+      { id: 'meting-artist:kugou:1', title: 'AOA', artist: 'AOA', resultType: 'artist' },
+      { id: 'meting-artist:kugou:2', title: 'AOA Cream', artist: 'AOA Cream', resultType: 'artist' },
+      {
+        id: 'meting-artist:kugou:3',
+        title: 'A2A',
+        artist: 'A2A',
+        resultType: 'artist',
+        coverUrl: 'http://singerimg.kugou.com/softhead/{size}/a2a.jpg',
+      },
+    ],
+    neteaseCloud: [
+      {
+        id: 'gdstudio:netease:100',
+        title: 'Miniskirt',
+        artist: 'AOA',
+        resultType: 'song',
+        coverUrl: 'https://p2.music.126.net/song-aoa.jpg',
+      },
+      {
+        id: 'gdstudio:netease:101',
+        title: 'I am Jelly BABY',
+        artist: 'AOA Cream',
+        resultType: 'song',
+        coverUrl: 'https://p2.music.126.net/song-aoa-cream.jpg',
+      },
+    ],
+    artistCovers: [
+      {
+        id: 'netease-artist:126312',
+        title: 'AOA',
+        artist: 'AOA',
+        resultType: 'artist',
+        coverUrl: 'https://p1.music.126.net/artist-aoa-hd.jpg',
+      },
+    ],
+  })
+
+  const byId = new Map(merged.map((item) => [item['id'], item]))
+  // 1) AOA 优先采用网易云歌手高清头像（而非专辑封面）
+  assert.equal(byId.get('meting-artist:kugou:1')?.['coverUrl'], 'https://p1.music.126.net/artist-aoa-hd.jpg')
+  // 2) AOA Cream 不在 artistCovers 里，回退借用同歌手歌曲封面
+  assert.equal(byId.get('meting-artist:kugou:2')?.['coverUrl'], 'https://p2.music.126.net/song-aoa-cream.jpg')
+  // 3) 已有 http + {size} 头像自动归一化为 https + 400
+  assert.equal(
+    byId.get('meting-artist:kugou:3')?.['coverUrl'],
+    'https://singerimg.kugou.com/softhead/400/a2a.jpg',
+  )
+})

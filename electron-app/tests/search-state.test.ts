@@ -18,6 +18,7 @@ import {
   effectiveSearchScope,
   getSearchState,
   mapSearchError,
+  partitionSearchArtists,
   resetSearch,
   runSearch,
   setSearchTab,
@@ -91,6 +92,7 @@ test('默认初始 Tab 为 all，且支持在 all / song / playlist 之间切换
 
 test('effectiveSearchScope：全源聚合下按 Tab 自动映射 scope，指定具体音源时保持不变', () => {
   assert.equal(effectiveSearchScope('all', MusicSearchScope.All), MusicSearchScope.All)
+  assert.equal(effectiveSearchScope('artist', MusicSearchScope.All), MusicSearchScope.All)
   assert.equal(effectiveSearchScope('song', MusicSearchScope.All), MusicSearchScope.MetadataSongs)
   assert.equal(
     effectiveSearchScope('playlist', MusicSearchScope.All),
@@ -104,7 +106,7 @@ test('effectiveSearchScope：全源聚合下按 Tab 自动映射 scope，指定�
     MusicSearchScope.ChkszQqSongs,
     MusicSearchScope.ChkszKugouSongs,
   ]
-  const tabs: SearchTabId[] = ['all', 'song', 'playlist']
+  const tabs: SearchTabId[] = ['all', 'song', 'artist', 'playlist']
   for (const selected of specificScopes) {
     for (const tab of tabs) {
       assert.equal(
@@ -114,6 +116,58 @@ test('effectiveSearchScope：全源聚合下按 Tab 自动映射 scope，指定�
       )
     }
   }
+})
+
+test('partitionSearchArtists：精准/强前缀命中歌手置顶，搜歌名不误置顶', () => {
+  const mkArtist = (id: string, title: string): Song => ({
+    ...song(id, 'artist'),
+    title,
+    artist: title,
+  })
+
+  const aoa = mkArtist('a1', 'AOA')
+  const a2a = mkArtist('a2', 'A2A')
+  const jay = mkArtist('a3', '周杰伦')
+  const taylor = mkArtist('a4', 'Taylor Swift')
+
+  // 1) 忽略大小写与空白精准命中（即使不在首位也能挑出置顶）
+  const exact = partitionSearchArtists(' aoa ', [a2a, aoa])
+  assert.equal(exact.topArtist?.id, 'a1')
+  assert.deepEqual(
+    exact.otherArtists.map((a) => a.id),
+    ['a2'],
+  )
+
+  // 2) 强前缀命中（周杰 -> 周杰伦，Taylor -> Taylor Swift）
+  const prefixCn = partitionSearchArtists('周杰', [jay, a2a])
+  assert.equal(prefixCn.topArtist?.id, 'a3')
+  assert.deepEqual(
+    prefixCn.otherArtists.map((a) => a.id),
+    ['a2'],
+  )
+
+  const prefixEn = partitionSearchArtists('Taylor', [taylor])
+  assert.equal(prefixEn.topArtist?.id, 'a4')
+  assert.deepEqual(prefixEn.otherArtists, [])
+
+  // 3) 搜具体歌名（与歌手名无关，或「歌手 歌名」复合词）不得置顶歌手
+  const songQuery = partitionSearchArtists('夜曲', [jay, a2a])
+  assert.equal(songQuery.topArtist, null)
+  assert.deepEqual(
+    songQuery.otherArtists.map((a) => a.id),
+    ['a3', 'a2'],
+  )
+
+  const comboQuery = partitionSearchArtists('周杰伦 晴天', [jay])
+  assert.equal(comboQuery.topArtist, null)
+  assert.deepEqual(
+    comboQuery.otherArtists.map((a) => a.id),
+    ['a3'],
+  )
+
+  // 4) 空歌手列表与空查询边界
+  assert.deepEqual(partitionSearchArtists('AOA', []), { topArtist: null, otherArtists: [] })
+  assert.deepEqual(partitionSearchArtists('   ', [aoa]), { topArtist: null, otherArtists: [aoa] })
 })
 
 test('成功搜索：关键词 trim、结果/页码/加载态正确，订阅者被通知', async () => {

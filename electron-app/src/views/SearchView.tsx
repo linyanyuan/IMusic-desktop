@@ -1,7 +1,10 @@
 /**
  * 搜索视图 —— 空关键词显示最近搜索 + 36 分类（4 维度胶囊筛选）；
- * 有关键词显示结果 Tabs（全源聚合下为「全部 / 单曲 / 歌单」，指定单源下为「单曲 / 歌单」）。
- * 「音源范围」选择器内嵌在搜索框右侧（SearchScopeSelector 紧凑下拉），对应 MusicSearchScope。
+ * 有关键词显示结果 Tabs（全源聚合下为「全部 / 单曲 / 歌手 / 歌单」，指定单源下为「单曲 / 歌单」）。
+ * 「全部」页采用苹果风模块化卡片流 + 智能歌手置顶：
+ * - 精准命中歌手时顶部展示单条紧凑「最佳匹配」横卡（~68px），不抢首屏歌曲；
+ * - 搜具体歌名时歌曲直接居首，相关歌手以单行横向紧凑卡置于歌曲下方；
+ * - 卡片容器不使用 `backdrop-filter` / `transform`，确保内部 SongTable 的右键菜单与弹窗固定定位正确。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -27,6 +30,7 @@ import {
 import {
   CHKSZ_KEY_MISSING,
   effectiveSearchScope,
+  partitionSearchArtists,
   runSearch,
   resetSearch,
   setSearchTab,
@@ -47,6 +51,138 @@ const BROWSE_GROUP_TABS: readonly { key: BrowseGroupFilter; label: string }[] = 
   { key: 'all', label: '全部' },
   ...BROWSE_CATEGORY_GROUPS,
 ]
+
+/** 「全部」页各模块精选条数上限 */
+const ALL_FEATURED_SONGS = 6
+const ALL_FEATURED_ARTISTS = 3
+const ALL_FEATURED_PLAYLISTS = 6
+
+/** 统一无框色差结果卡片容器（浅色：雾灰画布上的纯白柔影浮卡；暗色：OLED 纯色差浮层；不加边框、backdrop-blur 与 transform） */
+function SearchSectionCard({
+  title,
+  count,
+  action,
+  footer,
+  children,
+}: {
+  title: string
+  count?: number
+  action?: ReactNode
+  footer?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <section className="rounded-2xl bg-surface shadow-[var(--shadow-surface)]">
+      <div className="flex items-center justify-between gap-3 px-5 pb-2.5 pt-4">
+        <div className="flex items-baseline gap-2">
+          <h2 className="text-[15.5px] font-semibold tracking-tight text-primary">{title}</h2>
+          {count != null && count > 0 && (
+            <span className="text-[12px] tabular-nums text-secondary">{count}</span>
+          )}
+        </div>
+        {action}
+      </div>
+      {children}
+      {footer}
+    </section>
+  )
+}
+
+/** 卡片底部通栏「查看全部」收口行（借鉴汽水音乐高扫视效率的底栏收口，贴合苹果风语义 token） */
+function SectionFooterLink({
+  label,
+  testId,
+  onClick,
+}: {
+  label: string
+  testId: string
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={onClick}
+      className="flex w-full items-center justify-between rounded-b-2xl border-t border-subtle/60 px-5 py-2.5 text-[12.5px] font-medium text-secondary transition-colors hover:bg-hover hover:text-primary"
+    >
+      <span>{label}</span>
+      <ChevronRight size={14} strokeWidth={2} />
+    </button>
+  )
+}
+
+/** 紧凑横向歌手卡（44px 圆头像 + 名称 + 右箭头，纵向占位较旧大圆卡缩减 65%+） */
+function CompactArtistRow({
+  artist,
+  onOpen,
+}: {
+  artist: Song
+  onOpen: () => void
+}) {
+  const name = artist.title || artist.artist
+  return (
+    <button
+      type="button"
+      data-testid="search-artist-card"
+      onClick={onOpen}
+      className="group flex items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors hover:bg-hover"
+    >
+      <Cover
+        src={songCover(artist)}
+        size={44}
+        radius="rounded-full"
+        iconSize={18}
+        seed={name}
+      />
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[13.5px] font-medium text-primary">{name}</div>
+        <div className="text-[11.5px] text-secondary">歌手</div>
+      </div>
+      <ChevronRight
+        size={14}
+        strokeWidth={1.85}
+        className="shrink-0 text-secondary/50 transition-colors group-hover:text-primary"
+      />
+    </button>
+  )
+}
+
+/** 顶部单条置顶歌手横卡（浅色纯白柔影浮卡 / 暗色纯色差浮层，无边框、无多余提示） */
+function TopArtistMatchCard({
+  artist,
+  onOpen,
+}: {
+  artist: Song
+  onOpen: () => void
+}) {
+  const name = artist.title || artist.artist
+  return (
+    <button
+      type="button"
+      data-testid="search-top-match"
+      onClick={onOpen}
+      className="group flex w-full items-center gap-3.5 rounded-2xl bg-surface px-4 py-3 text-left shadow-[var(--shadow-surface)] transition-colors hover:bg-card-hover"
+    >
+      <Cover
+        src={songCover(artist)}
+        size={48}
+        radius="rounded-full"
+        iconSize={20}
+        seed={name}
+      />
+      <div className="min-w-0 flex-1" data-testid="search-artist-card">
+        <div className="truncate text-[15px] font-semibold tracking-tight text-primary">
+          {name}
+        </div>
+        <div className="mt-0.5 text-[12px] text-secondary">歌手</div>
+      </div>
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-fill/80 px-3 py-1.5 text-[12px] font-medium text-secondary transition-colors group-hover:bg-hover group-hover:text-primary">
+        进入主页
+        <ChevronRight size={13} strokeWidth={2} />
+      </span>
+    </button>
+  )
+}
 
 /** 搜索结果歌单卡 —— 封面微放大 + 悬停右下角整单播放（与 CategoryPlaylistCard 结构一致，无嵌套 button） */
 function SearchPlaylistCard({ playlist }: { playlist: Song }) {
@@ -114,7 +250,8 @@ export function SearchView() {
   const inputRef = useRef<HTMLInputElement>(null)
 
   const isAllScope = search.scope === MusicSearchScope.All
-  const activeTab: SearchTabId = !isAllScope && search.tab === 'all' ? 'song' : search.tab
+  const activeTab: SearchTabId =
+    !isAllScope && (search.tab === 'all' || search.tab === 'artist') ? 'song' : search.tab
 
   // 实际请求按 effectiveSearchScope(targetTab, selectedScope) 下发，
   // 但传给 runSearch 的 scope 始终保持用户的 selectedScope（如 All），
@@ -190,16 +327,24 @@ export function SearchView() {
     if (plan == null) return // 重选当前范围：不重复请求
     if (plan.usesUnsubmittedInput) route.replaceSearchSeed(plan.query)
     const nextTab: SearchTabId =
-      next !== MusicSearchScope.All && search.tab === 'all' ? 'song' : search.tab
+      next !== MusicSearchScope.All && (search.tab === 'all' || search.tab === 'artist')
+        ? 'song'
+        : search.tab
     void executeSearch(plan.query, next, nextTab, 1, false)
   }
 
   const handleTabChange = (nextTab: SearchTabId) => {
     if (nextTab === activeTab) return
+    const prevEffective = effectiveSearchScope(activeTab, search.scope)
+    const nextEffective = effectiveSearchScope(nextTab, search.scope)
     setSearchTab(nextTab)
-    // 全源聚合模式下，不同 Tab 对应不同的有效聚合 scope，需按 effectiveSearchScope 切源；
-    // 指定具体单源时同一份结果内本地过滤即可，不重复发请求。
-    if (search.scope === MusicSearchScope.All && search.query.trim() !== '') {
+    // 全源聚合模式下，仅当目标 Tab 的有效 scope 与当前不同时才重发请求；
+    // 「全部」与「歌手」共用 MusicSearchScope.All 同一份聚合结果，直接本地秒切。
+    if (
+      search.scope === MusicSearchScope.All &&
+      search.query.trim() !== '' &&
+      prevEffective !== nextEffective
+    ) {
       void executeSearch(search.query, search.scope, nextTab, 1, false)
     }
   }
@@ -207,6 +352,10 @@ export function SearchView() {
   const artists = useMemo(
     () => search.results.filter((s) => s.resultType === 'artist'),
     [search.results],
+  )
+  const { topArtist, otherArtists } = useMemo(
+    () => partitionSearchArtists(search.query, artists),
+    [search.query, artists],
   )
   const playlists = useMemo(
     () => search.results.filter((s) => s.resultType === 'playlist'),
@@ -230,10 +379,20 @@ export function SearchView() {
     player.playSong(raw[index] ?? song.extra, raw)
   }
 
+  const showArtistTab = isAllScope && (artists.length > 0 || activeTab === 'artist')
+
   const tabs: ReadonlyArray<readonly [SearchTabId, string]> = isAllScope
     ? [
         ['all', '全部'],
-        ['song', activeTab === 'song' && !search.loading && songs.length > 0 ? `单曲 ${songs.length}` : '单曲'],
+        [
+          'song',
+          activeTab === 'song' && !search.loading && songs.length > 0
+            ? `单曲 ${songs.length}`
+            : '单曲',
+        ],
+        ...(showArtistTab
+          ? ([['artist', '歌手']] as ReadonlyArray<readonly [SearchTabId, string]>)
+          : []),
         [
           'playlist',
           activeTab === 'playlist' && !search.loading && playlists.length > 0
@@ -249,6 +408,7 @@ export function SearchView() {
   const canLoadMore =
     !search.loading &&
     activeTab !== 'all' &&
+    activeTab !== 'artist' &&
     ((activeTab === 'song' && songs.length > 0) ||
       (activeTab === 'playlist' && playlists.length > 0))
 
@@ -288,103 +448,104 @@ export function SearchView() {
         </div>
       )
     } else {
-      const featuredSongs = songs.slice(0, 8)
-      const featuredPlaylists = playlists.slice(0, 4)
+      const featuredSongs = songs.slice(0, ALL_FEATURED_SONGS)
+      const featuredOtherArtists = otherArtists.slice(0, ALL_FEATURED_ARTISTS)
+      const featuredPlaylists = playlists.slice(0, ALL_FEATURED_PLAYLISTS)
       resultsBody = (
-        <div className="space-y-8">
-          {artists.length > 0 && (
-            <section>
-              <div className="mb-3 flex items-baseline gap-2">
-                <h2 className="text-[16px] font-semibold text-primary">歌手</h2>
-                <span className="text-[12px] tabular-nums text-secondary">{artists.length}</span>
-              </div>
-              <div className="grid grid-cols-3 gap-4 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                {artists.map((artist, i) => {
-                  const name = artist.title || artist.artist
-                  return (
-                    <button
-                      key={`${artist.id}-${i}`}
-                      type="button"
-                      data-testid="search-artist-card"
-                      onClick={() => route.openArtist(artist.id)}
-                      className="group flex flex-col items-center rounded-2xl p-3 text-center transition-colors hover:bg-hover"
-                    >
-                      <Cover
-                        src={songCover(artist)}
-                        size={0}
-                        radius="rounded-full"
-                        className="!h-auto aspect-square w-full max-w-[120px] shadow-[0_4px_16px_rgba(0,0,0,0.06)]"
-                        seed={name}
-                      />
-                      <div className="mt-2.5 w-full truncate text-[13.5px] font-medium text-primary">
-                        {name}
-                      </div>
-                      <div className="text-[12px] text-secondary">歌手</div>
-                    </button>
-                  )
-                })}
-              </div>
-            </section>
+        <div className="space-y-4">
+          {/* 1. 最佳匹配：仅关键词精准/强前缀命中歌手时置顶为单条 68px 紧凑横卡 */}
+          {topArtist != null && (
+            <TopArtistMatchCard
+              artist={topArtist}
+              onOpen={() => route.openArtist(topArtist.id)}
+            />
           )}
 
+          {/* 2. 歌曲主卡片块：稳居首屏核心位 */}
           {songs.length > 0 && (
-            <section>
-              <div className="mb-3 flex items-center justify-between gap-3">
-                <div className="flex items-baseline gap-2">
-                  <h2 className="text-[16px] font-semibold text-primary">歌曲</h2>
-                  <span className="text-[12px] tabular-nums text-secondary">{songs.length}</span>
-                </div>
+            <SearchSectionCard
+              title="歌曲"
+              count={songs.length}
+              action={
                 <button
                   type="button"
                   onClick={() => playFrom(songs[0], 0)}
-                  className="flex items-center gap-1.5 rounded-full bg-accent/10 px-3.5 py-1.5 text-[12.5px] font-medium text-accent transition-colors hover:bg-accent/15"
+                  className="flex items-center gap-1.5 rounded-full bg-accent/10 px-3.5 py-1.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent/15"
                 >
-                  <Play size={13} strokeWidth={2} fill="currentColor" />
+                  <Play size={12} strokeWidth={2} fill="currentColor" />
                   播放全部
                 </button>
-              </div>
-              <SongTable songs={featuredSongs} showAlbum={false} onPlay={playFrom} />
-              {songs.length > 8 && (
-                <div className="mt-3 flex justify-center">
-                  <button
-                    type="button"
-                    data-testid="search-view-all-songs"
+              }
+              footer={
+                songs.length > ALL_FEATURED_SONGS ? (
+                  <SectionFooterLink
+                    testId="search-view-all-songs"
+                    label={`查看全部 ${songs.length} 首歌曲`}
                     onClick={() => handleTabChange('song')}
-                    className="flex items-center gap-1 rounded-full bg-fill px-4 py-1.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover"
-                  >
-                    查看全部歌曲
-                    <ChevronRight size={14} strokeWidth={2} />
-                  </button>
-                </div>
-              )}
-            </section>
+                  />
+                ) : undefined
+              }
+            >
+              <div className="px-2 pb-2">
+                <SongTable
+                  songs={featuredSongs}
+                  showAlbum={false}
+                  embedded
+                  onPlay={playFrom}
+                  selectionScopeKey={`search-all:${search.query}`}
+                />
+              </div>
+            </SearchSectionCard>
           )}
 
-          {playlists.length > 0 && (
-            <section>
-              <div className="mb-3 flex items-baseline gap-2">
-                <h2 className="text-[16px] font-semibold text-primary">歌单</h2>
-                <span className="text-[12px] tabular-nums text-secondary">{playlists.length}</span>
+          {/* 3. 相关歌手：单行横向紧凑卡（最多 3 个），更多收进独立「歌手」Tab */}
+          {otherArtists.length > 0 && (
+            <SearchSectionCard
+              title={topArtist != null ? '相关歌手' : '歌手'}
+              count={otherArtists.length}
+              footer={
+                otherArtists.length > ALL_FEATURED_ARTISTS ? (
+                  <SectionFooterLink
+                    testId="search-view-all-artists"
+                    label={`查看全部 ${artists.length} 位歌手`}
+                    onClick={() => handleTabChange('artist')}
+                  />
+                ) : undefined
+              }
+            >
+              <div className="grid grid-cols-1 gap-1.5 px-3 pb-3 sm:grid-cols-2 lg:grid-cols-3">
+                {featuredOtherArtists.map((artist, i) => (
+                  <CompactArtistRow
+                    key={`${artist.id}-${i}`}
+                    artist={artist}
+                    onOpen={() => route.openArtist(artist.id)}
+                  />
+                ))}
               </div>
-              <div className="grid grid-cols-3 gap-5 lg:grid-cols-4">
+            </SearchSectionCard>
+          )}
+
+          {/* 4. 歌单：保持桌面宽屏单行 5-6 列精致方封面网格 */}
+          {playlists.length > 0 && (
+            <SearchSectionCard
+              title="歌单"
+              count={playlists.length}
+              footer={
+                playlists.length > ALL_FEATURED_PLAYLISTS ? (
+                  <SectionFooterLink
+                    testId="search-view-all-playlists"
+                    label={`查看全部 ${playlists.length} 个歌单`}
+                    onClick={() => handleTabChange('playlist')}
+                  />
+                ) : undefined
+              }
+            >
+              <div className="grid grid-cols-3 gap-4 px-5 pb-4 pt-1 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
                 {featuredPlaylists.map((pl, i) => (
                   <SearchPlaylistCard key={`${pl.id}-${i}`} playlist={pl} />
                 ))}
               </div>
-              {playlists.length > 4 && (
-                <div className="mt-4 flex justify-center">
-                  <button
-                    type="button"
-                    data-testid="search-view-all-playlists"
-                    onClick={() => handleTabChange('playlist')}
-                    className="flex items-center gap-1 rounded-full bg-fill px-4 py-1.5 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover"
-                  >
-                    查看全部歌单
-                    <ChevronRight size={14} strokeWidth={2} />
-                  </button>
-                </div>
-              )}
-            </section>
+            </SearchSectionCard>
           )}
         </div>
       )
@@ -395,9 +556,29 @@ export function SearchView() {
         songs={songs}
         showAlbum={false}
         onPlay={playFrom}
+        selectionScopeKey={`search-song:${search.query}:${search.scope}`}
         emptyText="没有找到匹配的歌曲"
       />
     )
+  } else if (activeTab === 'artist') {
+    resultsBody =
+      artists.length === 0 ? (
+        <div className="py-16 text-center text-[13px] text-secondary">
+          没有找到匹配的歌手
+        </div>
+      ) : (
+        <div className="rounded-2xl bg-surface p-3 shadow-[var(--shadow-surface)]">
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+            {artists.map((artist, i) => (
+              <CompactArtistRow
+                key={`${artist.id}-${i}`}
+                artist={artist}
+                onOpen={() => route.openArtist(artist.id)}
+              />
+            ))}
+          </div>
+        </div>
+      )
   } else if (playlists.length === 0) {
     resultsBody = (
       <div className="py-16 text-center text-[13px] text-secondary">
@@ -406,7 +587,7 @@ export function SearchView() {
     )
   } else {
     resultsBody = (
-      <div className="grid grid-cols-3 gap-5 lg:grid-cols-4">
+      <div className="grid grid-cols-3 gap-4 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
         {playlists.map((pl, i) => (
           <SearchPlaylistCard key={`${pl.id}-${i}`} playlist={pl} />
         ))}
@@ -414,8 +595,10 @@ export function SearchView() {
     )
   }
 
+  const hasQuery = search.query.trim() !== ''
+
   return (
-    <div className="space-y-7">
+    <div className={hasQuery ? 'space-y-5' : 'space-y-7'}>
       <h1 className="text-3xl font-bold tracking-tight text-primary">搜索</h1>
 
       {/* 搜索框：音源范围选择器内嵌右侧。flex 布局让图标/输入框/清空按钮/选择器

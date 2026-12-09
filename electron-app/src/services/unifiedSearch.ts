@@ -24,6 +24,8 @@ export interface UnifiedSongBuckets {
 
 export interface UnifiedAllBuckets extends UnifiedSongBuckets {
   extraPlaylists?: readonly RawSong[]
+  /** 仅用于给无头像的歌手条目按归一化名称补齐高清头像（不作为独立可点歌手注入） */
+  artistCovers?: readonly RawSong[]
 }
 
 interface CandidateEntry {
@@ -51,7 +53,7 @@ function isPlaylistEntry(item: RawSong): boolean {
 }
 
 function usableCoverUrl(item: RawSong): string {
-  const raw = item['coverUrl']?.toString().trim() ?? ''
+  const raw = (item['coverUrl']?.toString().trim() ?? '').replace(/\{size\}/gi, '400')
   if (raw === '') return ''
   if (raw.startsWith('http://')) return `https://${raw.slice('http://'.length)}`
   if (raw.startsWith('https://')) return raw
@@ -313,11 +315,38 @@ export function mergeUnifiedSearchSongs(
   return scored.map(({ entry }) => entry.item)
 }
 
-/** 合并「全部」范围：歌手 → 三源聚合歌曲 → 歌单（去重）。 */
+/** 合并「全部」范围：歌手 → 三源聚合歌曲 → 歌单（去重，并为缺封面歌手补齐头像）。 */
 export function mergeUnifiedAllResults(
   query: string,
   buckets: UnifiedAllBuckets,
 ): RawSong[] {
+  const songs = mergeUnifiedSearchSongs(query, buckets)
+
+  // 构建歌手头像查表：优先网易云公开歌手高清头像，其次用本次搜索到的同歌手歌曲封面兜底
+  const artistCoverByNorm = new Map<string, string>()
+  for (const donor of buckets.artistCovers ?? []) {
+    const cover = usableCoverUrl(donor)
+    if (cover === '') continue
+    const norm = normalizeSearchDedupeText(
+      donor['title']?.toString() || donor['artist']?.toString() || '',
+    )
+    if (norm !== '' && !artistCoverByNorm.has(norm)) {
+      artistCoverByNorm.set(norm, cover)
+    }
+  }
+  const songCoverByArtistNorm = new Map<string, string>()
+  for (const song of songs) {
+    const cover = usableCoverUrl(song)
+    if (cover === '') continue
+    const rawArtist = song['artist']?.toString() ?? ''
+    for (const part of rawArtist.split(/[/、,&，]+/)) {
+      const norm = normalizeSearchDedupeText(part)
+      if (norm !== '' && !songCoverByArtistNorm.has(norm)) {
+        songCoverByArtistNorm.set(norm, cover)
+      }
+    }
+  }
+
   const artists: RawSong[] = []
   const seenArtistIds = new Set<string>()
   const seenArtistNames = new Set<string>()
@@ -329,10 +358,20 @@ export function mergeUnifiedAllResults(
     if (normName !== '' && seenArtistNames.has(normName)) continue
     seenArtistIds.add(id)
     if (normName !== '') seenArtistNames.add(normName)
-    artists.push(item)
-  }
 
-  const songs = mergeUnifiedSearchSongs(query, buckets)
+    const ownCover = usableCoverUrl(item)
+    const resolvedCover =
+      ownCover !== ''
+        ? ownCover
+        : (normName !== ''
+            ? (artistCoverByNorm.get(normName) ?? songCoverByArtistNorm.get(normName) ?? '')
+            : '')
+    artists.push(
+      resolvedCover !== '' && resolvedCover !== item['coverUrl']
+        ? { ...item, coverUrl: resolvedCover }
+        : item,
+    )
+  }
 
   const playlists: RawSong[] = []
   const seenPlaylistIds = new Set<string>()

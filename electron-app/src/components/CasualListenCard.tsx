@@ -1,8 +1,8 @@
 /**
- * 首页「随便听听」苹果风漫游卡片 —— 支持三种自适应形态：
- * - `full`：未播放时首屏横铺，3 封面层叠 + 口味说明 + 一键开听 + 7 氛围频道胶囊
- * - `compact`：播放普通歌单/单曲时与「继续播放」并排的 Bento 右卡
- * - `active`：处于随便听听漫游中，与「继续播放」合二为一（封面 + 实时歌词 + 收藏/播停/切歌/沉浸歌词 + 换台胶囊 + 2px 进度条）
+ * 首页「随便听听」苹果风漫游单卡 —— 支持三种自适应形态：
+ * - `full`：未播放时首屏横铺，3 封面层叠 + 口味说明 + 主强调色「立即开听」+ 7 氛围频道胶囊
+ * - `standby`：正在播放其他歌曲时的轻量待机态，去掉实心红播放钮与伪激活高亮，改为中性「切换漫游」胶囊与中性频道条，不与底栏播控抢焦点
+ * - `active`：处于随便听听漫游中，原地展开为漫游播放态（封面 + 实时歌词 + 收藏/播停/切歌/沉浸歌词 + 换台胶囊 + 2px 进度条）
  *
  * 约束遵守：
  * - 全量走 `styles/tokens.css` 语义 token，不写 hex；
@@ -40,7 +40,7 @@ import {
 import type { Song } from '../services/models'
 
 export interface CasualListenCardProps {
-  variant: 'full' | 'compact' | 'active'
+  variant: 'full' | 'standby' | 'active'
   selectedGenres: readonly string[]
   seedRecommended: readonly RawSong[]
   currentSong?: Song | null
@@ -142,12 +142,13 @@ function StackedCovers({
 function ChannelPills({
   selectedId,
   starting,
-  compact,
+  highlightSelected = true,
   onSelect,
 }: {
   selectedId: CasualChannelId
   starting: boolean
-  compact?: boolean
+  /** 待机态（播其他歌时）不高亮默认频道，避免伪激活感 */
+  highlightSelected?: boolean
   onSelect: (id: CasualChannelId) => void
 }) {
   return (
@@ -158,21 +159,22 @@ function ChannelPills({
     >
       {CASUAL_CHANNELS.map((ch) => {
         const isSelected = ch.id === selectedId
+        const isHighlighted = highlightSelected && isSelected
         const isLoadingThis = starting && isSelected
         return (
           <button
             key={ch.id}
             type="button"
             data-testid={`casual-channel-${ch.id}`}
-            aria-pressed={isSelected}
+            aria-pressed={isHighlighted}
             disabled={isLoadingThis}
             onClick={() => onSelect(ch.id)}
-            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full transition-colors ${
-              compact ? 'px-2.5 py-1 text-[11.5px]' : 'px-3 py-1 text-[12px]'
-            } ${
-              isSelected
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 text-[12px] transition-colors ${
+              isHighlighted
                 ? 'bg-accent/12 font-medium text-accent ring-1 ring-inset ring-accent/25'
-                : 'bg-fill/85 text-secondary hover:bg-hover hover:text-primary'
+                : isLoadingThis
+                  ? 'bg-hover font-medium text-primary'
+                  : 'bg-fill/85 text-secondary hover:bg-hover hover:text-primary'
             } disabled:opacity-70`}
           >
             {isLoadingThis && <Loader2 size={11} strokeWidth={2.2} className="animate-spin" />}
@@ -349,31 +351,27 @@ export function CasualListenCard({
     )
   }
 
-  // ---- 状态 2：正在播放普通歌（宽屏 Bento 右栏紧凑态） ----
-  if (variant === 'compact') {
+  // ---- 状态 2：正在播放其他歌曲（轻量待机单卡：无红底三角形播放键、无伪激活高亮） ----
+  if (variant === 'standby') {
     return (
       <div
         data-testid="casual-listen-card"
-        data-casual-state="compact"
-        className="relative flex h-full flex-col justify-between overflow-hidden rounded-2xl border border-subtle/75 bg-card/75 px-4 py-3 backdrop-blur-xl"
+        data-casual-state="standby"
+        className="relative flex flex-col justify-between overflow-hidden rounded-2xl border border-subtle/75 bg-card/75 px-5 py-3.5 backdrop-blur-xl"
       >
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 bg-gradient-to-r from-accent/[0.045] via-transparent to-transparent"
-        />
-
-        <div className="relative z-10 flex items-center gap-3.5">
+        <div className="relative z-10 flex items-center gap-4">
           <StackedCovers covers={casual.previewCovers} size={44} />
 
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-accent">
-                <Radio size={11} strokeWidth={2.2} />
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-secondary">
+                <Radio size={11} strokeWidth={2.1} />
                 随便听听
               </span>
               {casual.channelId === 'taste' && onOpenTasteModal != null && (
                 <button
                   type="button"
+                  data-testid="casual-adjust-taste"
                   onClick={onOpenTasteModal}
                   className="text-[11px] font-medium text-secondary transition-colors hover:text-accent"
                 >
@@ -381,35 +379,38 @@ export function CasualListenCard({
                 </button>
               )}
             </div>
-            <div className="mt-0.5 truncate text-[14.5px] font-semibold tracking-tight text-primary">
-              {activeChannel.label}
-            </div>
-            <div title={subtitle} className="truncate text-[12px] text-secondary">
-              {subtitle}
+            <div className="mt-0.5 flex min-w-0 items-baseline gap-2">
+              <span className="shrink-0 text-[15px] font-semibold tracking-tight text-primary">
+                {activeChannel.label}
+              </span>
+              <span title={subtitle} className="min-w-0 truncate text-[12px] text-secondary">
+                · {subtitle}
+              </span>
             </div>
           </div>
 
           <button
             type="button"
             data-testid="casual-play-btn"
-            aria-label={`开始随便听听 · ${activeChannel.label}`}
+            aria-label={`切换到随便听听 · ${activeChannel.label}`}
             disabled={casual.starting}
             onClick={() => startChannel(casual.channelId)}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-white shadow-[0_4px_14px_color-mix(in_srgb,var(--color-accent)_30%,transparent)] transition-transform hover:scale-105 active:scale-95 disabled:opacity-60"
+            className="flex shrink-0 items-center gap-1.5 rounded-full bg-fill/90 px-3.5 py-2 text-[12.5px] font-medium text-primary transition-colors hover:bg-hover active:scale-95 disabled:opacity-60"
           >
             {casual.starting ? (
-              <Loader2 size={15} strokeWidth={2.2} className="animate-spin" />
+              <Loader2 size={14} strokeWidth={2.2} className="animate-spin text-accent" />
             ) : (
-              <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1.5px]" />
+              <Radio size={14} strokeWidth={2} className="text-secondary" />
             )}
+            <span>{casual.starting ? '切换中…' : '切换漫游'}</span>
           </button>
         </div>
 
-        <div className="relative z-10 mt-2.5">
+        <div className="relative z-10 mt-3">
           <ChannelPills
             selectedId={casual.channelId}
             starting={casual.starting}
-            compact
+            highlightSelected={false}
             onSelect={startChannel}
           />
         </div>

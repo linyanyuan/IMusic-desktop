@@ -1,23 +1,19 @@
 /**
- * 首页 —— 继续播放 / 精选推荐 / 热门歌单 / 推荐歌曲 / 最近播放。
+ * 首页 —— 随便听听（三态单卡）/ 今日精选 / 推荐歌曲 / 热门歌单 / 最近播放 / 我喜欢的音乐。
  *
- * 与 Flutter `desktop_home_screen.dart` 对齐的三块主体：
- *   继续播放（_ContinuePlayingCard）+ 热门歌单（_HotPlaylistsGrid）+ 推荐歌曲（_RecommendedSongsTable）。
- * 另外补上真实「最近播放」（此前这块错误地展示推荐结果，等于没有历史）。
+ * 首页顶部统一由 CasualListenCard 承担单卡三态自适应（未播主卡 / 播其他歌轻量待机 / 漫游激活态），
+ * 普通曲目的全局播控与歌词入口由底部常驻 PlayerBar 唯一承担，避免双卡双播放键冲突。
  *
  * 热门歌单是远端合集：点进去由 PlaylistDetailView 按 id 取（可看可播）；
  * 取数与「换一批」轮换由 useHotPlaylists 负责（分类 × 翻页窗口，跨批去重）。
- * 「继续播放」卡里的歌词行单独订阅播放进度（usePlayerTime），避免整页每 250ms 重渲染。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Play,
-  Pause,
   Heart,
   Loader2,
   ListMusic,
-  ChevronRight,
   RefreshCw,
   Sparkles,
 } from 'lucide-react'
@@ -28,7 +24,7 @@ import { PlayingIndicator } from '../components/PlayingIndicator'
 import { SongContextMenu } from '../components/SongContextMenu'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { SongInfoModal } from '../components/SongInfoModal'
-import { usePlayer, usePlayerTime } from '../contexts/PlayerContext'
+import { usePlayer } from '../contexts/PlayerContext'
 import { useAuth, useLibrary, useTastePreferences } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
 import { showNotice } from '../state/notice'
@@ -39,7 +35,6 @@ import { shouldOfferTasteOnboarding } from '../services/tastePreferences'
 import { getServices } from '../services/runtime'
 import { toSongs, formatTime, durationSeconds, songCover } from '../state/songUtils'
 import { formatGreeting, formatPlayCount, formatTodayLabel } from '../state/format'
-import { activeLyricIndex, parseLyrics, plainLyricLines } from '../state/lyrics'
 import { dailyFeatured } from '../state/featured'
 import { selectHotPlaylists } from '../state/hotRotation'
 import { useHotPlaylists } from '../state/useHotPlaylists'
@@ -76,93 +71,6 @@ function SectionTitle({
         {aside}
       </div>
       {action}
-    </div>
-  )
-}
-
-/** 当前歌词行 —— 单独订阅进度，重渲染只发生在这一个节点 */
-function LyricPeek({ lyrics }: { lyrics: string }) {
-  const time = usePlayerTime()
-  const lines = useMemo(() => parseLyrics(lyrics), [lyrics])
-  const text = useMemo(() => {
-    if (lines.length === 0) return plainLyricLines(lyrics)[0] ?? ''
-    const active = activeLyricIndex(lines, time.currentTime)
-    return active >= 0 ? lines[active].text : (lines[0]?.text ?? '')
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lines, lyrics, time.currentTime])
-
-  if (text === '') return null
-  return (
-    <div data-home-lyric className="mt-0.5 truncate text-[12px] leading-snug text-secondary">
-      {text}
-    </div>
-  )
-}
-
-/** 继续播放卡底部极细进度条 —— 单独订阅进度，避免 HomeView 主体被 4Hz 重渲染 */
-function ContinueProgressBar() {
-  const time = usePlayerTime()
-  const ratio =
-    time.duration > 0 ? Math.min(1, Math.max(0, time.currentTime / time.duration)) : 0
-  return (
-    <div
-      aria-hidden="true"
-      className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-fill/60"
-    >
-      <div
-        className="h-full bg-accent transition-[width] duration-200 ease-linear"
-        style={{ width: `${(ratio * 100).toFixed(2)}%` }}
-      />
-    </div>
-  )
-}
-
-/** 轻盈正在播放条（对应 Dart _ContinuePlayingCard，高度收敛至 ~80px，带单行歌词与 2px 细进度条） */
-function ContinuePlayingCard({ song }: { song: Song }) {
-  const player = usePlayer()
-  const route = useRoute()
-
-  return (
-    <div className="relative flex h-full items-center gap-4 overflow-hidden rounded-2xl border border-subtle/75 bg-card/75 px-4 py-3 backdrop-blur-xl">
-      <Cover src={songCover(song)} size={56} radius="rounded-xl" iconSize={20} seed={song.title} />
-      <div className="min-w-0 flex-1">
-        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-accent">
-          {player.isPlaying ? '正在播放' : '继续播放'}
-        </div>
-        <div className="mt-0.5 flex min-w-0 items-baseline gap-1.5">
-          <span className="truncate text-[15px] font-semibold text-primary">{song.title}</span>
-          {song.artist !== '' && (
-            <span className="min-w-0 shrink truncate text-[12.5px] text-secondary">
-              · {song.artist}
-            </span>
-          )}
-        </div>
-        <LyricPeek lyrics={player.lyrics} />
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        <button
-          type="button"
-          aria-label={player.isPlaying ? '暂停' : '继续播放'}
-          onClick={() => player.togglePlay()}
-          className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-white shadow-[0_4px_14px_color-mix(in_srgb,var(--color-accent)_30%,transparent)] transition-transform hover:scale-105 active:scale-95"
-        >
-          {player.isPlaying ? (
-            <Pause size={15} strokeWidth={2} fill="currentColor" />
-          ) : (
-            <Play size={15} strokeWidth={2} fill="currentColor" className="ml-[1.5px]" />
-          )}
-        </button>
-        <button
-          type="button"
-          aria-label="打开歌词"
-          onClick={() => route.go(DeskRoute.Focus)}
-          className="flex items-center gap-1 rounded-full bg-fill/90 px-3.5 py-1.5 text-[12px] font-medium text-primary transition-colors hover:bg-hover"
-        >
-          沉浸歌词
-          <ChevronRight size={13} strokeWidth={2} />
-        </button>
-      </div>
-      <ContinueProgressBar />
     </div>
   )
 }
@@ -680,33 +588,14 @@ export function HomeView() {
         />
       )}
 
-      {/* 首屏「随便听听」三态自适应：未播单卡横铺 / 播普通歌 Bento 双栏并排 / 漫游中与继续播放合二为一 */}
-      {isCasualActive ? (
-        <CasualListenCard
-          variant="active"
-          selectedGenres={selectedGenres}
-          seedRecommended={seedRecommended}
-          currentSong={current}
-          onOpenTasteModal={() => setTasteModalOpen(true)}
-        />
-      ) : current != null ? (
-        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[1.15fr_1fr]">
-          <ContinuePlayingCard song={current} />
-          <CasualListenCard
-            variant="compact"
-            selectedGenres={selectedGenres}
-            seedRecommended={seedRecommended}
-            onOpenTasteModal={() => setTasteModalOpen(true)}
-          />
-        </div>
-      ) : (
-        <CasualListenCard
-          variant="full"
-          selectedGenres={selectedGenres}
-          seedRecommended={seedRecommended}
-          onOpenTasteModal={() => setTasteModalOpen(true)}
-        />
-      )}
+      {/* 首屏「随便听听」单卡三态自适应：未播主卡 / 播其他歌轻量待机 / 漫游激活态 */}
+      <CasualListenCard
+        variant={isCasualActive ? 'active' : current != null ? 'standby' : 'full'}
+        selectedGenres={selectedGenres}
+        seedRecommended={seedRecommended}
+        currentSong={isCasualActive ? current : null}
+        onOpenTasteModal={() => setTasteModalOpen(true)}
+      />
 
       {/* 今日精选 —— 6 列方封面轮播（与热门歌单、最近播放同规格） */}
       {featured.length > 0 && (
