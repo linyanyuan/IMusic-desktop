@@ -293,3 +293,47 @@ test('分类歌单列表：空结果不缓存（上游限流回 200+空列表时
   await client.getCategoryPlaylists('民谣', { limit: 10 })
   assert.equal(calls.length, 2, '非空结果仍要命中缓存（TTL 内不再发请求）')
 })
+
+test('getNewSongs 与 getHighQualityPlaylists 传入 NaN / 非正数 limit 时回退安全默认值', async () => {
+  const { impl, calls } = mockFetch([
+    {
+      test: (url) => url.includes('/api/v1/discovery/new/songs'),
+      body: { code: 200, data: [track(101, '新歌一')] },
+    },
+    {
+      test: (url) => url.includes('/api/playlist/highquality/list'),
+      body: {
+        code: 200,
+        more: false,
+        playlists: [
+          {
+            id: 505,
+            name: '精品一',
+            coverImgUrl: 'http://p1.music.126.net/hq.jpg',
+            trackCount: 20,
+            creator: { nickname: '官方' },
+            updateTime: 1700000000000,
+          },
+        ],
+      },
+    },
+  ])
+  const client = new NeteasePublicClient({ fetchImpl: impl, timeoutMs: 2000 })
+
+  const newSongs = await client.getNewSongs(0, Number.NaN)
+  assert.equal(newSongs.length, 1)
+  assert.ok(calls[0]?.includes('limit=30'), `期望回退 limit=30，实际: ${calls[0]}`)
+  assert.equal(calls[0]?.includes('NaN'), false)
+
+  const hq = await client.getHighQualityPlaylists({ cat: '流行', limit: Number.NaN })
+  assert.equal(hq.playlists.length, 1)
+  assert.equal(hq.lasttime, 1700000000000)
+  assert.ok(calls[1]?.includes('limit=12'), `期望回退 limit=12，实际: ${calls[1]}`)
+  assert.equal(calls[1]?.includes('NaN'), false)
+
+  // 非正数（0 / 负数）也回退默认正整数，不透传 0 或负数
+  await client.getNewSongs(7, 0)
+  assert.ok(calls[2]?.includes('limit=30'), `期望 0 回退 limit=30，实际: ${calls[2]}`)
+  await client.getHighQualityPlaylists({ cat: '民谣', limit: -5 })
+  assert.ok(calls[3]?.includes('limit=12'), `期望 -5 回退 limit=12，实际: ${calls[3]}`)
+})

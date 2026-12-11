@@ -76,11 +76,21 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 .lyrics-no-drag {
   -webkit-app-region: no-drag;
 }
-/* 换行过渡（对应 Flutter AnimatedSwitcher 160ms） */
+/* 换行过渡（平滑上浮淡入，尊重减弱动态效果偏好） */
 @keyframes lyrics-line-in {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(6px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes lyrics-sub-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
   }
   to {
     opacity: 1;
@@ -88,7 +98,16 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   }
 }
 .lyrics-line-swap {
-  animation: lyrics-line-in 160ms ease-out;
+  animation: lyrics-line-in 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lyrics-sub-swap {
+  animation: lyrics-sub-in 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .lyrics-line-swap,
+  .lyrics-sub-swap {
+    animation: none !important;
+  }
 }
 
 /* ---- 黑胶唱片旋转动画 ---- */
@@ -121,4 +140,31 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 .lyric-fade-mask-sm {
   mask-image: linear-gradient(to bottom, transparent 0%, #000 6%, #000 92%, transparent 100%);
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 6%, #000 92%, transparent 100%);
+}
+
+/* ---- 更新下载不确定进度条流动动效（仅作用于叶级进度条，走合成层 transform 避免每帧触发布局） ---- */
+@keyframes update-indeterminate-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(265%);
+  }
+}
+.update-progress-indeterminate {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 38%;
+  will-change: transform;
+  animation: update-indeterminate-slide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-progress-indeterminate {
+    animation: none;
+    transform: none;
+    width: 100%;
+    opacity: 0.45;
+  }
 }

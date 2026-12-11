@@ -186,6 +186,10 @@ interface Setup {
   likedSongs?: Song[]
   /** 远端歌单（music.getPlaylist 的返回），不给则该歌单取不到 */
   remote?: Record<string, unknown>
+  /** window.confirm 返回值，默认 false */
+  confirmDelete?: boolean
+  /** 若提供，则 deletePlaylist 以该错误 reject */
+  deleteError?: Error
 }
 
 interface Mounted {
@@ -196,6 +200,8 @@ interface Mounted {
   removeCalls: Array<{ playlistId: string; ids: string[] }>
   deleteCalls: string[]
   collectCalls: unknown[]
+  notices: string[]
+  navigations: string[]
 }
 
 function mount(setup: Setup): Mounted {
@@ -203,6 +209,8 @@ function mount(setup: Setup): Mounted {
   const removeCalls: Mounted['removeCalls'] = []
   const deleteCalls: string[] = []
   const collectCalls: unknown[] = []
+  const notices: string[] = []
+  const navigations: string[] = []
 
   const player = {
     currentSong: null,
@@ -221,7 +229,7 @@ function mount(setup: Setup): Mounted {
     },
     deletePlaylist: (playlistId: string) => {
       deleteCalls.push(playlistId)
-      return Promise.resolve()
+      return setup.deleteError != null ? Promise.reject(setup.deleteError) : Promise.resolve()
     },
     collectPlaylist: (payload: unknown) => {
       collectCalls.push(payload)
@@ -253,8 +261,11 @@ function mount(setup: Setup): Mounted {
         return { useLibrary: () => library }
       case '../state/route':
         return {
-          useRoute: () => ({ playlistId: setup.playlistId }),
-          DeskRoute: { Library: 'library' },
+          useRoute: () => ({
+            playlistId: setup.playlistId,
+            go: (target: string) => navigations.push(target),
+          }),
+          DeskRoute: { Playlists: 'playlists' },
         }
       case '../services/runtime':
         return {
@@ -267,11 +278,16 @@ function mount(setup: Setup): Mounted {
             },
           }),
         }
+      case '../services/hotCharts':
+        return {
+          isToplistCollectionId: (id: string) =>
+            id.startsWith('hot-chart:') || id.startsWith('qq-toplist:'),
+        }
       // 真实模块：歌曲归一化 / 时长 / 封面兜底都走生产实现
       case '../state/songUtils':
         return songUtils
       case '../state/notice':
-        return { showNotice: () => {} }
+        return { showNotice: (message: string) => notices.push(message) }
       default:
         assert.fail(`PlaylistDetailView 新增了测试未桩接的 import「${specifier}」，请同步更新本测试`)
     }
@@ -283,7 +299,7 @@ function mount(setup: Setup): Mounted {
     module: { exports: exportsObject },
     exports: exportsObject,
     require: requireStub,
-    window: { alert: () => {}, confirm: () => false },
+    window: { alert: () => {}, confirm: () => setup.confirmDelete === true },
   })
 
   const View = exportsObject['PlaylistDetailView']
@@ -305,6 +321,8 @@ function mount(setup: Setup): Mounted {
     removeCalls,
     deleteCalls,
     collectCalls,
+    notices,
+    navigations,
   }
 }
 
@@ -442,4 +460,68 @@ test('我喜欢的音乐（favorites）：添加可用、移除不可用、无�
   assert.equal(modal.props['open'], true)
   assert.equal(modal.props['song']['id'], 's2')
   assert.deepEqual(mounted.removeCalls, [])
+})
+
+test('删除歌单：失败时通过 showNotice 提示错误且不跳转；成功时跳转全部歌单', async () => {
+  const failed = mount({
+    playlistId: 'p-fail',
+    userPlaylists: [{ id: 'p-fail', name: '待删歌单', songs: RAW_SONGS }],
+    confirmDelete: true,
+    deleteError: new Error('网络超时'),
+  })
+  const failTree = failed.render()
+  const failBtn = collectElements(failTree).find(
+    (element) => element.props['aria-label'] === '删除歌单',
+  )
+  assert.ok(failBtn != null)
+  failBtn.props['onClick']()
+  await failed.flush()
+  assert.deepEqual(failed.deleteCalls, ['p-fail'])
+  assert.deepEqual(failed.navigations, [])
+  assert.equal(failed.notices.length, 1)
+  assert.match(failed.notices[0], /删除歌单失败.*网络超时/)
+
+  const succeeded = mount({
+    playlistId: 'p-ok',
+    userPlaylists: [{ id: 'p-ok', name: '成功删除歌单', songs: RAW_SONGS }],
+    confirmDelete: true,
+  })
+  const okTree = succeeded.render()
+  const okBtn = collectElements(okTree).find(
+    (element) => element.props['aria-label'] === '删除歌单',
+  )
+  assert.ok(okBtn != null)
+  okBtn.props['onClick']()
+  await succeeded.flush()
+  assert.deepEqual(succeeded.deleteCalls, ['p-ok'])
+  assert.deepEqual(succeeded.navigations, ['playlists'])
+  assert.deepEqual(succeeded.notices, [])
+})
+
+test('highlightTopRank 仅依赖 isToplistCollectionId，不再用标题正则误判普通网易云歌单', async () => {
+  const normalNetease = mount({
+    playlistId: 'netease-playlist:123456',
+    remote: {
+      title: '我的私藏排行榜',
+      source: 'netease',
+      sourceLabel: '网易云',
+      songs: RAW_SONGS,
+    },
+  })
+  normalNetease.render()
+  await normalNetease.flush()
+  assert.equal(tableOf(normalNetease.render()).props['highlightTopRank'], false)
+
+  const officialChart = mount({
+    playlistId: 'hot-chart:hot',
+    remote: {
+      title: '热歌榜',
+      source: 'hot-chart',
+      sourceLabel: '双源聚合榜',
+      songs: RAW_SONGS,
+    },
+  })
+  officialChart.render()
+  await officialChart.flush()
+  assert.equal(tableOf(officialChart.render()).props['highlightTopRank'], true)
 })

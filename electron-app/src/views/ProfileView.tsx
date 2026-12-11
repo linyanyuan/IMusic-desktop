@@ -4,11 +4,12 @@
  * + 创建的歌单 / 收藏的歌单。未登录时给出登录入口（账号表单在设置页）。
  */
 
-import { Heart, ListMusic, Clock, ChevronRight, LogOut, UserCircle2 } from 'lucide-react'
+import { Heart, ListMusic, Clock, ChevronRight, LogOut, UserCircle2, CloudDownload, Users } from 'lucide-react'
 import { UserAvatar } from '../components/UserAvatar'
 import { Cover } from '../components/Cover'
-import { useAuth, useLibrary } from '../state/hooks'
+import { useAuth, useFollowedArtists, useLibrary } from '../state/hooks'
 import { DeskRoute, useRoute } from '../state/route'
+import { openImportPlaylistModal } from '../state/playlistImportModal'
 
 function Metric({ value, label }: { value: number; label: string }) {
   return (
@@ -57,9 +58,11 @@ function PlaylistCard({
 export function ProfileView() {
   const auth = useAuth()
   const library = useLibrary()
+  const followedArtists = useFollowedArtists()
   const route = useRoute()
 
   const user = auth.user
+  const followedCount = followedArtists.count()
   const playlists = library.userPlaylists
   const created = playlists.filter((pl) => pl['isCollected'] !== true)
   const collected = playlists.filter((pl) => pl['isCollected'] === true)
@@ -103,6 +106,7 @@ export function ProfileView() {
             </p>
             <div className="mt-4 flex gap-3">
               <Metric value={library.likedSongs.length} label="喜欢" />
+              <Metric value={followedCount} label="关注歌手" />
               <Metric value={created.length} label="创建歌单" />
               <Metric value={collected.length} label="收藏歌单" />
             </div>
@@ -121,7 +125,7 @@ export function ProfileView() {
       {/* 音乐库 */}
       <section>
         <h2 className="mb-3 text-[16px] font-semibold tracking-tight text-primary">音乐库</h2>
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-3 gap-4">
           <button
             type="button"
             data-testid="profile-liked-card"
@@ -147,8 +151,23 @@ export function ProfileView() {
               <Clock size={22} strokeWidth={1.75} />
             </span>
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[14px] font-semibold text-primary">历史播放</div>
+              <div className="truncate text-[14px] font-semibold text-primary">最近播放</div>
               <div className="mt-1 text-[12px] text-secondary">{library.history.length} 条</div>
+            </div>
+            <ChevronRight size={18} strokeWidth={1.75} className="shrink-0 text-secondary" />
+          </button>
+          <button
+            type="button"
+            data-testid="profile-followed-artists-card"
+            onClick={() => route.go(DeskRoute.FollowedArtists)}
+            className="flex items-center gap-4 rounded-2xl border border-subtle bg-card/70 p-4 text-left transition-colors hover:bg-card-hover/80 hover:shadow-[0_10px_28px_rgba(0,0,0,0.08)]"
+          >
+            <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent">
+              <Users size={22} strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[14px] font-semibold text-primary">关注的歌手</div>
+              <div className="mt-1 text-[12px] tabular-nums text-secondary">{followedCount} 位</div>
             </div>
             <ChevronRight size={18} strokeWidth={1.75} className="shrink-0 text-secondary" />
           </button>
@@ -157,7 +176,18 @@ export function ProfileView() {
 
       {/* 创建的歌单 */}
       <section data-testid="profile-created">
-        <h2 className="mb-3 text-[16px] font-semibold tracking-tight text-primary">创建的歌单</h2>
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <h2 className="text-[16px] font-semibold tracking-tight text-primary">创建的歌单</h2>
+          <button
+            type="button"
+            data-testid="profile-import-playlist"
+            onClick={() => openImportPlaylistModal(auth)}
+            className="inline-flex items-center gap-1.5 rounded-full bg-fill px-3.5 py-1.5 text-[12px] font-medium text-primary transition-colors hover:bg-hover"
+          >
+            <CloudDownload size={13} strokeWidth={1.85} className="text-accent" />
+            导入外部歌单
+          </button>
+        </div>
         {created.length === 0 ? (
           <p className="text-[13px] text-secondary">还没有创建的歌单</p>
         ) : (

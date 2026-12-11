@@ -11,7 +11,7 @@ import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { protocol } from 'electron'
-import { AUDIO_SCHEME, cachePathForToken, verifyCachedFile } from './audioCache'
+import { AUDIO_SCHEME, resolveVerifiedAudioByToken } from './audioCache'
 
 /** 必须在 app.whenReady() 之前调用 */
 export function registerAudioSchemeAsPrivileged(): void {
@@ -29,20 +29,19 @@ const MIME_BY_EXT: Record<string, string> = {
   '.flac': 'audio/flac',
 }
 
-/** 复用 audioCache 的目录解析（含用户在设置页指定的缓存目录），再走完整完整性校验 */
+/** 复用 audioCache 的目录与可读文件名解析，再走完整完整性校验 */
 async function resolveByToken(
   token: string,
 ): Promise<{ path: string; mime: string } | null> {
-  const p = cachePathForToken(token)
-  const report = await verifyCachedFile(p)
-  if (!report.ok) return null
+  const verified = await resolveVerifiedAudioByToken(token)
+  if (verified == null) return null
   const mime =
-    report.kind === 'flac'
+    verified.kind === 'flac'
       ? (MIME_BY_EXT['.flac'] ?? 'audio/flac')
-      : report.kind === 'mp3'
+      : verified.kind === 'mp3'
         ? (MIME_BY_EXT['.mp3'] ?? 'audio/mpeg')
         : (MIME_BY_EXT['.m4a'] ?? 'audio/mp4')
-  return { path: p, mime }
+  return { path: verified.path, mime }
 }
 
 /** app ready 后注册 handler */

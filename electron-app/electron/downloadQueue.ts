@@ -31,8 +31,6 @@ const MAX_CONCURRENT = 2
 const MAX_REDIRECTS = 5
 /** 无数据流入的空闲超时：连接挂死时释放并发槽，不让整个队列卡住 */
 const STALL_TIMEOUT_MS = 60_000
-/** 进度回调最小字节间隔 */
-const PROGRESS_MIN_BYTES = 64 * 1024
 /** 进度回调最小时间间隔（ms） */
 const PROGRESS_MIN_INTERVAL_MS = 120
 
@@ -165,7 +163,7 @@ async function downloadWithRedirectValidation(
           : null
 
       const { createWriteStream } = await import('node:fs')
-      const { Readable } = await import('node:stream')
+      const { Readable, Transform } = await import('node:stream')
       const { pipeline } = await import('node:stream/promises')
 
       // SAFETY: Node18+ 的 undici fetch body 是 web ReadableStream，与 node:stream/web 结构一致，
@@ -177,25 +175,29 @@ async function downloadWithRedirectValidation(
       let received = 0
       let lastReportedBytes = 0
       let lastReportedAt = Date.now()
+      let reportedFirstChunk = false
       task.onProgress?.(0, total)
 
-      // 有数据持续流入说明没卡死，重置空闲看门狗并按节流上报进度
-      nodeStream.on('data', (chunk: Buffer | Uint8Array | string) => {
-        armWatchdog()
-        received += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length
-        if (task.onProgress == null) return
-        const now = Date.now()
-        if (
-          received - lastReportedBytes >= PROGRESS_MIN_BYTES ||
-          now - lastReportedAt >= PROGRESS_MIN_INTERVAL_MS
-        ) {
-          lastReportedBytes = received
-          lastReportedAt = now
-          task.onProgress(received, total)
-        }
+      // 用 Transform 串入 pipeline，避免直接挂 nodeStream.on('data') 触发 flowing 模式竞态；
+      // 首块 >0 立即上报，之后按 120ms 时间节流（不按 64KB 洪泛 IPC），收尾补报最终字节数。
+      const progressTransform = new Transform({
+        transform(chunk: Buffer | Uint8Array | string, _encoding, callback) {
+          armWatchdog()
+          received += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length
+          if (task.onProgress != null && received > 0) {
+            const now = Date.now()
+            if (!reportedFirstChunk || now - lastReportedAt >= PROGRESS_MIN_INTERVAL_MS) {
+              reportedFirstChunk = true
+              lastReportedBytes = received
+              lastReportedAt = now
+              task.onProgress(received, total)
+            }
+          }
+          callback(null, chunk)
+        },
       })
 
-      await pipeline(nodeStream, createWriteStream(task.destPath), {
+      await pipeline(nodeStream, progressTransform, createWriteStream(task.destPath), {
         signal: controller.signal,
       })
       if (task.onProgress != null && received !== lastReportedBytes) {

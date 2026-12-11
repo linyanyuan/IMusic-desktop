@@ -52,7 +52,10 @@ export interface DifferentialInput {
   targetPath: string
   /** 取新安装包的字节闭区间；由调用方注入真实网络实现（测试注入假实现） */
   fetchRange: (start: number, end: number) => Promise<Uint8Array>
+  /** 整体组装进度（含本地 copy + 远端 download，兼容既有单测） */
   onProgress?: (received: number, total: number) => void
+  /** 仅统计实际网络下载字节进度（用于向 UI 汇报真实差量下载进度，避免本地 copy 瞬移） */
+  onDownloadProgress?: (downloaded: number, planned: number) => void
   signal?: AbortSignal
 }
 
@@ -148,6 +151,9 @@ export async function downloadDifferential(
     })
 
     assertNotAborted()
+    if (planned > 0) {
+      input.onDownloadProgress?.(0, planned)
+    }
 
     for (const op of operations) {
       if (op.type === 'copy') {
@@ -185,6 +191,7 @@ export async function downloadDifferential(
       received += expected
       assertNotAborted()
       input.onProgress?.(received, total)
+      input.onDownloadProgress?.(downloaded, planned)
     }
 
     // ---- 5. 收尾：等写流 flush 完再关文件句柄 ----
@@ -197,6 +204,9 @@ export async function downloadDifferential(
     handle = null
 
     input.onProgress?.(received, total)
+    if (planned > 0) {
+      input.onDownloadProgress?.(downloaded, planned)
+    }
     return { ok: true, total, downloaded, operations: operations.length }
   } catch (error) {
     // 收尾 + 清理：半写文件绝不能留在临时目录里（.part 被误当可用包会很难查）。

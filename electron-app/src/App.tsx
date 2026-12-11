@@ -11,24 +11,32 @@ import { PlayerBar } from './components/PlayerBar'
 import { PlayerProvider, usePlayer } from './contexts/PlayerContext'
 import { DeskRoute, RouteProvider, useRoute } from './state/route'
 import { HomeView } from './views/HomeView'
+import { DiscoverView } from './views/DiscoverView'
 import { SettingsView } from './views/SettingsView'
 import { SearchView } from './views/SearchView'
 import { FavoritesView } from './views/FavoritesView'
+import { FollowedArtistsView } from './views/FollowedArtistsView'
 import { HistoryView } from './views/HistoryView'
 import { PlaylistDetailView } from './views/PlaylistDetailView'
 import { CategoryView } from './views/CategoryView'
 import { ArtistView } from './views/ArtistView'
-import { LibraryView } from './views/LibraryView'
+import { DownloadsView } from './views/DownloadsView'
+import { PlaylistsView } from './views/PlaylistsView'
 import { FocusView } from './views/FocusView'
 import { ProfileView } from './views/ProfileView'
 import { useAuth, useLibrary, useSettings } from './state/hooks'
 import { songCover, toSong } from './state/songUtils'
 import { useShortcuts } from './state/shortcuts'
 import { UpdateDialog } from './components/UpdateDialog'
+import { TasteOnboardingModal } from './components/TasteOnboardingModal'
+import { ImportPlaylistModal } from './components/ImportPlaylistModal'
 import { NoticeToast } from './components/NoticeToast'
 import { DesktopLyricsBridge } from './components/DesktopLyricsBridge'
 import { MediaSessionBridge } from './components/MediaSessionBridge'
 import { CasualListenBridge } from './components/CasualListenBridge'
+import { NavHistoryBridge } from './components/NavHistoryControls'
+import { markAuthBootstrapDone } from './state/tasteOnboarding'
+import { refreshCompletedDownloads } from './state/downloadManager'
 import {
   BACKGROUND_UPDATE_CHECK_INTERVAL_MS,
   checkForUpdate,
@@ -65,9 +73,12 @@ function MainContent() {
           transition={{ duration: 0.18, ease: 'easeOut' }}
         >
           {route.route === DeskRoute.Home && <HomeView />}
+          {route.route === DeskRoute.Discover && <DiscoverView />}
           {route.route === DeskRoute.Search && <SearchView />}
-          {route.route === DeskRoute.Library && <LibraryView />}
+          {route.route === DeskRoute.Downloads && <DownloadsView />}
+          {route.route === DeskRoute.Playlists && <PlaylistsView />}
           {route.route === DeskRoute.Favorites && <FavoritesView />}
+          {route.route === DeskRoute.FollowedArtists && <FollowedArtistsView />}
           {route.route === DeskRoute.History && <HistoryView />}
           {route.route === DeskRoute.PlaylistDetail && <PlaylistDetailView />}
           {route.route === DeskRoute.Category && <CategoryView />}
@@ -120,6 +131,12 @@ function Bootstrap() {
   const settings = useSettings()
 
   useEffect(() => {
+    // 更新检查与账号恢复并行，避免慢后端阻塞新版本弹窗
+    void (async () => {
+      await loadAppVersion()
+      await checkForUpdate(false)
+    })()
+
     void (async () => {
       // 把设置里选定的缓存目录同步给主进程（缓存读写都在主进程）
       const snapshot = settings.getSnapshot()
@@ -134,10 +151,14 @@ function Bootstrap() {
       } catch (e) {
         console.warn('[Bootstrap] 缓存目录下发失败', e)
       }
+      // 启动即预热已完成下载列表，保证任意搜索页/歌单页右键菜单立刻识别跨音源已下载曲目
+      void refreshCompletedDownloads()
       try {
         await auth.restoreStoredAuth()
       } catch {
         /* 离线启动容忍 */
+      } finally {
+        markAuthBootstrapDone()
       }
       // 只有已登录才拉云端音乐库：未登录时后端返回 401，没必要每次都制造一条告警
       // （本地播放历史在 LibraryService 构造时就已从 localStorage 读入，不依赖这里）
@@ -148,10 +169,6 @@ function Bootstrap() {
           console.warn('[Bootstrap] 音乐库加载失败', e)
         }
       }
-      // 更新检查放在最后：它是 24h 节流的静默检查，不能拖慢首屏
-      // （对应 Dart 端启动时的自动检查）
-      await loadAppVersion()
-      await checkForUpdate(false)
     })()
 
     const updateTimer = window.setInterval(() => {
@@ -197,7 +214,10 @@ function Shell() {
       <CasualListenBridge />
       <DesktopLyricsBridge />
       <MediaSessionBridge />
+      <NavHistoryBridge />
       <UpdateDialog />
+      <TasteOnboardingModal />
+      <ImportPlaylistModal />
       <NoticeToast />
       <div
         className={`relative flex h-screen w-screen flex-col overflow-hidden select-none ${

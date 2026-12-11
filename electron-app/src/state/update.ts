@@ -21,11 +21,37 @@ let memorySkippedVersion: string | null = null
 export type UpdateState =
   | { kind: 'idle' }
   | { kind: 'checking' }
-  | { kind: 'available'; manifest: UpdateManifest }
-  | { kind: 'downloading'; manifest: UpdateManifest; received: number; total: number | null }
-  | { kind: 'downloaded'; manifest: UpdateManifest; filePath: string }
+  | { kind: 'available'; manifest: UpdateManifest; dismissed?: boolean }
+  | {
+      kind: 'downloading'
+      manifest: UpdateManifest
+      received: number
+      total: number | null
+      phase: UpdateProgressPhase
+      mode: UpdateDownloadMode
+      speedBytesPerSec: number | null
+    }
+  | { kind: 'downloaded'; manifest: UpdateManifest; filePath: string; dismissed?: boolean }
   | { kind: 'upToDate' }
   | { kind: 'error'; message: string }
+
+/** 更新弹窗当前是否处于可见态（用于 UpdateDialog 与口味引导弹窗互斥） */
+export function isUpdateDialogVisible(s: UpdateState): boolean {
+  if (s.kind === 'available' || s.kind === 'downloaded') return s.dismissed !== true
+  return s.kind === 'downloading' || s.kind === 'error'
+}
+
+/** 侧边栏「设置」是否应展示待更新红点（含点过「稍后」暂缓的新版本/已下载待安装版本） */
+export function hasPendingUpdateBadge(s: UpdateState): boolean {
+  return s.kind === 'available' || s.kind === 'downloaded'
+}
+
+/** 进度比例严格钳制在 [0, 1]；未知总量返回 null */
+export function clampProgressRatio(received: number, total: number | null): number | null {
+  if (total == null || !Number.isFinite(total) || total <= 0) return null
+  if (!Number.isFinite(received) || received <= 0) return 0
+  return Math.min(1, Math.max(0, received / total))
+}
 
 let state: UpdateState = { kind: 'idle' }
 let currentVersion: string | null = null
@@ -47,6 +73,15 @@ function snapshot(): UpdateState {
 
 export function useUpdateState(): UpdateState {
   return useSyncExternalStore(subscribe, snapshot, snapshot)
+}
+
+/** 仅订阅「是否有待更新红点」的派生布尔值，避免下载进度 8Hz 刷新带动 Sidebar 整栏重渲染 */
+export function useHasPendingUpdateBadge(): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    () => hasPendingUpdateBadge(state),
+    () => hasPendingUpdateBadge(state),
+  )
 }
 
 export function useAppVersion(): string | null {
@@ -138,17 +173,37 @@ export async function loadAppVersion(): Promise<string | null> {
   }
 }
 
-/** 下载进度：来自主进程广播 */
-let progressSubscribed = false
+/** 下载进度：来自主进程广播（按 bridge 引用去重，避免单测/重载替换 window.imusicAPI 后丢失订阅） */
+let subscribedBridge: Window['imusicAPI'] | null = null
+let unsubscribeProgress: (() => void) | null = null
 function ensureProgressSubscription(): void {
-  if (progressSubscribed) return
   const bridge = api()
   if (bridge?.onUpdateProgress == null) return
-  progressSubscribed = true
-  bridge.onUpdateProgress((progress) => {
+  if (subscribedBridge === bridge) return
+  unsubscribeProgress?.()
+  subscribedBridge = bridge
+  unsubscribeProgress = bridge.onUpdateProgress((progress) => {
     // 只有正在下载的这一次任务才消费进度（用户取消后到达的尾包要丢弃）
     if (state.kind !== 'downloading') return
-    publish({ ...state, received: progress.received, total: progress.total })
+    const safeReceived = Number.isFinite(progress.received) ? Math.max(0, progress.received) : 0
+    const safeTotal =
+      progress.total != null && Number.isFinite(progress.total) && progress.total > 0
+        ? progress.total
+        : null
+    const safeSpeed =
+      progress.speedBytesPerSec != null &&
+      Number.isFinite(progress.speedBytesPerSec) &&
+      progress.speedBytesPerSec > 0
+        ? progress.speedBytesPerSec
+        : null
+    publish({
+      ...state,
+      received: safeReceived,
+      total: safeTotal,
+      phase: progress.phase ?? state.phase,
+      mode: progress.mode ?? state.mode,
+      speedBytesPerSec: safeSpeed,
+    })
   })
 }
 
@@ -167,16 +222,42 @@ export async function checkForUpdate(manual: boolean): Promise<void> {
   if (bridge?.updateCheck == null) return
   ensureProgressSubscription()
   if (state.kind === 'checking' || state.kind === 'downloading') return
+  // 已有下载完成的安装包等待安装时，后台静默轮询绝不能覆盖/丢失 filePath
+  if (!manual && state.kind === 'downloaded') return
 
-  publish({ kind: 'checking' })
+  // 静默检查若当前已有暂缓的 available，保持原态不把侧边栏红点闪掉；手动检查照常切 checking
+  const preservedAvailable = !manual && state.kind === 'available'
+  const previousDownloaded = state.kind === 'downloaded' ? state : null
+  if (!preservedAvailable) {
+    publish({ kind: 'checking' })
+  }
   try {
     const result = await bridge.updateCheck(manual)
+    // await 期间用户可能已经重开弹窗并点下「立即下载」或已下载完成：读最新实时状态，绝不覆盖更新的状态
+    const live = currentUpdateState()
+    if (live.kind === 'downloading') return
+    if (!manual && live.kind === 'downloaded') return
+
     if (result.available && result.remote != null) {
-      if (!manual && result.remote.version === getSkippedUpdateVersion()) {
-        publish({ kind: 'idle' })
+      // 手动检查若发现的仍是已下载完毕的同一版本，直接恢复 downloaded 并弹出安装弹窗，不要求重下
+      if (
+        previousDownloaded != null &&
+        previousDownloaded.manifest.version === result.remote.version
+      ) {
+        publish({ ...previousDownloaded, dismissed: false })
         return
       }
-      publish({ kind: 'available', manifest: result.remote })
+      if (!manual && result.remote.version === getSkippedUpdateVersion()) {
+        if (live.kind === 'checking') publish({ kind: 'idle' })
+        return
+      }
+      // 基于 await 之后的当前实时状态判断是否保持收起（避免把用户刚点开的弹窗重新关掉）
+      const keepDismissed =
+        !manual &&
+        live.kind === 'available' &&
+        live.dismissed === true &&
+        live.manifest.version === result.remote.version
+      publish({ kind: 'available', manifest: result.remote, dismissed: keepDismissed })
       return
     }
     // 拉不到清单 ≠ 已是最新：私有仓库/断网时清单地址会 404，若不区分就会把
@@ -185,9 +266,30 @@ export async function checkForUpdate(manual: boolean): Promise<void> {
       publish({ kind: 'error', message: result.error })
       return
     }
-    publish(manual ? { kind: 'upToDate' } : { kind: 'idle' })
+    if (manual) {
+      publish({ kind: 'upToDate' })
+    } else if (live.kind === 'checking') {
+      publish({ kind: 'idle' })
+    }
   } catch (error) {
-    publish(manual ? { kind: 'error', message: errorMessage(error) } : { kind: 'idle' })
+    const live = currentUpdateState()
+    if (live.kind === 'downloading') return
+    if (manual) {
+      publish({ kind: 'error', message: errorMessage(error) })
+    } else if (live.kind === 'checking') {
+      publish({ kind: 'idle' })
+    }
+  }
+}
+
+/** 重新打开已点「稍后」暂缓的更新弹窗（不重新走网络） */
+export function reopenUpdateDialog(): void {
+  if (state.kind === 'available' && state.dismissed === true) {
+    publish({ ...state, dismissed: false })
+    return
+  }
+  if (state.kind === 'downloaded' && state.dismissed === true) {
+    publish({ ...state, dismissed: false })
   }
 }
 
@@ -195,6 +297,7 @@ export async function checkForUpdate(manual: boolean): Promise<void> {
 export async function downloadUpdate(): Promise<void> {
   const bridge = api()
   if (bridge?.updateDownload == null) return
+  ensureProgressSubscription()
   const current = state
   if (current.kind !== 'available') return
 
@@ -202,20 +305,47 @@ export async function downloadUpdate(): Promise<void> {
   if (getSkippedUpdateVersion() === manifest.version) {
     clearSkippedUpdateVersion()
   }
-  publish({ kind: 'downloading', manifest, received: 0, total: null })
+  const initialTotal =
+    manifest.size != null && Number.isFinite(manifest.size) && manifest.size > 0
+      ? manifest.size
+      : null
+  publish({
+    kind: 'downloading',
+    manifest,
+    received: 0,
+    total: initialTotal,
+    phase: 'preparing',
+    mode: 'full',
+    speedBytesPerSec: null,
+  })
   try {
     const { filePath } = await bridge.updateDownload(manifest)
-    publish({ kind: 'downloaded', manifest, filePath })
+    // 用户在下载或校验阶段点「取消」后，即使主进程随后返回完成也不得重新拉起弹窗
+    if (state.kind !== 'downloading' || state.manifest.version !== manifest.version) return
+    publish({ kind: 'downloaded', manifest, filePath, dismissed: false })
   } catch (error) {
     // 用户点「取消」触发的 abort 不应该显示成错误
-    if (state.kind !== 'downloading') return
+    if (state.kind !== 'downloading' || state.manifest.version !== manifest.version) return
     publish({ kind: 'error', message: errorMessage(error) })
   }
 }
 
-/** 关掉弹窗：下载中则同时取消下载 */
+/**
+ * 关掉弹窗：
+ * - 发现新版本 / 下载完成 → 仅收起弹窗（保留 manifest/filePath，侧边栏红点与设置页入口保持可见）；
+ * - 下载中 → 取消下载并回到 idle；
+ * - 其余状态 → 回到 idle。
+ */
 export function dismissUpdate(): void {
   const current = state
+  if (current.kind === 'available') {
+    publish({ ...current, dismissed: true })
+    return
+  }
+  if (current.kind === 'downloaded') {
+    publish({ ...current, dismissed: true })
+    return
+  }
   if (current.kind === 'downloading') {
     void api()?.updateCancel?.()
   }

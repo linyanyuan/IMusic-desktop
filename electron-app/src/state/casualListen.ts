@@ -15,6 +15,7 @@ import {
   CASUAL_CHANNELS,
   casualSongKeys,
   describeChannelSubtitle,
+  extractFavoriteTasteSeeds,
   getCasualChannel,
   mixCasualBatch,
   pickInstantSeedSongs,
@@ -71,6 +72,8 @@ export interface CasualListenMusicPort {
   ) => Promise<RawSong[]>
   getPersonalizedSongs: (genreKeys: string[], page?: number) => Promise<RawSong[]>
   getRecommendedSongs: (page?: number) => Promise<RawSong[]>
+  /** 可选：基于红心歌手/代表曲目拉取同口味关联歌曲（用于「红心熟歌」按红心口味推荐） */
+  getRelatedSongsByQuery?: (query: string, page?: number) => Promise<RawSong[]>
 }
 
 export interface CasualListenDeps {
@@ -121,9 +124,14 @@ function interleaveArrays<T>(lists: readonly (readonly T[])[]): T[] {
 export class CasualListenController {
   private readonly deps: CasualListenDeps
   private readonly listeners = new Set<() => void>()
-  private readonly cursors = new Map<CasualChannelId, ChannelCursor>()
+  private readonly cursors = new Map<string, ChannelCursor>()
+  /** 红心关联检索按查询种子独立维护页号，避免后续种子跳过第 1 页最佳结果 */
+  private readonly favoriteSeedPages = new Map<string, number>()
+  private favoriteRelatedConsecutiveFailures = 0
+  private favoriteRelatedCooldownPulls = 0
   /** 按播放/入队顺序保存每首歌的去重键组，保证淘汰与减半时同曲的 id/title+artist 键一并移除 */
   private playedEntries: string[][] = []
+  private favoritesSignature = ''
   private sessionToken = 0
 
   private snapshot: CasualListenSnapshot = {
@@ -230,19 +238,90 @@ export class CasualListenController {
     return true
   }
 
-  private nextCursor(channelId: CasualChannelId): ChannelCursor {
-    let cursor = this.cursors.get(channelId)
+  private nextCursor(cursorKey: string): ChannelCursor {
+    let cursor = this.cursors.get(cursorKey)
     if (cursor == null) {
       cursor = { page: 1, catOffset: 0, pulls: 0 }
-      this.cursors.set(channelId, cursor)
+      this.cursors.set(cursorKey, cursor)
     }
     return cursor
+  }
+
+  private async fetchFavoriteTasteSongs(likedSongs: readonly RawSong[]): Promise<RawSong[]> {
+    const relatedFn = this.deps.music.getRelatedSongsByQuery
+    if (relatedFn == null || likedSongs.length === 0) return []
+
+    const seeds = extractFavoriteTasteSeeds(likedSongs)
+    if (seeds.signature !== this.favoritesSignature) {
+      this.favoritesSignature = seeds.signature
+      this.cursors.delete('favorites:related')
+      this.favoriteSeedPages.clear()
+      this.favoriteRelatedConsecutiveFailures = 0
+      this.favoriteRelatedCooldownPulls = 0
+    }
+    if (seeds.queries.length === 0) return []
+
+    if (this.favoriteRelatedCooldownPulls > 0) {
+      this.favoriteRelatedCooldownPulls -= 1
+      return []
+    }
+
+    // 使用独立游标 `favorites:related`，避免与分类兜底 `favorites` 互抢 catOffset/pulls
+    const cursor = this.nextCursor('favorites:related')
+    const count = Math.min(MAX_CATEGORIES_PER_FETCH, seeds.queries.length)
+    const picked: Array<{ query: string; page: number }> = []
+    for (let i = 0; i < count; i++) {
+      const query = seeds.queries[(cursor.catOffset + i) % seeds.queries.length]
+      picked.push({ query, page: this.favoriteSeedPages.get(query) ?? 1 })
+    }
+
+    const settled = await Promise.allSettled(
+      picked.map((item) => relatedFn(item.query, item.page)),
+    )
+    const lists: RawSong[][] = []
+    for (let i = 0; i < settled.length; i++) {
+      const outcome = settled[i]
+      const { query, page } = picked[i]
+      if (outcome.status === 'fulfilled' && outcome.value.length > 0) {
+        lists.push(outcome.value)
+        this.favoriteSeedPages.set(query, page + 1)
+      } else if (page > 1) {
+        this.favoriteSeedPages.set(query, 1)
+      }
+    }
+
+    // 无论成败都轮换到下一组种子，避免持续重试同一批失败种子
+    cursor.catOffset = (cursor.catOffset + count) % seeds.queries.length
+    cursor.pulls += 1
+
+    const combined = interleaveArrays(lists)
+    if (combined.length > 0) {
+      this.favoriteRelatedConsecutiveFailures = 0
+      this.favoriteRelatedCooldownPulls = 0
+      return combined
+    }
+
+    this.favoriteRelatedConsecutiveFailures += 1
+    const fullCycleBatches = Math.max(1, Math.ceil(seeds.queries.length / count))
+    if (this.favoriteRelatedConsecutiveFailures >= fullCycleBatches) {
+      // 完整一轮所有种子均空/失败时进入短暂冷却，跳过若干次关联检索直接走分类池
+      this.favoriteRelatedCooldownPulls = 2
+      this.favoriteRelatedConsecutiveFailures = 0
+    }
+    return []
   }
 
   private async fetchChannelPrimarySongs(
     channelId: CasualChannelId,
     tasteGenres: readonly string[],
+    likedSongs: readonly RawSong[] = [],
   ): Promise<RawSong[]> {
+    // 红心熟歌：优先按红心曲库的歌手与代表曲目扩展同口味新歌；无红心或接口不可用时再降级到分类池
+    if (channelId === 'favorites' && likedSongs.length > 0) {
+      const favoriteRelated = await this.fetchFavoriteTasteSongs(likedSongs)
+      if (favoriteRelated.length > 0) return favoriteRelated
+    }
+
     const categories = resolveChannelCategories(channelId, tasteGenres, this.now())
     const cursor = this.nextCursor(channelId)
     const page = cursor.page
@@ -305,7 +384,7 @@ export class CasualListenController {
         this.setSnapshot({ tasteKey })
       }
       const likedSongs = this.deps.getLikedSongs()
-      const primarySongs = await this.fetchChannelPrimarySongs(channelId, tasteGenres)
+      const primarySongs = await this.fetchChannelPrimarySongs(channelId, tasteGenres, likedSongs)
 
       if (token !== this.sessionToken || !this.snapshot.active) return 0
 
@@ -373,7 +452,6 @@ export class CasualListenController {
       cachedRecommended: options?.seedRecommended ?? [],
       likedSongs,
       recentHistory,
-      limit: channelId === 'favorites' ? 12 : 10,
       random: () => this.random(),
     })
 
@@ -404,7 +482,7 @@ export class CasualListenController {
       consecutiveFailures: 0,
     })
 
-    const primarySongs = await this.fetchChannelPrimarySongs(channelId, tasteGenres)
+    const primarySongs = await this.fetchChannelPrimarySongs(channelId, tasteGenres, likedSongs)
     if (token !== this.sessionToken) return false
 
     const latestLiked = this.deps.getLikedSongs()
@@ -457,7 +535,11 @@ export class CasualListenController {
       consecutiveFailures: 0,
     })
     if (!options?.silentNotice) {
-      this.deps.notify?.(`已开启随便听听 · ${getCasualChannel(channelId).label}`)
+      const noticeText =
+        channelId === 'favorites' && latestLiked.length === 0
+          ? '还没有红心收藏，先为你播放精选推荐'
+          : `已开启随便听听 · ${getCasualChannel(channelId).label}`
+      this.deps.notify?.(noticeText)
     }
     return true
   }
@@ -510,6 +592,8 @@ const lazyMusicPort: CasualListenMusicPort = {
   getPersonalizedSongs: (genreKeys, page) =>
     getServices().music.getPersonalizedSongs(genreKeys, page),
   getRecommendedSongs: (page) => getServices().music.getRecommendedSongs(page),
+  getRelatedSongsByQuery: (query, page) =>
+    getServices().music.getRelatedSongsByQuery(query, page),
 }
 
 export const casualListen = new CasualListenController({

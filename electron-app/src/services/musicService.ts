@@ -16,12 +16,26 @@ import {
   NeteasePublicClient,
   type CategoryPlaylistOptions,
   type CategorySongOptions,
+  type HighQualityPlaylistOptions,
+  type HighQualityPlaylistsPage,
 } from './netease'
 import { GdStudioMusicClient } from './gdstudio'
 import { MetingMusicProvider } from './meting'
 import { BilibiliMusicProvider } from './bilibili'
 import { createChkszResolver } from './chksz'
 import type { ChkszKeyPool } from './chkszKeyPool'
+import {
+  hotChartMetaByKey,
+  type ExtraToplistEntry,
+  type HotArtistsPage,
+  type HotArtistsQueryOptions,
+  type HotChartKey,
+  type HotChartQueryOptions,
+  type HotChartResult,
+  type NewSongArea,
+  type NewSongsResult,
+  type SearchHotkey,
+} from './hotCharts'
 
 /**
  * 兜底过滤「空载荷 id」的条目（如 `bilibili:`、`gdstudio::`）。
@@ -38,7 +52,10 @@ function dropUnplayableSongs(songs: RawSong[]): RawSong[] {
 }
 
 export class MusicService {
-  constructor(private readonly provider: MusicProvider) {}
+  constructor(
+    private readonly provider: MusicProvider,
+    private readonly netease?: NeteasePublicClient,
+  ) {}
 
   rememberSongs(songs: RawSong[]): void {
     this.provider.rememberSongs?.(songs)
@@ -144,6 +161,12 @@ export class MusicService {
     return hybrid.getCategorySongs(cat, page, opts).then(dropUnplayableSongs)
   }
 
+  /** 基于关键词（红心歌手/代表曲）从网易云公开歌单与单曲扩展同口味推荐 */
+  getRelatedSongsByQuery(query: string, page = 1): Promise<RawSong[]> {
+    if (this.netease == null) return Promise.resolve([])
+    return this.netease.getQueryRelatedSongs(query, page).then(dropUnplayableSongs)
+  }
+
   /**
    * 基于口味偏好的个性化推荐；无偏好或全部失败时 provider 内部已回退
    * 默认推荐 feed（getRecommendedSongs）。
@@ -155,6 +178,95 @@ export class MusicService {
       return this.getRecommendedSongs(page)
     }
     return hybrid.getPersonalizedSongs(genreKeys, page).then(dropUnplayableSongs)
+  }
+
+  /** 热门歌手分页（QQ 主源支持三维筛选 + 网易云自动回退） */
+  getHotArtists(opts?: HotArtistsQueryOptions): Promise<HotArtistsPage> {
+    const hybrid =
+      this.provider instanceof HybridMusicProvider ? this.provider : null
+    if (hybrid == null) {
+      return Promise.resolve({
+        items: [],
+        total: 0,
+        page: opts?.page ?? 1,
+        hasMore: false,
+        source: 'qq',
+        filtersApplied: { sex: true, initial: true },
+      })
+    }
+    return hybrid.getHotArtists(opts)
+  }
+
+  /** 官方热门歌曲榜单（QQ + 网易云双源聚合，自动过滤不可播空载荷 id） */
+  async getHotChartSongs(
+    key: HotChartKey = 'hot',
+    opts?: HotChartQueryOptions,
+  ): Promise<HotChartResult> {
+    const hybrid =
+      this.provider instanceof HybridMusicProvider ? this.provider : null
+    if (hybrid == null) {
+      const meta = hotChartMetaByKey(key)
+      return {
+        key: meta.key,
+        title: meta.title,
+        subtitle: meta.subtitle,
+        songs: [],
+      }
+    }
+    const result = await hybrid.getHotChartSongs(key, opts)
+    return {
+      ...result,
+      songs: dropUnplayableSongs(result.songs),
+    }
+  }
+
+  /** 网易云官方精品歌单（支持分类与游标 before 翻页） */
+  async getHighQualityPlaylists(
+    opts?: HighQualityPlaylistOptions,
+  ): Promise<HighQualityPlaylistsPage> {
+    const hybrid =
+      this.provider instanceof HybridMusicProvider ? this.provider : null
+    if (hybrid == null) {
+      return { playlists: [], lasttime: 0, more: false }
+    }
+    const page = await hybrid.getHighQualityPlaylists(opts)
+    return {
+      ...page,
+      playlists: dropUnplayableSongs(page.playlists),
+    }
+  }
+
+  /** 双源新歌速递（自动过滤不可播空载荷 id） */
+  async getNewSongs(
+    area: NewSongArea = 'all',
+    opts?: { limit?: number; fresh?: boolean },
+  ): Promise<NewSongsResult> {
+    const hybrid =
+      this.provider instanceof HybridMusicProvider ? this.provider : null
+    if (hybrid == null) {
+      return { area, songs: [] }
+    }
+    const result = await hybrid.getNewSongs(area, opts)
+    return {
+      ...result,
+      songs: dropUnplayableSongs(result.songs),
+    }
+  }
+
+  /** 扩展官方/全球榜单列表（排除 4 个核心主榜） */
+  getExtraToplists(opts?: { fresh?: boolean }): Promise<ExtraToplistEntry[]> {
+    const hybrid =
+      this.provider instanceof HybridMusicProvider ? this.provider : null
+    if (hybrid == null) return Promise.resolve([])
+    return hybrid.getExtraToplists(opts)
+  }
+
+  /** 实时搜索热词（已过滤广告跳转项） */
+  getSearchHotkeys(limit = 16, opts?: { fresh?: boolean }): Promise<SearchHotkey[]> {
+    const hybrid =
+      this.provider instanceof HybridMusicProvider ? this.provider : null
+    if (hybrid == null) return Promise.resolve([])
+    return hybrid.getSearchHotkeys(limit, opts)
   }
 
   getPlaylist(id: string, limit?: number): Promise<RawSong> {
@@ -269,13 +381,15 @@ export function createMusicService(deps: MusicServiceDeps): MusicService {
   const chksz = createChkszResolver(deps.chkszApiKeyProvider, {
     keyPool: deps.chkszKeyPool,
   })
+  const netease = new NeteasePublicClient({ proxyPrefix: deps.neteaseProxyPrefix })
   return new MusicService(
     new HybridMusicProvider(
       metadata,
       playback,
       gdStudio,
       chksz,
-      new NeteasePublicClient({ proxyPrefix: deps.neteaseProxyPrefix }),
+      netease,
     ),
+    netease,
   )
 }

@@ -15,7 +15,6 @@ import {
   Loader2,
   ListMusic,
   RefreshCw,
-  Sparkles,
 } from 'lucide-react'
 import { Cover } from '../components/Cover'
 import { Modal } from '../components/Modal'
@@ -31,7 +30,6 @@ import { showNotice } from '../state/notice'
 import { DeskRoute, useRoute } from '../state/route'
 import { genreLabel } from '../state/genres'
 import { usePlayPlaylist } from '../state/playPlaylist'
-import { shouldOfferTasteOnboarding } from '../services/tastePreferences'
 import { getServices } from '../services/runtime'
 import { toSongs, formatTime, durationSeconds, songCover } from '../state/songUtils'
 import { formatGreeting, formatPlayCount, formatTodayLabel } from '../state/format'
@@ -271,58 +269,7 @@ function PlaylistCard({ playlist }: { playlist: Song }) {
   )
 }
 
-/** 首次口味引导卡（内嵌在「推荐歌曲」上方）：分类 chips 多选 1–5 个，或跳过 */
-function TasteOnboardingCard({
-  onStart,
-  onSkip,
-}: {
-  onStart: (genres: string[]) => void
-  onSkip: () => void
-}) {
-  const [selected, setSelected] = useState<string[]>([])
-  return (
-    <div
-      data-testid="taste-onboarding"
-      className="mb-4 rounded-2xl border border-accent/20 bg-gradient-to-br from-accent/[0.06] via-transparent to-sidebar/60 p-5"
-    >
-      <div className="flex items-start gap-3">
-        <Sparkles size={18} strokeWidth={1.75} className="mt-0.5 shrink-0 text-accent" />
-        <div className="min-w-0 flex-1">
-          <div className="text-[14px] font-semibold text-primary">
-            选择你喜欢的音乐类型，为你定制推荐
-          </div>
-          <div className="mt-1 text-[12px] text-secondary">
-            最多选 5 个；之后可在「调整口味」里随时修改。
-          </div>
-          <div className="mt-3">
-            <TasteGenreChips selected={selected} onChange={setSelected} />
-          </div>
-          <div className="mt-4 flex items-center gap-2">
-            <button
-              type="button"
-              data-testid="taste-start"
-              disabled={selected.length === 0}
-              onClick={() => onStart(selected)}
-              className="rounded-full bg-accent px-4 py-2 text-[13px] font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-40"
-            >
-              开始推荐
-            </button>
-            <button
-              type="button"
-              data-testid="taste-skip"
-              onClick={onSkip}
-              className="rounded-full px-4 py-2 text-[13px] text-secondary transition-colors hover:bg-hover"
-            >
-              跳过
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-/** 「调整口味」弹窗 —— 与引导卡同一组 chips，额外提供清除偏好 */
+/** 「调整口味」弹窗 —— 沿用统一分类 chips，额外提供清除偏好 */
 function TastePreferencesModal({
   initial,
   onClose,
@@ -392,7 +339,6 @@ export function HomeView() {
   const prefs = taste.get()
   const selectedGenres = prefs.genres
   const tasteKey = selectedGenres.join(',')
-  const showOnboarding = shouldOfferTasteOnboarding(prefs)
   const tasteSubtitle =
     selectedGenres.length > 0
       ? `根据 ${selectedGenres.map(genreLabel).join(' · ')} 推荐`
@@ -578,17 +524,8 @@ export function HomeView() {
         </button>
       </div>
 
-      {/* 首次口味引导 —— 从未设置且未跳过时出现。
-          紧跟在标题下方、继续播放之前：引导是「新用户第一件事」，不该埋在
-          推荐歌曲区里（滚动到那里才能看到 = 基本会被忽略）。整页只保留这一处。 */}
-      {showOnboarding && (
-        <TasteOnboardingCard
-          onStart={(genres) => applyTaste(genres)}
-          onSkip={() => taste.skip()}
-        />
-      )}
-
-      {/* 首屏「随便听听」单卡三态自适应：未播主卡 / 播其他歌轻量待机 / 漫游激活态 */}
+      {/* 首屏「随便听听」单卡三态自适应：未播主卡 / 播其他歌轻量待机 / 漫游激活态
+          （首次未选口味的引导已收敛为 Shell 层居中弹窗，不再在首页顶部插入内嵌引导卡） */}
       <CasualListenCard
         variant={isCasualActive ? 'active' : current != null ? 'standby' : 'full'}
         selectedGenres={selectedGenres}

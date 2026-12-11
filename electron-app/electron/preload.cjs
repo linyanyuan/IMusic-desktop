@@ -85,4 +85,13 @@ contextBridge.exposeInMainWorld('imusicAPI', {
     ipcRenderer.on('imusic:navHistory', handler)
     return () => ipcRenderer.removeListener('imusic:navHistory', handler)
   },
+
+  // ---- 外部歌单一键导入（主进程 net.fetch，见 electron/playlistImportIpc.ts） ----
+  playlistImportResolve: (req) => ipcRenderer.invoke('imusic:playlistImportResolve', req),
+  playlistImportCancel: (requestId) => ipcRenderer.invoke('imusic:playlistImportCancel', requestId),
+  onPlaylistImportProgress: (callback) => {
+    const handler = (_event, progress) => callback(progress)
+    ipcRenderer.on('imusic:playlistImportProgress', handler)
+    return () => ipcRenderer.removeListener('imusic:playlistImportProgress', handler)
+  },
 })

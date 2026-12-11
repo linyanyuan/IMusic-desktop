@@ -19,13 +19,22 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { open, readFile, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { enqueueDownload } from './downloadQueue'
 
-const EXT = '.m4a'
+const LEGACY_EXT = '.m4a'
+const AUDIO_EXTS = ['.flac', '.mp3', '.m4a'] as const
 const PART_SUFFIX = '.part'
 const RECEIPT_SUFFIX = '.sha256'
+const MAX_FILENAME_BASE_BYTES = 180
+const MAX_TAGGED_BASE_BYTES = MAX_FILENAME_BASE_BYTES - 12
+const LEGACY_HASH_AUDIO_RE = /^[a-f0-9]{64}\.(?:flac|mp3|m4a)$/i
+const OWNED_PART_RE = /^([a-f0-9]{64})(?:\.(?:flac|mp3|m4a))?\.part$/i
+const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
+const SAFE_BASENAME_RE = /^[^/\\]+$/
+
+export type AudioContainerKind = 'mp4' | 'mp3' | 'flac'
 
 /** 本地缓存协议 scheme（cacheProtocol.ts 用它注册特权协议，audioUrlFor 用它拼 URL） */
 export const AUDIO_SCHEME = 'imusic-audio'
@@ -46,7 +55,7 @@ function cacheDir(): string {
   return dir
 }
 
-/** id 里可能带 : ? 等非法文件名字符 → sha256 文件名 */
+/** id 里可能带 : ? 等非法文件名字符 → sha256 索引键 / 协议 token */
 export function cacheKeyFor(id: string): string {
   return createHash('sha256').update(id).digest('hex')
 }
@@ -56,18 +65,168 @@ export function audioUrlFor(id: string): string {
   return `${AUDIO_SCHEME}://local/${cacheKeyFor(id)}`
 }
 
+/** 按嗅探到的音频容器返回真实扩展名 */
+export function extensionForKind(kind: AudioContainerKind): '.flac' | '.mp3' | '.m4a' {
+  switch (kind) {
+    case 'flac':
+      return '.flac'
+    case 'mp3':
+      return '.mp3'
+    case 'mp4':
+      return '.m4a'
+  }
+}
+
+export function isAudioFileName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return AUDIO_EXTS.some((ext) => lower.endsWith(ext))
+}
+
+function buildFileNameToKeyMap(index: CacheIndex): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const [key, entry] of Object.entries(index)) {
+    if (entry.fileName != null) {
+      map.set(entry.fileName.toLowerCase(), key)
+    }
+  }
+  return map
+}
+
+/** 仅将索引登记或旧版 64 位哈希命名的音频文件视为本应用托管的缓存文件，防止误删/误统计用户自有音乐 */
+export function isOwnedCacheAudioFile(
+  name: string,
+  fileNameToKey: ReadonlyMap<string, string>,
+): boolean {
+  if (!isAudioFileName(name)) return false
+  return fileNameToKey.has(name.toLowerCase()) || LEGACY_HASH_AUDIO_RE.test(name)
+}
+
+/** 按 UTF-8 字节上限安全截断，按码点遍历避免劈断 UTF-16 代理对（emoji 等） */
+export function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0 || input === '') return ''
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input
+  let out = ''
+  let used = 0
+  for (const ch of input) {
+    const charBytes = Buffer.byteLength(ch, 'utf8')
+    if (used + charBytes > maxBytes) break
+    out += ch
+    used += charBytes
+  }
+  return out
+}
+
+function isSafeRelativeFileName(name: string | undefined): name is string {
+  if (typeof name !== 'string') return false
+  const trimmed = name.trim()
+  if (trimmed === '' || trimmed === '.' || trimmed === '..') return false
+  // SAFE_BASENAME_RE 已禁止任何路径分隔符 (/ 与 \) 且上方已排除 '.' 与 '..'，
+  // 合法歌名可能包含省略号（如 "Wait... What - Artist.flac"），不应误拦截内部连续点号。
+  if (!SAFE_BASENAME_RE.test(trimmed)) return false
+  return true
+}
+
+/** 清理非法文件名字符，兼容 Windows / macOS / Linux 文件系统 */
+export function sanitizeDownloadFileName(raw: string): string {
+  let cleaned = raw
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/g, '')
+    .replace(/^[. ]+/g, '')
+  if (cleaned === '') return ''
+  if (Buffer.byteLength(cleaned, 'utf8') > MAX_FILENAME_BASE_BYTES) {
+    cleaned = truncateUtf8Bytes(cleaned, MAX_FILENAME_BASE_BYTES).replace(/[. ]+$/g, '')
+  }
+  if (cleaned === '') return ''
+  if (WINDOWS_RESERVED_NAME.test(cleaned)) {
+    cleaned = `${cleaned}_`
+  }
+  return cleaned
+}
+
+/** 生成人类可读且防冲突的下载文件名（如「天龙八部之宿敌 - 许嵩.flac」） */
+export function buildDownloadFileName(
+  dir: string,
+  cacheKey: string,
+  ext: '.flac' | '.mp3' | '.m4a',
+  meta?: CacheTrackMeta,
+  index?: CacheIndex,
+  ownedPath?: string | null,
+): string {
+  const title = sanitizeDownloadFileName(meta?.title ?? '')
+  const artist = sanitizeDownloadFileName(meta?.artist ?? '')
+  const rawBase =
+    title !== '' && artist !== ''
+      ? `${title} - ${artist}`
+      : title !== ''
+        ? title
+        : cacheKey
+  const base = sanitizeDownloadFileName(rawBase) || cacheKey
+
+  const knownIndex = index ?? readCacheIndex(dir)
+  const ownedByOther = (candidate: string): boolean => {
+    const lower = candidate.toLowerCase()
+    for (const [k, entry] of Object.entries(knownIndex)) {
+      if (k === cacheKey) continue
+      if (entry.fileName != null && entry.fileName.toLowerCase() === lower) {
+        return true
+      }
+    }
+    const candidatePath = join(dir, candidate)
+    if (ownedPath != null && candidatePath.toLowerCase() === ownedPath.toLowerCase()) {
+      return false
+    }
+    return existsSync(candidatePath)
+  }
+
+  const primary = `${base}${ext}`
+  if (!ownedByOther(primary)) return primary
+
+  const shortTag = cacheKey.slice(0, 6)
+  const trimmedBase = truncateUtf8Bytes(base, MAX_TAGGED_BASE_BYTES).replace(/[. ]+$/g, '')
+  if (trimmedBase !== '') {
+    const tagged = `${trimmedBase} (${shortTag})${ext}`
+    if (!ownedByOther(tagged)) return tagged
+  }
+  return `${cacheKey}${ext}`
+}
+
+/** 定位某条缓存的真实磁盘路径：优先走索引里的可读 fileName，其次回落旧版 <token>.<ext> */
+export function resolveCacheFileIn(
+  dir: string,
+  token: string,
+  index?: CacheIndex,
+): string | null {
+  const entry = (index ?? readCacheIndex(dir))[token]
+  if (entry?.fileName != null && isSafeRelativeFileName(entry.fileName)) {
+    const indexedPath = join(dir, entry.fileName)
+    if (existsSync(indexedPath)) return indexedPath
+  }
+  for (const ext of AUDIO_EXTS) {
+    const legacy = join(dir, `${token}${ext}`)
+    if (existsSync(legacy)) return legacy
+  }
+  return null
+}
+
+function partPathForTokenIn(dir: string, token: string): string {
+  return join(dir, `${token}${PART_SUFFIX}`)
+}
+
 export function cachePathFor(id: string): string {
   return cachePathForToken(cacheKeyFor(id))
 }
 
-/** 已经是 cache key（token）时直接拼路径；协议层用它，保证与 getOrDownload 同目录 */
+/** 已经是 cache key（token）时直接解析真实路径；协议层用它，保证与 getOrDownload 同目录 */
 export function cachePathForToken(token: string): string {
-  return cachePathForTokenIn(cacheDir(), token)
+  const dir = cacheDir()
+  return resolveCacheFileIn(dir, token) ?? cachePathForTokenIn(dir, token)
 }
 
-/** 纯函数版：显式给缓存目录，便于单测（cachePathForToken 只是它的薄封装） */
+/** 纯函数版：显式给缓存目录的旧版哈希路径，便于单测兼容 */
 export function cachePathForTokenIn(dir: string, token: string): string {
-  return join(dir, `${token}${EXT}`)
+  return join(dir, `${token}${LEGACY_EXT}`)
 }
 
 function receiptPathFor(filePath: string): string {
@@ -135,8 +294,18 @@ export interface IntegrityReport {
   kind?: 'mp4' | 'mp3' | 'flac'
 }
 
+export interface VerifyFileOptions {
+  /** 从 cache-index.json 读取的预期 sha256；提供时不再依赖/写入磁盘 .sha256 杂文件 */
+  expectedSha256?: string
+  /** 为 true 时不落盘 .sha256 文件 */
+  skipWriteReceipt?: boolean
+}
+
 /** 校验一个已完成文件；ok=false 时给出原因。异步 IO，不阻塞主进程事件循环 */
-export async function verifyCachedFile(filePath: string): Promise<IntegrityReport> {
+export async function verifyCachedFile(
+  filePath: string,
+  opts?: VerifyFileOptions,
+): Promise<IntegrityReport> {
   let size: number
   try {
     size = (await stat(filePath)).size
@@ -148,6 +317,14 @@ export async function verifyCachedFile(filePath: string): Promise<IntegrityRepor
   const kind = await sniffContainerKind(filePath)
   if (kind === 'unknown') return { ok: false, reason: 'bad-container-header' }
 
+  const actual = await sha256File(filePath)
+  if (opts?.expectedSha256 != null && /^[a-f0-9]{64}$/i.test(opts.expectedSha256)) {
+    if (opts.expectedSha256.toLowerCase() !== actual) {
+      return { ok: false, reason: 'sha256-mismatch' }
+    }
+    return { ok: true, sha256: actual, kind }
+  }
+
   const receiptPath = receiptPathFor(filePath)
   let expected: string | null = null
   try {
@@ -155,14 +332,38 @@ export async function verifyCachedFile(filePath: string): Promise<IntegrityRepor
   } catch {
     expected = null
   }
-  const actual = await sha256File(filePath)
   if (expected !== null) {
     if (expected !== actual) return { ok: false, reason: 'sha256-mismatch' }
     return { ok: true, sha256: actual, kind }
   }
-  // 无 receipt（旧缓存）：补写一份，本次视为可信（内容头已对）
-  await writeFile(receiptPath, actual, 'utf8')
+  // 无 receipt（旧缓存）：未禁用时补写一份，本次视为可信（内容头已对）
+  if (opts?.skipWriteReceipt !== true) {
+    await writeFile(receiptPath, actual, 'utf8')
+  }
   return { ok: true, sha256: actual, kind }
+}
+
+/** 协议层专用：按 token 解析真实路径、校验完整性并返回 MIME */
+export async function resolveVerifiedAudioByTokenIn(
+  dir: string,
+  token: string,
+): Promise<{ path: string; kind: AudioContainerKind } | null> {
+  const index = readCacheIndex(dir)
+  const filePath = resolveCacheFileIn(dir, token, index)
+  if (filePath == null) return null
+  const expectedSha256 = index[token]?.sha256
+  const report = await verifyCachedFile(
+    filePath,
+    expectedSha256 != null ? { expectedSha256, skipWriteReceipt: true } : undefined,
+  )
+  if (!report.ok || report.kind == null) return null
+  return { path: filePath, kind: report.kind }
+}
+
+export function resolveVerifiedAudioByToken(
+  token: string,
+): Promise<{ path: string; kind: AudioContainerKind } | null> {
+  return resolveVerifiedAudioByTokenIn(cacheDir(), token)
 }
 
 // ---------------- 下载 + 入库 ----------------
@@ -221,15 +422,50 @@ export function cancelDownload(id: string): boolean {
   activeDownloadControllers.delete(id)
   controller.abort(createCancelledError())
   // 尽力清理 .part；若写流尚未关闭导致 EBUSY，performDownload 的 catch 会再次清理
-  try {
-    rmSync(`${cachePathFor(id)}${PART_SUFFIX}`, { force: true })
-  } catch {
-    // ignore
+  const key = cacheKeyFor(id)
+  const dir = cacheDir()
+  for (const candidate of [partPathForTokenIn(dir, key), `${cachePathForTokenIn(dir, key)}${PART_SUFFIX}`]) {
+    try {
+      rmSync(candidate, { force: true })
+    } catch {
+      // ignore
+    }
   }
   return true
 }
 
-/** 命中返回路径；未命中/损坏则重下。headers 由调用方传入（B 站 Referer）。
+function qualityRank(q: CacheAudioQuality | undefined): number {
+  switch (q) {
+    case 'lossless':
+      return 3
+    case 'high':
+      return 2
+    case 'standard':
+      return 1
+    default:
+      return 0
+  }
+}
+
+/** 已有缓存是否需要按本次请求的更高音质重新下载（例如旧版在线缓存的 M4A 升级为无损 FLAC） */
+function shouldUpgradeCachedFile(
+  existingKind: AudioContainerKind | undefined,
+  existingEntry: CachedTrack | undefined,
+  requestedMeta: CacheTrackMeta | undefined,
+): boolean {
+  const requestedQuality = requestedMeta?.quality
+  if (requestedQuality == null) return false
+  const existingRank = qualityRank(existingEntry?.quality)
+  const requestedRank = qualityRank(requestedQuality)
+  if (requestedRank > existingRank) {
+    // 已有文件本身已经是 FLAC 时无需重复下载
+    if (existingKind === 'flac') return false
+    return true
+  }
+  return false
+}
+
+/** 命中返回路径；未命中/损坏/需升级音质则重下。headers 由调用方传入（B 站 Referer）。
  *  同一 id 的并发调用会被串行化（复用同一下载 Promise）。
  *  meta 可选：给了就写进元数据索引（离线缓存列表），旧调用不传也能用。 */
 export function getOrDownload(
@@ -253,27 +489,102 @@ async function performDownload(
   headers: Record<string, string>,
   meta?: CacheTrackMeta,
 ): Promise<CacheEntry> {
-  const finalPath = cachePathFor(id)
+  const dir = cacheDir()
+  const key = cacheKeyFor(id)
   const controller = new AbortController()
   activeDownloadControllers.set(id, controller)
 
   try {
-    const existing = await verifyCachedFile(finalPath).catch(() => ({ ok: false }) as IntegrityReport)
-    if (existing.ok) {
-      const bytes = statSync(finalPath).size
-      const format = existing.kind != null ? formatLabelForKind(existing.kind) : undefined
-      // 命中也要落索引：旧缓存（索引引入前下的）第一次播放即补上元数据
-      recordCacheEntry(cacheDir(), id, bytes, meta, format)
-      return { id, path: finalPath, bytes, ...(format ? { format } : {}) }
+    const initialIndex = readCacheIndex(dir)
+    const existingEntry = initialIndex[key]
+    const existingPath = resolveCacheFileIn(dir, key, initialIndex)
+
+    if (existingPath != null) {
+      const existingReport = await verifyCachedFile(
+        existingPath,
+        existingEntry?.sha256 != null
+          ? { expectedSha256: existingEntry.sha256, skipWriteReceipt: true }
+          : { skipWriteReceipt: true },
+      ).catch(() => ({ ok: false }) as IntegrityReport)
+
+      if (
+        existingReport.ok &&
+        existingReport.kind != null &&
+        !shouldUpgradeCachedFile(existingReport.kind, existingEntry, meta)
+      ) {
+        const ext = extensionForKind(existingReport.kind)
+        let activePath = existingPath
+        let activeFileName = existingEntry?.fileName
+        const isLegacyHashPath =
+          activePath.toLowerCase() === join(dir, `${key}${LEGACY_EXT}`).toLowerCase() ||
+          activePath.toLowerCase() === join(dir, `${key}${ext}`).toLowerCase()
+
+        // 若已有缓存仍是旧版哈希文件名或后缀不匹配，趁命中直接迁移为可读文件名 + 真实后缀
+        if (
+          (isLegacyHashPath || !activePath.toLowerCase().endsWith(ext)) &&
+          nonEmpty(meta?.title ?? existingEntry?.title) != null
+        ) {
+          const targetName = buildDownloadFileName(
+            dir,
+            key,
+            ext,
+            meta ?? {
+              title: existingEntry?.title ?? '',
+              artist: existingEntry?.artist ?? '',
+              source: existingEntry?.source ?? '',
+            },
+            initialIndex,
+            existingPath,
+          )
+          const targetPath = join(dir, targetName)
+          if (targetPath !== existingPath) {
+            try {
+              renameSync(existingPath, targetPath)
+              activePath = targetPath
+              activeFileName = targetName
+              try {
+                rmSync(receiptPathFor(existingPath), { force: true })
+              } catch {
+                // 旧 receipt 清理失败不影响已成功迁移的文件
+              }
+            } catch {
+              // 文件被占用等情况不阻断播放，保留原路径
+              activeFileName = existingEntry?.fileName ?? basename(activePath)
+            }
+          } else {
+            activePath = targetPath
+            activeFileName = targetName
+          }
+        } else if (activeFileName == null) {
+          activeFileName = basename(activePath)
+        }
+
+        const bytes = statSync(activePath).size
+        const format = formatLabelForKind(existingReport.kind)
+        recordCacheEntry(dir, id, bytes, meta, {
+          detectedFormat: format,
+          fileName: activeFileName,
+          sha256: existingReport.sha256,
+        })
+        return { id, path: activePath, bytes, ...(format ? { format } : {}) }
+      }
+
+      if (controller.signal.aborted) {
+        throw createCancelledError()
+      }
+
+      // 损坏文件立即清掉；有效但准备升级音质的旧文件留到新文件原子落盘后再清，防止升级失败丢失原离线曲目
+      if (!existingReport.ok) {
+        rmSync(existingPath, { force: true })
+        rmSync(receiptPathFor(existingPath), { force: true })
+      }
     }
+
     if (controller.signal.aborted) {
       throw createCancelledError()
     }
-    // 损坏文件清掉重来
-    rmSync(finalPath, { force: true })
-    rmSync(receiptPathFor(finalPath), { force: true })
 
-    const partPath = `${finalPath}${PART_SUFFIX}`
+    const partPath = partPathForTokenIn(dir, key)
     rmSync(partPath, { force: true })
 
     let result
@@ -321,9 +632,37 @@ async function performDownload(
     }
 
     const format = formatLabelForKind(kind)
+    const ext = extensionForKind(kind)
+    const latestIndex = readCacheIndex(dir)
+    const finalFileName = buildDownloadFileName(dir, key, ext, meta, latestIndex, existingPath)
+    const finalPath = join(dir, finalFileName)
+
     renameSync(partPath, finalPath)
-    writeFileSync(receiptPathFor(finalPath), digest, 'utf8')
-    recordCacheEntry(cacheDir(), id, result.bytes, meta, format)
+    // 校验哈希即将写入 cache-index.json，清理残留旧文件与旧 .sha256 杂文件均为 best-effort，不阻断新索引落盘
+    try {
+      rmSync(receiptPathFor(finalPath), { force: true })
+    } catch {
+      // ignore
+    }
+    if (existingPath != null && existingPath.toLowerCase() !== finalPath.toLowerCase()) {
+      try {
+        rmSync(existingPath, { force: true })
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(receiptPathFor(existingPath), { force: true })
+      } catch {
+        // ignore
+      }
+    }
+
+    recordCacheEntry(dir, id, result.bytes, meta, {
+      detectedFormat: format,
+      fileName: finalFileName,
+      sha256: digest,
+      overwriteQuality: true,
+    })
     return { id, path: finalPath, bytes: result.bytes, format }
   } finally {
     if (activeDownloadControllers.get(id) === controller) {
@@ -351,6 +690,10 @@ export interface CachedTrack {
   quality?: CacheAudioQuality
   /** 封面 URL（离线列表展示用），旧索引缺省 */
   coverUrl?: string
+  /** 实际落盘的相对文件名（如「天龙八部之宿敌 - 许嵩.flac」），旧索引缺省 */
+  fileName?: string
+  /** 文件内容 sha256 校验值，旧索引缺省（旧索引走独立 .sha256 文件） */
+  sha256?: string
 }
 
 /** cacheKey（cacheKeyFor(id)）→ 元数据 */
@@ -390,6 +733,10 @@ function isCachedTrack(value: unknown): value is CachedTrack {
   if (v.format !== undefined && typeof v.format !== 'string') return false
   if (v.quality !== undefined && !isValidQuality(v.quality)) return false
   if (v.coverUrl !== undefined && typeof v.coverUrl !== 'string') return false
+  if (v.fileName !== undefined && !isSafeRelativeFileName(v.fileName as string)) return false
+  if (v.sha256 !== undefined && (typeof v.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(v.sha256))) {
+    return false
+  }
   return true
 }
 
@@ -486,7 +833,8 @@ export function pruneCacheIndex(dir: string): CacheIndex {
   const kept: CacheIndex = {}
   let dropped = false
   for (const [key, entry] of Object.entries(index)) {
-    if (fileHasContent(cachePathForTokenIn(dir, key))) kept[key] = entry
+    const filePath = resolveCacheFileIn(dir, key, index)
+    if (filePath != null && fileHasContent(filePath)) kept[key] = entry
     else dropped = true
   }
   if (dropped) writeCacheIndex(dir, kept)
@@ -503,7 +851,9 @@ function sameTrack(a: CachedTrack, b: CachedTrack): boolean {
     a.cachedAt === b.cachedAt &&
     a.format === b.format &&
     a.quality === b.quality &&
-    a.coverUrl === b.coverUrl
+    a.coverUrl === b.coverUrl &&
+    a.fileName === b.fileName &&
+    a.sha256 === b.sha256
   )
 }
 
@@ -518,26 +868,38 @@ function recordCacheEntry(
   id: string,
   bytes: number,
   meta?: CacheTrackMeta,
-  detectedFormat?: string,
+  extra?: {
+    detectedFormat?: string
+    fileName?: string
+    sha256?: string
+    overwriteQuality?: boolean
+  },
 ): void {
   const key = cacheKeyFor(id)
   // 整表只读一次：下面用同一个索引对象落盘，不再让 upsert 重读一遍
   const index = readCacheIndex(dir)
   const existing = index[key]
-  const format =
-    nonEmpty(existing?.format) ?? nonEmpty(detectedFormat) ?? nonEmpty(meta?.format)
-  const quality = existing?.quality ?? meta?.quality
-  const coverUrl = nonEmpty(existing?.coverUrl) ?? nonEmpty(meta?.coverUrl)
+  const format = extra?.overwriteQuality
+    ? nonEmpty(extra.detectedFormat) ?? nonEmpty(meta?.format) ?? nonEmpty(existing?.format)
+    : nonEmpty(extra?.detectedFormat) ?? nonEmpty(existing?.format) ?? nonEmpty(meta?.format)
+  const quality = extra?.overwriteQuality
+    ? meta?.quality ?? existing?.quality
+    : existing?.quality ?? meta?.quality
+  const coverUrl = nonEmpty(meta?.coverUrl) ?? nonEmpty(existing?.coverUrl)
+  const fileName = nonEmpty(extra?.fileName) ?? nonEmpty(existing?.fileName)
+  const sha256 = nonEmpty(extra?.sha256) ?? nonEmpty(existing?.sha256)
   const entry: CachedTrack = {
     id,
     title: nonEmpty(meta?.title) ?? existing?.title ?? '',
     artist: nonEmpty(meta?.artist) ?? existing?.artist ?? '',
     source: nonEmpty(meta?.source) ?? existing?.source ?? '',
     bytes,
-    cachedAt: existing?.cachedAt ?? Date.now(),
+    cachedAt: extra?.overwriteQuality ? Date.now() : existing?.cachedAt ?? Date.now(),
     ...(format !== undefined ? { format } : {}),
     ...(quality !== undefined ? { quality } : {}),
     ...(coverUrl !== undefined ? { coverUrl } : {}),
+    ...(fileName !== undefined ? { fileName } : {}),
+    ...(sha256 !== undefined ? { sha256 } : {}),
   }
   if (existing != null && sameTrack(existing, entry)) return
   writeIndexEntry(dir, index, key, entry)
@@ -552,7 +914,9 @@ export function lookupCachedIn(
   id: string,
 ): { url: string; bytes: number } | null {
   try {
-    const bytes = statSync(cachePathForTokenIn(dir, cacheKeyFor(id))).size
+    const filePath = resolveCacheFileIn(dir, cacheKeyFor(id))
+    if (filePath == null) return null
+    const bytes = statSync(filePath).size
     if (bytes <= 0) return null
     return { url: audioUrlFor(id), bytes }
   } catch {
@@ -576,7 +940,8 @@ export function listCached(): CachedTrack[] {
 /** 删缓存文件 + 校验 receipt + 索引项；返回之前是否真有缓存文件 */
 export function removeCachedIn(dir: string, id: string): boolean {
   const key = cacheKeyFor(id)
-  const filePath = cachePathForTokenIn(dir, key)
+  const index = readCacheIndex(dir)
+  const filePath = resolveCacheFileIn(dir, key, index) ?? cachePathForTokenIn(dir, key)
   const existed = existsSync(filePath)
   rmSync(filePath, { force: true })
   rmSync(receiptPathFor(filePath), { force: true })
@@ -618,55 +983,197 @@ export function revealCachedItem(id: string): boolean {
 
 // ---------------- 统计/清理 ----------------
 
-export function cacheStats(): { fileCount: number; totalBytes: number; directory: string } {
-  let fileCount = 0
-  let totalBytes = 0
-  for (const name of readdirSync(cacheDir())) {
-    if (!name.endsWith(EXT)) continue
-    fileCount += 1
-    totalBytes += statSync(join(cacheDir(), name)).size
+function collectActiveDownloadKeys(): Set<string> {
+  const keys = new Set<string>()
+  for (const id of activeDownloadControllers.keys()) {
+    keys.add(cacheKeyFor(id).toLowerCase())
   }
-  return { fileCount, totalBytes, directory: cacheDir() }
+  for (const id of inflight.keys()) {
+    keys.add(cacheKeyFor(id).toLowerCase())
+  }
+  return keys
 }
 
-export function clearCache(): { removed: number; freedBytes: number } {
-  const dir = cacheDir()
+function ownedKeyForAudioName(
+  name: string,
+  fileNameToKey: ReadonlyMap<string, string>,
+): string | null {
+  const mapped = fileNameToKey.get(name.toLowerCase())
+  if (mapped != null) return mapped
+  if (!LEGACY_HASH_AUDIO_RE.test(name)) return null
+  const ext = AUDIO_EXTS.find((candidate) => name.toLowerCase().endsWith(candidate))
+  return ext != null ? name.slice(0, -ext.length).toLowerCase() : null
+}
+
+export function cacheStatsIn(dir: string): { fileCount: number; totalBytes: number; directory: string } {
+  if (!existsSync(dir)) return { fileCount: 0, totalBytes: 0, directory: dir }
+  const index = readCacheIndex(dir)
+  const fileNameToKey = buildFileNameToKeyMap(index)
+  let fileCount = 0
+  let totalBytes = 0
+  for (const name of readdirSync(dir)) {
+    if (!isOwnedCacheAudioFile(name, fileNameToKey)) continue
+    try {
+      const st = statSync(join(dir, name))
+      if (!st.isFile()) continue
+      fileCount += 1
+      totalBytes += st.size
+    } catch {
+      // 文件可能在统计期间被并发删除
+    }
+  }
+  return { fileCount, totalBytes, directory: dir }
+}
+
+export function cacheStats(): { fileCount: number; totalBytes: number; directory: string } {
+  return cacheStatsIn(cacheDir())
+}
+
+export function clearCacheIn(
+  dir: string,
+  activeKeys?: ReadonlySet<string>,
+): { removed: number; freedBytes: number } {
+  if (!existsSync(dir)) return { removed: 0, freedBytes: 0 }
+  const activeKeySet = new Set<string>()
+  if (activeKeys != null) {
+    for (const k of activeKeys) activeKeySet.add(k.toLowerCase())
+  }
+
+  const index = readCacheIndex(dir)
+  const fileNameToKey = buildFileNameToKeyMap(index)
   let removed = 0
   let freedBytes = 0
+  const removedKeys = new Set<string>()
+
   for (const name of readdirSync(dir)) {
-    // 索引文件单独特判：随目录一起清空，不留空索引
-    // （残留的 cache-index.json.tmp 走下面的通用分支删掉，不会变成永不清理的垃圾）
-    if (name === CACHE_INDEX_FILE) continue
+    if (name === CACHE_INDEX_FILE || name === CACHE_INDEX_TMP_FILE) continue
     const p = join(dir, name)
-    if (name.endsWith(EXT)) {
-      freedBytes += statSync(p).size
+
+    if (isOwnedCacheAudioFile(name, fileNameToKey)) {
+      const key = ownedKeyForAudioName(name, fileNameToKey)
+      if (key != null && activeKeySet.has(key.toLowerCase())) continue
+      let size = 0
+      try {
+        const st = statSync(p)
+        if (!st.isFile()) continue
+        size = st.size
+      } catch {
+        continue
+      }
+      try {
+        rmSync(p, { force: true })
+      } catch {
+        continue
+      }
+      try {
+        rmSync(receiptPathFor(p), { force: true })
+      } catch {
+        // ignore
+      }
+      freedBytes += size
       removed += 1
+      if (key != null) removedKeys.add(key)
+      continue
     }
-    rmSync(p, { force: true })
+
+    if (name.toLowerCase().endsWith(RECEIPT_SUFFIX)) {
+      const baseAudioName = name.slice(0, -RECEIPT_SUFFIX.length)
+      if (isOwnedCacheAudioFile(baseAudioName, fileNameToKey)) {
+        const key = ownedKeyForAudioName(baseAudioName, fileNameToKey)
+        if (key != null && activeKeySet.has(key.toLowerCase())) continue
+        try {
+          rmSync(p, { force: true })
+        } catch {
+          // ignore
+        }
+      }
+      continue
+    }
+
+    const partMatch = OWNED_PART_RE.exec(name)
+    if (partMatch != null) {
+      const token = partMatch[1].toLowerCase()
+      if (activeKeySet.has(token)) continue
+      try {
+        rmSync(p, { force: true })
+      } catch {
+        // ignore
+      }
+    }
   }
-  rmSync(cacheIndexPathIn(dir), { force: true })
+
+  const remaining: CacheIndex = {}
+  for (const [key, entry] of Object.entries(index)) {
+    if (removedKeys.has(key)) continue
+    if (activeKeySet.has(key.toLowerCase()) || resolveCacheFileIn(dir, key, index) != null) {
+      remaining[key] = entry
+    }
+  }
+  if (Object.keys(remaining).length > 0) {
+    writeCacheIndex(dir, remaining)
+  } else {
+    try {
+      rmSync(cacheIndexPathIn(dir), { force: true })
+    } catch {
+      // ignore
+    }
+    if (activeKeySet.size === 0) {
+      try {
+        rmSync(cacheIndexTmpPathIn(dir), { force: true })
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   return { removed, freedBytes }
 }
 
-/** 按 mtime 清理超过 maxAgeMs 的条目 */
-export function clearExpired(maxAgeMs: number): { removed: number } {
-  const dir = cacheDir()
+export function clearCache(): { removed: number; freedBytes: number } {
+  return clearCacheIn(cacheDir(), collectActiveDownloadKeys())
+}
+
+/** 按 mtime 清理超过 maxAgeMs 的本应用托管缓存条目（不触碰用户自有音乐文件） */
+export function clearExpiredIn(dir: string, maxAgeMs: number): { removed: number } {
+  if (!existsSync(dir)) return { removed: 0 }
   const cutoff = Date.now() - maxAgeMs
+  const index = readCacheIndex(dir)
+  const fileNameToKey = buildFileNameToKeyMap(index)
   let removed = 0
-  // 文件名就是 cacheKey（token）；先只收集，循环结束后一次性改索引并落盘
   const expiredKeys: string[] = []
   for (const name of readdirSync(dir)) {
-    if (!name.endsWith(EXT)) continue
+    if (!isOwnedCacheAudioFile(name, fileNameToKey)) continue
     const p = join(dir, name)
-    if (statSync(p).mtimeMs < cutoff) {
-      rmSync(p, { force: true })
-      rmSync(receiptPathFor(p), { force: true })
-      expiredKeys.push(name.slice(0, -EXT.length))
+    let mtimeMs: number
+    try {
+      const st = statSync(p)
+      if (!st.isFile()) continue
+      mtimeMs = st.mtimeMs
+    } catch {
+      continue
+    }
+    if (mtimeMs < cutoff) {
+      try {
+        rmSync(p, { force: true })
+      } catch {
+        continue
+      }
+      try {
+        rmSync(receiptPathFor(p), { force: true })
+      } catch {
+        // ignore
+      }
+      const key = ownedKeyForAudioName(name, fileNameToKey)
+      if (key != null) expiredKeys.push(key)
       removed += 1
     }
   }
   removeCacheIndexEntries(dir, expiredKeys)
   return { removed }
+}
+
+export function clearExpired(maxAgeMs: number): { removed: number } {
+  return clearExpiredIn(cacheDir(), maxAgeMs)
 }
 
 /** 作废某曲缓存（文件 + receipt + 索引项）；返回之前是否存在 */

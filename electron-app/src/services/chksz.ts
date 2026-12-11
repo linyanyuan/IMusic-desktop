@@ -148,7 +148,12 @@ type UrlAttempt =
 /** 调用方已选出播放地址，不再需要此请求；不能当作网络错误或 Key 失效。 */
 class ChkszRequestCancelledError extends Error {}
 /** 单次请求的超时；与配置/额度错误区分，允许继续尝试下一档。 */
-class ChkszRequestTimeoutError extends Error {}
+export class ChkszRequestTimeoutError extends Error {
+  constructor(message?: string) {
+    super(message)
+    this.name = 'ChkszRequestTimeoutError'
+  }
+}
 
 const DEFAULT_HEADERS: Record<string, string> = {
   'User-Agent':
@@ -284,6 +289,9 @@ export class ChkszMusicClient {
   /** 每档有独立上限，不能让单档请求吃完整轮预算、饿死下一档。 */
   static readonly crossSourcePlaybackAttemptTimeout = 5000
   static readonly crossSourcePlaybackTimeout = 15000
+  /** 下载模式跨源（QQ/酷狗）无损链接生成偏慢，放宽单档与总超时以对齐网易云下载 */
+  static readonly crossSourceDownloadAttemptTimeout = 10000
+  static readonly crossSourceDownloadTimeout = 20000
 
   /** 下载专用跨源音质阶梯（由高到低逐档降级） */
   static readonly crossSourceDownloadLadders: Record<DownloadQuality, readonly ChkszMusicSize[]> = {
@@ -898,7 +906,7 @@ export class ChkszMusicClient {
     ladder: readonly ChkszMusicSize[],
   ): Promise<PlaybackUrl> {
     const source = qqMid != null ? 'QQ' : '酷狗'
-    const deadline = Date.now() + ChkszMusicClient.crossSourcePlaybackTimeout
+    const deadline = Date.now() + ChkszMusicClient.crossSourceDownloadTimeout
     let lastUpstreamError: unknown = null
     for (const size of ladder) {
       const remainingMs = deadline - Date.now()
@@ -907,7 +915,7 @@ export class ChkszMusicClient {
       try {
         const options = {
           size,
-          timeoutMs: Math.min(remainingMs, ChkszMusicClient.crossSourcePlaybackAttemptTimeout),
+          timeoutMs: Math.min(remainingMs, ChkszMusicClient.crossSourceDownloadAttemptTimeout),
         }
         const detail =
           qqMid != null
@@ -934,7 +942,7 @@ export class ChkszMusicClient {
     if (lastUpstreamError != null) throw lastUpstreamError
     if (Date.now() >= deadline) {
       throw new ChkszRequestTimeoutError(
-        `ChKSz ${source} 取链超时 (${ChkszMusicClient.crossSourcePlaybackTimeout}ms)`,
+        `ChKSz ${source} 取链超时 (${ChkszMusicClient.crossSourceDownloadTimeout}ms)`,
       )
     }
     throw new Error(`ChKSz 未返回播放地址 (${songId})`)

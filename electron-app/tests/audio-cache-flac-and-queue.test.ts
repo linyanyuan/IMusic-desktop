@@ -11,8 +11,10 @@ import test from 'node:test'
 import {
   cacheIndexPathIn,
   cacheKeyFor,
+  downloadToCache,
   formatLabelForKind,
   readCacheIndex,
+  setCacheDirectory,
   sniffContainerKind,
   verifyCachedFile,
   writeCacheIndex,
@@ -313,4 +315,96 @@ test('enqueueDownload 支持下载中途通过 AbortSignal 取消并释放并发
 
 test('AUTO_CHECK_THROTTLE_MS 为 4 小时', () => {
   assert.equal(AUTO_CHECK_THROTTLE_MS, 4 * 60 * 60 * 1000)
+})
+
+// ---------------- 5. 无损降级音源不无限重下，旧/低音质缓存仍正常升级 ----------------
+
+test('downloadToCache: 已以 lossless 落盘的降级 M4A 再次请求 lossless 直接命中不重下，旧缓存/低音质缓存仍升级', async () => {
+  const { dir, cleanup } = makeTempDir()
+  const fakeM4a = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x18]),
+    Buffer.from('ftypM4A ', 'ascii'),
+    Buffer.alloc(64, 5),
+  ])
+  const fakeFlac = Buffer.concat([Buffer.from('fLaC', 'ascii'), Buffer.alloc(64, 6)])
+  let downgradeHits = 0
+  let upgradeHits = 0
+  const server = await startTestServer((req, res) => {
+    if (req.url === '/downgraded-m4a') {
+      downgradeHits += 1
+      res.writeHead(200, { 'Content-Length': String(fakeM4a.length) })
+      res.end(fakeM4a)
+      return
+    }
+    upgradeHits += 1
+    res.writeHead(200, { 'Content-Length': String(fakeFlac.length) })
+    res.end(fakeFlac)
+  })
+
+  try {
+    setCacheDirectory(dir)
+    const downgradedId = 'bili:downgraded-1'
+    const first = await downloadToCache(
+      {
+        id: downgradedId,
+        title: '无损降级曲',
+        artist: 'UP主',
+        source: 'bilibili',
+        quality: 'lossless',
+      },
+      `${server.url}/downgraded-m4a`,
+      {},
+    )
+    assert.equal(first.format, 'M4A')
+    assert.equal(downgradeHits, 1)
+
+    // 第二次同样请求 lossless：上游只有 M4A 且已以 lossless 入库，应直接命中缓存不再重下
+    const second = await downloadToCache(
+      {
+        id: downgradedId,
+        title: '无损降级曲',
+        artist: 'UP主',
+        source: 'bilibili',
+        quality: 'lossless',
+      },
+      `${server.url}/downgraded-m4a`,
+      {},
+    )
+    assert.equal(second.format, 'M4A')
+    assert.equal(downgradeHits, 1, '已按 lossless 入库的降级缓存不应反复重下')
+
+    // 旧缓存（索引中无 quality 字段）请求 lossless 时，仍应触发升级为 FLAC
+    const legacyId = 'netease:legacy-upgrade-1'
+    const legacyKey = cacheKeyFor(legacyId)
+    const legacyFile = '旧缓存曲 - 歌手.m4a'
+    writeFileSync(join(dir, legacyFile), fakeM4a)
+    writeCacheIndex(dir, {
+      ...readCacheIndex(dir),
+      [legacyKey]: {
+        id: legacyId,
+        title: '旧缓存曲',
+        artist: '歌手',
+        source: 'netease',
+        bytes: fakeM4a.length,
+        cachedAt: Date.now() - 10_000,
+        fileName: legacyFile,
+      },
+    })
+    const upgraded = await downloadToCache(
+      {
+        id: legacyId,
+        title: '旧缓存曲',
+        artist: '歌手',
+        source: 'netease',
+        quality: 'lossless',
+      },
+      `${server.url}/upgraded-flac`,
+      {},
+    )
+    assert.equal(upgraded.format, 'FLAC')
+    assert.equal(upgradeHits, 1, '无 quality 的旧 M4A 缓存请求 lossless 应触发升级')
+  } finally {
+    await server.close()
+    cleanup()
+  }
 })

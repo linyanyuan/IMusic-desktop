@@ -10,45 +10,116 @@
 
 import { Modal } from './Modal'
 import {
+  clampProgressRatio,
   dismissUpdate,
   downloadUpdate,
   installAndQuit,
+  isUpdateDialogVisible,
   skipCurrentUpdate,
   useUpdateState,
+  type UpdateState,
 } from '../state/update'
 
 function formatSize(bytes: number): string {
-  if (bytes <= 0) return '0 MB'
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB'
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function formatSpeed(bytesPerSec: number | null): string | null {
+  if (bytesPerSec == null || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return null
+  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(0)} KB/s`
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
+}
+
+function progressPhaseLabel(phase: UpdateProgressPhase, mode: UpdateDownloadMode): string {
+  if (phase === 'preparing') return '准备下载'
+  if (phase === 'verifying') return '校验完整性'
+  if (mode === 'diff') return '增量更新（仅下载变化部分）'
+  return '下载完整安装包'
+}
+
+function resolveDialogTitle(state: UpdateState): string {
+  if (state.kind === 'available') return `发现新版本 v${state.manifest.version}`
+  if (state.kind === 'downloading') {
+    return state.phase === 'verifying' ? '正在校验安装包' : '正在下载更新'
+  }
+  if (state.kind === 'downloaded') return '下载完成，可以更新'
+  return '更新失败'
 }
 
 function ChangelogBox({ text, subtitle }: { text: string | null; subtitle?: string }) {
   return (
     <div className="space-y-2">
       {subtitle != null && <p className="text-[13px] text-accent">{subtitle}</p>}
-      <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-black/5 bg-hover p-3 text-[14px] leading-relaxed text-secondary">
+      <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-md border border-subtle bg-hover p-3 text-[14px] leading-relaxed text-secondary">
         {text != null && text.trim().length > 0 ? text : '暂无更新说明'}
       </div>
     </div>
   )
 }
 
-function ProgressBody({ received, total }: { received: number; total: number | null }) {
-  const fraction = total != null && total > 0 ? received / total : null
+function ProgressBody({
+  received,
+  total,
+  phase,
+  mode,
+  speedBytesPerSec,
+}: {
+  received: number
+  total: number | null
+  phase: UpdateProgressPhase
+  mode: UpdateDownloadMode
+  speedBytesPerSec: number | null
+}) {
+  const ratio = phase === 'downloading' ? clampProgressRatio(received, total) : null
+  const isIndeterminate = phase === 'preparing' || (phase === 'downloading' && ratio == null)
+  let percent: number | null = null
+  if (phase === 'verifying') percent = 100
+  else if (ratio != null) percent = Math.round(ratio * 100)
+  const speedText = phase === 'downloading' ? formatSpeed(speedBytesPerSec) : null
+  const clampedReceived =
+    total != null && total > 0 ? Math.min(Math.max(0, received), total) : Math.max(0, received)
+
+  let detailText: string
+  if (phase === 'preparing') {
+    detailText = '正在连接下载服务器…'
+  } else if (phase === 'verifying') {
+    detailText = '正在校验安装包完整性…'
+  } else if (ratio == null) {
+    detailText = `已下载 ${formatSize(clampedReceived)}${speedText != null ? `  ·  ${speedText}` : ''}`
+  } else {
+    detailText = `已下载 ${formatSize(clampedReceived)} / ${formatSize(total ?? 0)}  ·  ${percent}%${
+      speedText != null ? `  ·  ${speedText}` : ''
+    }`
+  }
+
   return (
-    <div className="space-y-2">
-      <div className="h-1.5 w-full overflow-hidden rounded bg-hover">
-        <div
-          className="h-full rounded bg-accent transition-[width] duration-300"
-          style={{ width: fraction == null ? '40%' : `${Math.round(fraction * 100)}%` }}
-        />
+    <div
+      data-update-phase={phase}
+      data-update-mode={mode}
+      data-update-percent={percent != null ? String(percent) : ''}
+      className="space-y-2.5"
+    >
+      <div className="flex items-center justify-between text-[12px] text-secondary">
+        <span>{progressPhaseLabel(phase, mode)}</span>
+        {percent != null && <span className="font-medium tabular-nums text-primary">{percent}%</span>}
       </div>
-      <p className="text-[12px] text-secondary">
-        {fraction == null
-          ? `已下载 ${formatSize(received)}`
-          : `已下载 ${formatSize(received)} / ${formatSize(total ?? 0)}  ·  ${(fraction * 100).toFixed(0)}%`}
-      </p>
+      <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-hover">
+        {isIndeterminate ? (
+          <div className="update-progress-indeterminate rounded-full bg-accent" />
+        ) : (
+          <div
+            className={`h-full rounded-full bg-accent transition-[width] duration-200 ease-out ${
+              phase === 'verifying' ? 'animate-pulse' : ''
+            }`}
+            style={{
+              width: phase === 'verifying' ? '100%' : `${((ratio ?? 0) * 100).toFixed(1)}%`,
+            }}
+          />
+        )}
+      </div>
+      <p className="text-[12px] tabular-nums text-secondary">{detailText}</p>
     </div>
   )
 }
@@ -104,17 +175,10 @@ function Actions({
 
 export function UpdateDialog() {
   const state = useUpdateState()
-  // idle / upToDate 不开弹窗（upToDate 只在设置页体现）
-  if (state.kind === 'idle' || state.kind === 'checking' || state.kind === 'upToDate') return null
+  // idle / checking / upToDate 或用户点「稍后」暂缓后不展示弹窗
+  if (!isUpdateDialogVisible(state)) return null
 
-  const title =
-    state.kind === 'available'
-      ? `发现新版本 v${state.manifest.version}`
-      : state.kind === 'downloading'
-        ? '正在下载更新'
-        : state.kind === 'downloaded'
-          ? '下载完成，可以更新'
-          : '更新失败'
+  const title = resolveDialogTitle(state)
 
   return (
     <Modal open title={title} onClose={dismissUpdate} width={432}>
@@ -125,7 +189,13 @@ export function UpdateDialog() {
       } className="space-y-5">
         {state.kind === 'available' && <ChangelogBox text={state.manifest.changelog} />}
         {state.kind === 'downloading' && (
-          <ProgressBody received={state.received} total={state.total} />
+          <ProgressBody
+            received={state.received}
+            total={state.total}
+            phase={state.phase}
+            mode={state.mode}
+            speedBytesPerSec={state.speedBytesPerSec}
+          />
         )}
         {state.kind === 'downloaded' && (
           <ChangelogBox
@@ -134,7 +204,7 @@ export function UpdateDialog() {
           />
         )}
         {state.kind === 'error' && (
-          <div className="rounded-md border border-black/5 bg-hover p-3 text-[14px] leading-relaxed text-accent">
+          <div className="rounded-md border border-subtle bg-hover p-3 text-[14px] leading-relaxed text-accent">
             {state.message}
           </div>
         )}

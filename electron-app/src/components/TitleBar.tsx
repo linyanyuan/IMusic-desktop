@@ -48,13 +48,13 @@ export function TitleBar({ immersive = false }: { immersive?: boolean }) {
           </button>
         </div>
       ) : (
-        /* 左侧 240px 与侧栏精准对齐：左上角纯图形 iM 品牌标（点回首页）+ 中间可拖拽留白 + 右沿前进/后退 */
+        /* 左侧 240px 与侧栏精准对齐：左上角纯图形 iM 品牌标（点回推荐）+ 中间可拖拽留白 + 右沿前进/后退 */
         <div className="flex h-full w-[240px] shrink-0 items-center justify-between px-3">
           <button
             type="button"
             data-testid="titlebar-brand"
-            aria-label="IMusic · 返回首页"
-            title="返回首页"
+            aria-label="IMusic · 返回推荐"
+            title="返回推荐"
             onClick={() => route.go(DeskRoute.Home)}
             className="no-drag group flex h-7 items-center rounded-lg px-1.5 transition-colors hover:bg-hover active:scale-95"
           >

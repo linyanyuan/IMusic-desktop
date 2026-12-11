@@ -72,15 +72,21 @@ export function normalizeSearchDedupeText(text: string): string {
     .trim()
 }
 
-/** 歌手名归一化：拆分多歌手、逐段清洗并排序，避免分隔符或顺序不同导致漏去重。 */
-export function normalizeArtistDedupeKey(artist: string): string {
+/** 歌手名归一化拆分：按多分隔符拆段、去括号标点并去重，供去重与精确匹配共用。 */
+export function normalizeArtistTokens(artist: string): string[] {
   const parts = artist
     .split(/[/、,&，]+/)
     .map((segment) => normalizeSearchDedupeText(segment))
     .filter((segment) => segment !== '')
+  return [...new Set(parts)]
+}
+
+/** 歌手名归一化：拆分多歌手、逐段清洗并排序，避免分隔符或顺序不同导致漏去重。 */
+export function normalizeArtistDedupeKey(artist: string): string {
+  const parts = normalizeArtistTokens(artist)
   if (parts.length === 0) return ''
   parts.sort()
-  return [...new Set(parts)].join(',')
+  return parts.join(',')
 }
 
 /** 跨目录同平台精确歌曲身份：同一首网易云/QQ 歌不论走哪条搜索源都映射到同一把键。 */

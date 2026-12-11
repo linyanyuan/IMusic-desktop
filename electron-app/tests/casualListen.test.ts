@@ -6,6 +6,7 @@ import {
   CASUAL_CHANNELS,
   casualSongKeys,
   describeChannelSubtitle,
+  extractFavoriteTasteSeeds,
   getCasualChannel,
   mixCasualBatch,
   pickInstantSeedSongs,
@@ -166,7 +167,7 @@ test('shuffleWithRandom 对 NaN/越界随机数安全，spreadByArtist 隔开近
   }
 })
 
-test('mixCasualBatch taste 频道优先约 85% 口味歌 + 少量红心熟歌，去重/排除/过滤不可播', () => {
+test('mixCasualBatch taste 频道 100% 纯口味歌（不混入红心），去重/排除/过滤不可播', () => {
   const primary = Array.from({ length: 24 }, (_, i) =>
     makeSong(`p${i}`, `Taste ${i}`, `TasteArtist ${i}`),
   )
@@ -205,23 +206,22 @@ test('mixCasualBatch taste 频道优先约 85% 口味歌 + 少量红心熟歌，
 
   const likedCount = ids.filter((id) => id.startsWith('l')).length
   const primaryCount = ids.filter((id) => id.startsWith('p')).length
-  assert.ok(likedCount >= 2 && likedCount <= 3, `expected 2-3 liked anchors, got ${likedCount}`)
-  assert.equal(primaryCount + likedCount, 18)
+  assert.equal(likedCount, 0, '私人漫游不得混入红心熟歌')
+  assert.equal(primaryCount, 18)
 
-  // primary 不足时用 liked 补足
-  const toppedUp = mixCasualBatch({
+  // primary 不足时也绝不拿红心歌曲冒充口味推荐
+  const shortPrimary = mixCasualBatch({
     channelId: 'taste',
     primarySongs: primary.slice(0, 3),
     likedSongs: liked,
     limit: 10,
     random: makeSeededRandom(11),
   })
-  assert.equal(toppedUp.length, 10)
-  assert.equal(toppedUp.filter((s) => String(s['id']).startsWith('p')).length, 3)
-  assert.equal(toppedUp.filter((s) => String(s['id']).startsWith('l')).length, 7)
+  assert.equal(shortPrimary.length, 3)
+  assert.ok(shortPrimary.every((s) => String(s['id']).startsWith('p')))
 })
 
-test('mixCasualBatch favorites 优先红心并由发现池补足；场景频道 100% 走主池', () => {
+test('mixCasualBatch favorites 按 55% 红心 + 45% 红心口味新歌混播；场景频道 100% 走主池', () => {
   const likedShort = Array.from({ length: 5 }, (_, i) =>
     makeSong(`l${i}`, `Liked ${i}`, `LikedArtist ${i}`),
   )
@@ -251,7 +251,9 @@ test('mixCasualBatch favorites 优先红心并由发现池补足；场景频道 
     random: makeSeededRandom(5),
   })
   const favLikedCount = favRich.filter((s) => String(s['id']).startsWith('l')).length
-  assert.ok(favLikedCount >= 13 && favLikedCount <= 15, `expected ~80% liked, got ${favLikedCount}`)
+  const favDiscoveryCount = favRich.filter((s) => String(s['id']).startsWith('d')).length
+  assert.equal(favLikedCount, 10, `expected 55% (10/18) liked, got ${favLikedCount}`)
+  assert.equal(favDiscoveryCount, 8, `expected 45% (8/18) discovery, got ${favDiscoveryCount}`)
 
   const sceneBatch = mixCasualBatch({
     channelId: 'focus',
@@ -264,11 +266,11 @@ test('mixCasualBatch favorites 优先红心并由发现池补足；场景频道 
   assert.ok(sceneBatch.every((s) => String(s['id']).startsWith('d')))
 })
 
-test('pickInstantSeedSongs 支持 taste/favorites（含历史排除与少于 4 首回退），场景频道返回空', () => {
-  const cached = Array.from({ length: 12 }, (_, i) =>
+test('pickInstantSeedSongs 支持 taste（纯口味）/favorites（纯红心 6 首，少于 3 首返回空），场景频道返回空', () => {
+  const cached = Array.from({ length: 16 }, (_, i) =>
     makeSong(`c${i}`, `Cached ${i}`, `Artist ${i}`),
   )
-  const liked = Array.from({ length: 6 }, (_, i) =>
+  const liked = Array.from({ length: 8 }, (_, i) =>
     makeSong(`l${i}`, `Liked ${i}`, `LikedArtist ${i}`),
   )
   const recent = cached.slice(0, 5)
@@ -281,6 +283,10 @@ test('pickInstantSeedSongs 支持 taste/favorites（含历史排除与少于 4 �
     random: makeSeededRandom(1),
   })
   assert.equal(tasteSeed.length, 10)
+  assert.ok(
+    tasteSeed.every((s) => String(s['id']).startsWith('c')),
+    '私人漫游秒播种子不得混入红心歌曲',
+  )
   for (const r of recent) {
     assert.ok(!tasteSeed.some((s) => s['id'] === r['id']))
   }
@@ -302,7 +308,19 @@ test('pickInstantSeedSongs 支持 taste/favorites（含历史排除与少于 4 �
     likedSongs: liked,
     random: makeSeededRandom(4),
   })
-  assert.equal(favSeed.length, 12)
+  assert.equal(favSeed.length, 6)
+  assert.ok(favSeed.every((s) => String(s['id']).startsWith('l')))
+
+  // 红心少于 3 首时不拿首页缓存冒充红心秒播
+  assert.deepEqual(
+    pickInstantSeedSongs({
+      channelId: 'favorites',
+      cachedRecommended: cached,
+      likedSongs: liked.slice(0, 2),
+      random: makeSeededRandom(4),
+    }),
+    [],
+  )
 
   for (const scene of ['focus', 'relax', 'night', 'energy', 'nostalgia'] as const) {
     assert.deepEqual(
@@ -314,6 +332,129 @@ test('pickInstantSeedSongs 支持 taste/favorites（含历史排除与少于 4 �
       [],
     )
   }
+})
+
+test('extractFavoriteTasteSeeds 统计红心高频歌手、过滤未知艺人并输出变化签名', () => {
+  const liked = [
+    makeSong('1', '晴天', '周杰伦'),
+    makeSong('2', '七里香', '周杰伦 / 梁心颐'),
+    makeSong('3', '富士山下', '陈奕迅'),
+    makeSong('4', '无名歌', '未知艺人'),
+    makeSong('5', '夜曲', '周杰伦'),
+  ]
+  const seeds = extractFavoriteTasteSeeds(liked)
+  assert.deepEqual(seeds.artists, ['周杰伦', '陈奕迅'])
+  assert.equal(seeds.queries[0], '周杰伦')
+  assert.equal(seeds.queries[1], '陈奕迅')
+  assert.ok(seeds.queries.some((q) => q.includes('晴天')))
+  assert.ok(seeds.signature.startsWith('5:1:5:'))
+
+  const seedsMore = extractFavoriteTasteSeeds([...liked, makeSong('6', '江南', '林俊杰')])
+  assert.notEqual(seedsMore.signature, seeds.signature)
+})
+
+test('CasualListenController: favorites 按红心歌曲口味调 getRelatedSongsByQuery 推荐；无红心时优雅降级提示', async () => {
+  const player = createMockPlayer()
+  const notices: string[] = []
+  const relatedQueries: Array<{ query: string; page?: number }> = []
+  const catCalls: string[] = []
+
+  const liked = [
+    makeSong('lk1', '晴天', '周杰伦'),
+    makeSong('lk2', '夜曲', '周杰伦'),
+    makeSong('lk3', '十年', '陈奕迅'),
+    makeSong('lk4', '江南', '林俊杰'),
+  ]
+
+  const music: CasualListenMusicPort = {
+    async getCategorySongs(cat) {
+      catCalls.push(cat)
+      return Array.from({ length: 6 }, (_, i) =>
+        makeSong(`cat_${cat}_${i}`, `Cat ${i}`, `CatArtist ${i}`),
+      )
+    },
+    async getPersonalizedSongs() {
+      return []
+    },
+    async getRecommendedSongs() {
+      return []
+    },
+    async getRelatedSongsByQuery(query, page) {
+      relatedQueries.push({ query, page })
+      return Array.from({ length: 8 }, (_, i) =>
+        makeSong(`rel_${query}_${i}`, `Related ${query} ${i}`, `RelArtist ${query} ${i}`),
+      )
+    },
+  }
+
+  const controller = new CasualListenController({
+    music,
+    getTasteGenres: () => ['electronic'], // 故意设成完全不同的口味，验证红心熟歌走的是红心口味而非手动电子口味
+    getLikedSongs: () => liked,
+    getRecentHistory: () => [],
+    notify: (msg) => notices.push(msg),
+    random: makeSeededRandom(8),
+  })
+
+  const ok = await controller.start('favorites', player.port)
+  assert.equal(ok, true)
+  await flushMicrotasks()
+
+  assert.ok(relatedQueries.length > 0, '红心熟歌应基于红心歌手/曲目调用 getRelatedSongsByQuery')
+  assert.ok(
+    relatedQueries.some((c) => c.query === '周杰伦'),
+    `查询种子应包含高频红心歌手周杰伦，实际：${JSON.stringify(relatedQueries)}`,
+  )
+  assert.equal(catCalls.length, 0, '有红心且关联推荐成功时不应回落到手动口味分类')
+  assert.ok(
+    player.queue.some((s) => String(s['id']).startsWith('rel_')),
+    '队列中应混入按红心口味推荐的新歌',
+  )
+
+  // 空红心兜底：提示友好文案且仍能起播
+  const emptyPlayer = createMockPlayer()
+  const emptyNotices: string[] = []
+  const emptyCtrl = new CasualListenController({
+    music,
+    getTasteGenres: () => ['pop'],
+    getLikedSongs: () => [],
+    getRecentHistory: () => [],
+    notify: (msg) => emptyNotices.push(msg),
+    random: makeSeededRandom(9),
+  })
+  const emptyOk = await emptyCtrl.start('favorites', emptyPlayer.port)
+  assert.equal(emptyOk, true)
+  assert.equal(emptyNotices.at(-1), '还没有红心收藏，先为你播放精选推荐')
+
+  // 关联检索返回空时回落到分类池：必须使用独立游标，不能跳掉分类池第 1 页或提前 fresh=true
+  const fallbackPlayer = createMockPlayer()
+  const fallbackCatCalls: Array<{ cat: string; page?: number; fresh?: boolean }> = []
+  const fallbackCtrl = new CasualListenController({
+    music: {
+      async getCategorySongs(cat, page, opts) {
+        fallbackCatCalls.push({ cat, page, fresh: opts?.fresh })
+        return Array.from({ length: 8 }, (_, i) =>
+          makeSong(`fb_${cat}_${i}`, `FB ${i}`, `FBArtist ${i}`),
+        )
+      },
+      async getPersonalizedSongs() {
+        return []
+      },
+      async getRecommendedSongs() {
+        return []
+      },
+      async getRelatedSongsByQuery() {
+        return []
+      },
+    },
+    getTasteGenres: () => ['rock'],
+    getLikedSongs: () => liked.slice(0, 2), // <3 首触发直接网络拉取
+    getRecentHistory: () => [],
+    random: makeSeededRandom(14),
+  })
+  const fbOk = await fallbackCtrl.start('favorites', fallbackPlayer.port, { silentNotice: true })
+  assert.equal(fbOk, true)
+  assert.deepEqual(fallbackCatCalls, [{ cat: '摇滚', page: 1, fresh: false }])
 })
 
 test('CasualListenController: taste 秒播立即起播并后台拉新追加', async () => {
@@ -677,4 +818,176 @@ test('CasualListenController: exit 会使在途 start 请求作废', async () =>
   assert.equal(await startPromise, false)
   assert.equal(player.playCalls.length, 0)
   assert.equal(controller.getSnapshot().active, false)
+})
+
+test('CasualListenController: 红心关联检索按种子独立维护页号（后排种子首查 page=1），单种子高页枯竭独立回 1', async () => {
+  const player = createMockPlayer()
+  const relatedCalls: Array<{ query: string; page?: number }> = []
+  // 6 位不同歌手，产出 6 个种子（每轮取 3 个）
+  const liked = [
+    makeSong('lk1', '晴天', '周杰伦'),
+    makeSong('lk2', '十年', '陈奕迅'),
+    makeSong('lk3', '江南', '林俊杰'),
+    makeSong('lk4', '泡沫', '邓紫棋'),
+    makeSong('lk5', '宿敌', '许嵩'),
+    makeSong('lk6', '体面', '于文文'),
+  ]
+  const expectedSeeds = extractFavoriteTasteSeeds(liked).queries
+  assert.equal(expectedSeeds.length, 6)
+
+  const controller = new CasualListenController({
+    music: {
+      async getCategorySongs() {
+        return []
+      },
+      async getPersonalizedSongs() {
+        return []
+      },
+      async getRecommendedSongs() {
+        return []
+      },
+      async getRelatedSongsByQuery(query, page = 1) {
+        relatedCalls.push({ query, page })
+        // 模拟第 2 个种子在第 2 页枯竭返回空，其余种子正常返回新歌
+        if (query === expectedSeeds[1] && page === 2) return []
+        return Array.from({ length: 6 }, (_, i) =>
+          makeSong(`rel_${query}_p${page}_${i}`, `Rel ${query} P${page} ${i}`, `RelArt ${query} ${i}`),
+        )
+      },
+    },
+    getTasteGenres: () => ['pop'],
+    getLikedSongs: () => liked,
+    getRecentHistory: () => [],
+    random: makeSeededRandom(41),
+  })
+
+  await controller.start('favorites', player.port, { silentNotice: true })
+  await flushMicrotasks()
+
+  // 第 1 批：前 3 个种子全部 page=1
+  assert.deepEqual(relatedCalls.slice(0, 3), [
+    { query: expectedSeeds[0], page: 1 },
+    { query: expectedSeeds[1], page: 1 },
+    { query: expectedSeeds[2], page: 1 },
+  ])
+
+  // 第 2 批：后 3 个种子首次被查也必须是 page=1（不能被前 3 个拖到 page=2）
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.deepEqual(relatedCalls.slice(3, 6), [
+    { query: expectedSeeds[3], page: 1 },
+    { query: expectedSeeds[4], page: 1 },
+    { query: expectedSeeds[5], page: 1 },
+  ])
+
+  // 第 3 批：回到前 3 个种子，均推进到 page=2（其中 expectedSeeds[1] 在 page=2 返回空，应被重置回 1）
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.deepEqual(relatedCalls.slice(6, 9), [
+    { query: expectedSeeds[0], page: 2 },
+    { query: expectedSeeds[1], page: 2 },
+    { query: expectedSeeds[2], page: 2 },
+  ])
+
+  // 第 4 批：后 3 个种子推进到 page=2
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.deepEqual(relatedCalls.slice(9, 12), [
+    { query: expectedSeeds[3], page: 2 },
+    { query: expectedSeeds[4], page: 2 },
+    { query: expectedSeeds[5], page: 2 },
+  ])
+
+  // 第 5 批：前 3 个种子中 0 和 2 推进到 page=3，而枯竭的 1 重置回 page=1
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.deepEqual(relatedCalls.slice(12, 15), [
+    { query: expectedSeeds[0], page: 3 },
+    { query: expectedSeeds[1], page: 1 },
+    { query: expectedSeeds[2], page: 3 },
+  ])
+})
+
+test('CasualListenController: 红心关联检索失败会轮换种子而非死循环重试，全轮失败后短暂冷却走分类池', async () => {
+  const player = createMockPlayer()
+  const relatedCalls: Array<{ query: string; page?: number }> = []
+  const catCalls: string[] = []
+  const liked = [
+    makeSong('f1', '歌1', '歌手一'),
+    makeSong('f2', '歌2', '歌手二'),
+    makeSong('f3', '歌3', '歌手三'),
+    makeSong('f4', '歌4', '歌手四'),
+    makeSong('f5', '歌5', '歌手五'),
+    makeSong('f6', '歌6', '歌手六'),
+  ]
+  const seeds = extractFavoriteTasteSeeds(liked).queries
+  let failAll = false
+  let batchIdx = 0
+
+  const controller = new CasualListenController({
+    music: {
+      async getCategorySongs(cat, page = 1) {
+        catCalls.push(`${cat}@${page}`)
+        batchIdx += 1
+        return Array.from({ length: 8 }, (_, i) =>
+          makeSong(`cat_${batchIdx}_${i}`, `Cat ${batchIdx} ${i}`, `CatArt ${batchIdx} ${i}`),
+        )
+      },
+      async getPersonalizedSongs() {
+        return []
+      },
+      async getRecommendedSongs() {
+        return []
+      },
+      async getRelatedSongsByQuery(query, page = 1) {
+        relatedCalls.push({ query, page })
+        if (failAll) throw new Error('upstream down')
+        // 前 3 个种子全部失败，后 3 个种子正常返回
+        if (seeds.slice(0, 3).includes(query)) return []
+        return Array.from({ length: 6 }, (_, i) =>
+          makeSong(`ok_${query}_${page}_${i}`, `OK ${query} ${i}`, `OKArt ${query} ${i}`),
+        )
+      },
+    },
+    getTasteGenres: () => ['rock'],
+    getLikedSongs: () => liked,
+    getRecentHistory: () => [],
+    random: makeSeededRandom(42),
+  })
+
+  // 第 1 次（后台追加）：前 3 个种子全部返回空，本轮降级到分类池，但游标必须轮换到后 3 个
+  await controller.start('favorites', player.port, { silentNotice: true })
+  await flushMicrotasks()
+  assert.deepEqual(
+    relatedCalls.map((c) => c.query),
+    seeds.slice(0, 3),
+  )
+  assert.equal(catCalls.length, 1)
+
+  // 第 2 次：轮换到后 3 个种子且从 page=1 起查，直接命中不再走分类池
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.deepEqual(
+    relatedCalls.slice(3, 6),
+    seeds.slice(3, 6).map((query) => ({ query, page: 1 })),
+  )
+  assert.equal(catCalls.length, 1)
+
+  // 现在所有种子都抛错：连续 2 批（覆盖完整一轮 6 个种子）后进入冷却，跳过关联检索直接走分类池
+  failAll = true
+  const countBeforeAllFail = relatedCalls.length
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.equal(relatedCalls.length, countBeforeAllFail + 3)
+
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.equal(relatedCalls.length, countBeforeAllFail + 6)
+
+  // 冷却期内不应再调用 getRelatedSongsByQuery，直接走分类池
+  const catBeforeCooldown = catCalls.length
+  player.port.currentIndex = player.queue.length - 1
+  await controller.refillIfNeeded(player.port)
+  assert.equal(relatedCalls.length, countBeforeAllFail + 6, '冷却期内应跳过关联检索')
+  assert.equal(catCalls.length, catBeforeCooldown + 1)
 })

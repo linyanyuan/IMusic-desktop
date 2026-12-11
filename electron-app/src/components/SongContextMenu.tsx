@@ -21,7 +21,14 @@ import {
   Trash2,
 } from 'lucide-react'
 import type { Song } from '../services/models'
-import { enqueueDownloadSong, removeCompletedDownload } from '../state/downloadManager'
+import {
+  enqueueDownloadSong,
+  findActiveDownloadMatch,
+  findDownloadedMatch,
+  refreshCompletedDownloads,
+  removeCompletedDownload,
+  useDownloadManager,
+} from '../state/downloadManager'
 import { showNotice } from '../state/notice'
 
 export interface SongContextMenuProps {
@@ -92,6 +99,8 @@ async function copyToClipboard(text: string): Promise<boolean> {
 interface CacheProbeState {
   songId: string
   cached: boolean
+  matchedId: string | null
+  format: string | null
   busy: boolean
 }
 
@@ -118,6 +127,7 @@ export function SongContextMenu({
   onCloseRef.current = onClose
 
   const canCache = typeof window !== 'undefined' && window.imusicAPI != null
+  useDownloadManager()
   const [cacheProbe, setCacheProbe] = useState<CacheProbeState | null>(null)
   const [pos, setPos] = useState(() =>
     clampMenuPosition(x, y, MENU_DEFAULT_WIDTH, MENU_ESTIMATED_HEIGHT),
@@ -133,33 +143,59 @@ export function SongContextMenu({
     return () => window.removeEventListener('keydown', onKey)
   }, [open])
 
-  // 打开时按 song.id 探测离线缓存，带 cancelled + songId 双重守卫防竞态
+  // 打开时按 song.id 与跨音源「歌名+歌手」探测离线缓存，带 cancelled + songId 双重守卫防竞态
   useEffect(() => {
     if (!open || song == null || !canCache) {
       setCacheProbe(null)
       return
     }
     const songId = song.id
+    const localMatch = findDownloadedMatch(song)
+    if (localMatch != null) {
+      setCacheProbe({
+        songId,
+        cached: true,
+        matchedId: localMatch.id,
+        format: localMatch.format ?? null,
+        busy: false,
+      })
+      return
+    }
+
     let cancelled = false
-    setCacheProbe({ songId, cached: false, busy: true })
+    setCacheProbe({ songId, cached: false, matchedId: null, format: null, busy: true })
 
     void (async () => {
       let hit: { url: string; bytes: number } | null = null
+      let matchedId: string | null = null
+      let format: string | null = null
       try {
         hit = (await window.imusicAPI?.cacheLookup(songId)) ?? null
+        if (hit != null) {
+          matchedId = songId
+        } else {
+          await refreshCompletedDownloads()
+          const byMeta = findDownloadedMatch(song)
+          if (byMeta != null) {
+            matchedId = byMeta.id
+            format = byMeta.format ?? null
+          }
+        }
       } catch {
         hit = null
       }
       if (cancelled) return
       setCacheProbe((prev) =>
-        prev?.songId === songId ? { songId, cached: hit != null, busy: false } : prev,
+        prev?.songId === songId
+          ? { songId, cached: hit != null || matchedId != null, matchedId, format, busy: false }
+          : prev,
       )
     })()
 
     return () => {
       cancelled = true
     }
-  }, [open, song?.id, canCache])
+  }, [open, song, canCache])
 
   // 渲染后按菜单实际尺寸精确 clamp，避免靠近窗口右侧或底边被裁切
   useLayoutEffect(() => {
@@ -175,6 +211,17 @@ export function SongContextMenu({
 
   const activeSong = song
   const artistName = activeSong.artist.trim()
+  const activeDownloadTask = findActiveDownloadMatch(activeSong)
+  const localDownloaded = findDownloadedMatch(activeSong)
+  const resolvedCachedId =
+    localDownloaded?.id ??
+    (cacheProbe?.songId === activeSong.id ? cacheProbe.matchedId : null) ??
+    activeSong.id
+  const resolvedCachedFormat =
+    localDownloaded?.format ??
+    (cacheProbe?.songId === activeSong.id ? cacheProbe.format : null)
+  const isCached =
+    localDownloaded != null || (cacheProbe?.songId === activeSong.id && cacheProbe.cached)
 
   const runAndClose = (fn: () => void) => {
     onClose()
@@ -191,15 +238,25 @@ export function SongContextMenu({
 
   const handleCacheAdd = () => {
     onClose()
-    enqueueDownloadSong(activeSong)
-    showNotice(`已加入下载队列：${activeSong.title}`)
+    const status = enqueueDownloadSong(activeSong)
+    if (status === 'already_downloaded') {
+      showNotice(`《${activeSong.title}》已下载到本地`)
+      return
+    }
+    if (status === 'already_downloading') {
+      showNotice(`《${activeSong.title}》已在下载队列中`)
+      return
+    }
+    if (status === 'queued') {
+      showNotice(`已加入下载队列：${activeSong.title}`)
+    }
   }
 
   const handleCacheReveal = () => {
     onClose()
     void (async () => {
       try {
-        const ok = await window.imusicAPI?.cacheRevealItem?.(activeSong.id)
+        const ok = await window.imusicAPI?.cacheRevealItem?.(resolvedCachedId)
         if (ok === false) {
           showNotice('未找到对应的本地文件')
         }
@@ -213,7 +270,7 @@ export function SongContextMenu({
     onClose()
     void (async () => {
       try {
-        await removeCompletedDownload(activeSong.id)
+        await removeCompletedDownload(resolvedCachedId)
         showNotice(`已删除《${activeSong.title}》的本地文件`)
       } catch (e: unknown) {
         showNotice(`删除本地文件失败：${e instanceof Error ? e.message : String(e)}`)
@@ -306,7 +363,18 @@ export function SongContextMenu({
     )
   }
   if (canCache && cacheProbe?.songId === activeSong.id) {
-    if (cacheProbe.busy) {
+    if (activeDownloadTask != null) {
+      libraryGroup.push(
+        <div
+          key="cache-downloading"
+          data-testid="song-cache-downloading"
+          className="flex w-full items-center gap-2.5 px-2.5 py-1.5 text-left text-[13px] text-secondary opacity-80"
+        >
+          <Loader2 size={14} className="shrink-0 animate-spin text-accent" />
+          <span className="truncate">下载队列中…</span>
+        </div>,
+      )
+    } else if (cacheProbe.busy && !isCached) {
       libraryGroup.push(
         <div
           key="cache-loading"
@@ -316,7 +384,7 @@ export function SongContextMenu({
           <span className="truncate">读取缓存状态…</span>
         </div>,
       )
-    } else if (cacheProbe.cached) {
+    } else if (isCached) {
       libraryGroup.push(
         <button
           key="cache-reveal"
@@ -326,7 +394,11 @@ export function SongContextMenu({
           className={itemClass}
         >
           <FolderOpen size={14} strokeWidth={1.85} className="shrink-0 text-secondary" />
-          <span className="truncate">在文件夹中显示</span>
+          <span className="truncate">
+            {resolvedCachedFormat != null && resolvedCachedFormat !== ''
+              ? `已下载 (${resolvedCachedFormat}) · 打开位置`
+              : '已下载 · 打开位置'}
+          </span>
         </button>,
         <button
           key="cache-remove"

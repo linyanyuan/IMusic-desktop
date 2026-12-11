@@ -9,7 +9,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Search, X, Play, Heart, Loader2, KeyRound, ChevronRight } from 'lucide-react'
+import { Search, X, Play, Heart, Loader2, KeyRound, ChevronRight, Flame } from 'lucide-react'
 import { Cover } from '../components/Cover'
 import { PlayingIndicator } from '../components/PlayingIndicator'
 import { SongTable } from '../components/SongTable'
@@ -21,6 +21,7 @@ import { useAuth, useLibrary } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
 import { showNotice } from '../state/notice'
 import { getServices } from '../services/runtime'
+import type { SearchHotkey } from '../services/hotCharts'
 import {
   MusicSearchScope,
   type MusicSearchScope as Scope,
@@ -325,6 +326,7 @@ export function SearchView() {
   const search = useSearchState()
   const [input, setInput] = useState(route.searchSeed !== '' ? route.searchSeed : search.query)
   const [recent, setRecent] = useState<string[]>(() => loadRecentSearches())
+  const [hotkeys, setHotkeys] = useState<SearchHotkey[]>([])
   const [browseGroup, setBrowseGroup] = useState<BrowseGroupFilter>('all')
   const inputRef = useRef<HTMLInputElement>(null)
   const [songMenu, setSongMenu] = useState<{
@@ -358,6 +360,22 @@ export function SearchView() {
     },
     [],
   )
+
+  // 拉取实时热门搜索词（离线下静默保持空列表，不影响搜索体验）
+  useEffect(() => {
+    let alive = true
+    void getServices()
+      .music.getSearchHotkeys(16)
+      .then((list) => {
+        if (alive) setHotkeys(list)
+      })
+      .catch(() => {
+        // 离线或上游异常时静默降级，不打断搜索空状态
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
 
   // 监听 Ctrl+K / 快捷聚焦事件：聚焦并全选已有输入，便于一键重搜
   useEffect(() => {
@@ -862,6 +880,44 @@ export function SearchView() {
                       <X size={12} strokeWidth={2.2} />
                     </button>
                   </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {hotkeys.length > 0 && (
+            <div data-testid="search-hotkeys-section">
+              <div className="mb-3 flex items-center gap-2">
+                <Flame size={15} strokeWidth={2} className="text-accent" />
+                <h2 className="text-[15px] font-semibold text-primary">热门搜索</h2>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+                {hotkeys.map((item, index) => (
+                  <button
+                    key={item.query}
+                    type="button"
+                    data-testid="search-hotkey-item"
+                    onClick={() => submit(item.query)}
+                    className="group flex items-center gap-2.5 rounded-xl border border-subtle/60 bg-card/65 px-3 py-2 text-left transition-colors hover:bg-hover"
+                  >
+                    <span
+                      className={`w-4 shrink-0 text-center text-[12.5px] tabular-nums ${
+                        index < 3 ? 'font-bold text-accent' : 'font-medium text-secondary'
+                      }`}
+                    >
+                      {index + 1}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-medium text-primary transition-colors group-hover:text-accent">
+                        {item.title}
+                      </div>
+                      {item.description !== '' && item.description !== '正在热搜' && (
+                        <div className="mt-0.5 truncate text-[11px] text-secondary">
+                          {item.description}
+                        </div>
+                      )}
+                    </div>
+                  </button>
                 ))}
               </div>
             </div>

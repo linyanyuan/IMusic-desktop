@@ -11,10 +11,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { HybridMusicProvider } from '../src/services/hybrid'
+import { HybridMusicProvider, pickExactChkszDownloadMatch } from '../src/services/hybrid'
 import { GdStudioMusicClient } from '../src/services/gdstudio'
 import { NeteasePublicClient, type CategorySongOptions } from '../src/services/netease'
-import { ChkszApiError, type ChkszMusicProvider } from '../src/services/chksz'
+import { ChkszApiError, ChkszApiKeyMissingError, type ChkszMusicProvider } from '../src/services/chksz'
 import { playbackUrl } from '../src/services/models'
 import type { MusicProvider, RawSong } from '../src/services/musicProvider'
 
@@ -468,4 +468,211 @@ test('getPlaylist 去重 + 多口味（≥3 分类）收紧并发参数 + rememb
   assert.equal(merged['playbackId'], 'bilibili:BV1keep:p1')
   assert.equal(merged['lyrics'], '[00:01.00]已缓存歌词')
   assert.equal(merged['coverUrl'], 'https://cover.test/keep.jpg')
+})
+
+// === 5. meting:kugou 下载直连 ChKSz 精确匹配与回退 ===
+
+test('pickExactChkszDownloadMatch：过滤翻唱/Live/子串与时长偏差，优选完整同歌手原唱', () => {
+  const target: RawSong = {
+    id: 'meting:kugou:abc123',
+    title: '晴天',
+    artist: '周杰伦',
+    duration: 269000,
+  }
+
+  const picked = pickExactChkszDownloadMatch(target, [
+    { id: 'chksz:kugou:1', title: '晴天娃娃', artist: '周杰伦', duration: 269000 },
+    { id: 'chksz:kugou:2', title: '晴天 (翻唱)', artist: '周杰伦', duration: 269000 },
+    { id: 'chksz:kugou:3', title: '晴天 (Live)', artist: '周杰伦', duration: 270000 },
+    { id: 'chksz:kugou:4', title: '晴天', artist: '翻唱歌手', duration: 269000 },
+    { id: 'chksz:kugou:5', title: '晴天', artist: '周杰伦', duration: 45000 },
+    { id: 'chksz:kugou:6', title: '晴天', artist: '周杰伦 / 合唱嘉宾', duration: 269000 },
+    { id: 'chksz:kugou:7', title: '晴天', artist: '周杰伦', duration: 270000 },
+  ])
+  assert.equal(picked?.['id'], 'chksz:kugou:7')
+
+  assert.equal(
+    pickExactChkszDownloadMatch(
+      { id: 'meting:kugou:noartist', title: '晴天', artist: '未知艺人' },
+      [{ id: 'chksz:kugou:7', title: '晴天', artist: '周杰伦' }],
+    ),
+    null,
+  )
+})
+
+test('meting:kugou 下载直连 ChKSz：优先酷狗拿 flac/320k、二次复用缓存；未命中转 QQ 且冷启动仅拉一次详情', async () => {
+  const calls: string[] = []
+  let detailCalls = 0
+  let qqSucceeds = true
+
+  const chksz = {
+    searchKugouSongs: async (q: string) => {
+      calls.push(`search-kugou:${q}`)
+      if (q.includes('稻香')) {
+        return [
+          { id: 'chksz:kugou:cover1', title: '稻香 (翻唱)', artist: '周杰伦' },
+          { id: 'chksz:kugou:kg888', title: '稻香', artist: '周杰伦', duration: 223000 },
+        ]
+      }
+      return [{ id: 'chksz:kugou:dj1', title: '七里香 (DJ版)', artist: '周杰伦' }]
+    },
+    searchQQSongs: async (q: string) => {
+      calls.push(`search-qq:${q}`)
+      if (q.includes('七里香')) {
+        return [{ id: 'chksz:qq:004Z8Ihr0JIu5s', title: '七里香', artist: '周杰伦' }]
+      }
+      return []
+    },
+    getDownloadUrl: async (id: string, quality: string) => {
+      calls.push(`dl:${id}:${quality}`)
+      if (id.startsWith('chksz:qq:') && !qqSucceeds) throw new Error('该音质暂无地址')
+      return playbackUrl(`https://chksz.test/${id}/${quality}.flac`, { resolvedId: id })
+    },
+  } as unknown as ChkszMusicProvider
+
+  const hybrid = new HybridMusicProvider(
+    emptyProvider({
+      getSongDetail: async (id) => {
+        detailCalls += 1
+        if (id === 'meting:kugou:hash-qlx') return { id, title: '七里香', artist: '周杰伦' }
+        return { id, title: '冷启动未命中曲', artist: '歌手甲' }
+      },
+    }),
+    emptyProvider({
+      searchSongs: async () => [{ id: 'bilibili:BV1fallback:p1', title: '七里香 周杰伦 冷启动未命中曲 歌手甲', artist: 'UP' }],
+      getDownloadUrl: async (id) => {
+        calls.push(`bili-dl:${id}`)
+        return playbackUrl('https://bili.test/audio.m4a', { resolvedId: id })
+      },
+    }),
+    new GdStudioMusicClient(),
+    () => chksz,
+    makeNeteaseStub(),
+  )
+
+  // 1) 酷狗直出，不打 QQ，不污染 resolvedId，二次下载命中映射缓存
+  hybrid.rememberSongs([{ id: 'meting:kugou:hash-dx', title: '稻香', artist: '周杰伦', duration: 223000 }])
+  const dx1 = await hybrid.getDownloadUrl('meting:kugou:hash-dx', 'lossless')
+  assert.equal(dx1.url, 'https://chksz.test/chksz:kugou:kg888/lossless.flac')
+  assert.equal(dx1.resolvedId, '')
+  assert.deepEqual(calls, ['search-kugou:稻香 周杰伦', 'dl:chksz:kugou:kg888:lossless'])
+
+  calls.length = 0
+  const dx2 = await hybrid.getDownloadUrl('meting:kugou:hash-dx', 'high')
+  assert.equal(dx2.url, 'https://chksz.test/chksz:kugou:kg888/high.flac')
+  assert.deepEqual(calls, ['dl:chksz:kugou:kg888:high'])
+
+  // 2) 酷狗仅翻唱 → 转 QQ 命中，冷启动只拉一次详情
+  calls.length = 0
+  detailCalls = 0
+  const qlx = await hybrid.getDownloadUrl('meting:kugou:hash-qlx', 'lossless')
+  assert.equal(qlx.url, 'https://chksz.test/chksz:qq:004Z8Ihr0JIu5s/lossless.flac')
+  assert.equal(qlx.resolvedId, '')
+  assert.equal(detailCalls, 1)
+
+  // 3) 冷启动双源未命中回退 B 站：复用 prefetchedDetail 不重复打 getSongDetail
+  calls.length = 0
+  detailCalls = 0
+  qqSucceeds = false
+  const coldFallback = await hybrid.getDownloadUrl('meting:kugou:hash-cold', 'lossless')
+  assert.equal(coldFallback.url, 'https://bili.test/audio.m4a')
+  assert.equal(detailCalls, 1)
+})
+
+test('meting:kugou 瞬时 503 保留缓存映射、402/KeyMissing 短路回退、在线播不走 ChKSz、超时受 deadline 约束', async (t) => {
+  const calls: string[] = []
+  let mode: 'ok' | '503' | '402' | 'keymissing' = 'ok'
+
+  const chksz = {
+    searchKugouSongs: async (q: string) => {
+      calls.push(`search-kugou:${q}`)
+      if (mode === '402') throw new ChkszApiError('额度用尽', 402, { kind: 'quota' })
+      if (mode === 'keymissing') throw new ChkszApiKeyMissingError('缺少 Key')
+      return [{ id: 'chksz:kugou:kg777', title: '兰亭序', artist: '周杰伦' }]
+    },
+    searchQQSongs: async (q: string) => {
+      calls.push(`search-qq:${q}`)
+      return []
+    },
+    getDownloadUrl: async (id: string, quality: string) => {
+      calls.push(`dl:${id}:${quality}`)
+      if (mode === '503') throw new ChkszApiError('上游 503', 503, { kind: 'server' })
+      return playbackUrl(`https://chksz.test/${id}/${quality}.flac`, { resolvedId: id })
+    },
+  } as unknown as ChkszMusicProvider
+
+  const hybrid = new HybridMusicProvider(
+    emptyProvider(),
+    emptyProvider({
+      searchSongs: async () => [{ id: 'bilibili:BV1ltx:p1', title: '兰亭序 周杰伦', artist: 'UP' }],
+      getDownloadUrl: async (id) => {
+        calls.push(`bili-dl:${id}`)
+        return playbackUrl('https://bili.test/ltx.m4a', { resolvedId: id })
+      },
+      getPlayUrl: async (id) => {
+        calls.push(`bili-play:${id}`)
+        return playbackUrl('https://bili.test/ltx-play.m4a', { resolvedId: id })
+      },
+    }),
+    new GdStudioMusicClient(),
+    () => chksz,
+    makeNeteaseStub(),
+  )
+  hybrid.rememberSongs([{ id: 'meting:kugou:hash-ltx', title: '兰亭序', artist: '周杰伦' }])
+
+  // 在线播不触发 ChKSz 搜索
+  const playRes = await hybrid.getPlayUrl('meting:kugou:hash-ltx')
+  assert.equal(playRes.url, 'https://bili.test/ltx-play.m4a')
+  assert.deepEqual(calls, ['bili-play:bilibili:BV1ltx:p1'])
+
+  // 首次下载建立缓存映射，随后 503 瞬时故障保留映射不重搜，恢复后 0 搜索命中
+  calls.length = 0
+  await hybrid.getDownloadUrl('meting:kugou:hash-ltx', 'lossless')
+  calls.length = 0
+  mode = '503'
+  const fb503 = await hybrid.getDownloadUrl('meting:kugou:hash-ltx', 'lossless')
+  assert.equal(fb503.url, 'https://bili.test/ltx.m4a')
+  assert.deepEqual(calls, ['dl:chksz:kugou:kg777:lossless', 'bili-dl:bilibili:BV1ltx:p1'])
+
+  calls.length = 0
+  mode = 'ok'
+  const recovered = await hybrid.getDownloadUrl('meting:kugou:hash-ltx', 'high')
+  assert.equal(recovered.url, 'https://chksz.test/chksz:kugou:kg777/high.flac')
+  assert.deepEqual(calls, ['dl:chksz:kugou:kg777:high'])
+
+  // 新曲遇 402 与 KeyMissing 直接短路不打 QQ，静默回退 B 站
+  hybrid.rememberSongs([{ id: 'meting:kugou:hash-q', title: '夜曲', artist: '周杰伦' }])
+  calls.length = 0
+  mode = '402'
+  assert.equal((await hybrid.getDownloadUrl('meting:kugou:hash-q', 'lossless')).url, 'https://bili.test/ltx.m4a')
+  assert.deepEqual(calls, ['search-kugou:夜曲 周杰伦', 'bili-dl:bilibili:BV1ltx:p1'])
+
+  calls.length = 0
+  mode = 'keymissing'
+  assert.equal((await hybrid.getDownloadUrl('meting:kugou:hash-q', 'lossless')).url, 'https://bili.test/ltx.m4a')
+  assert.deepEqual(calls, ['search-kugou:夜曲 周杰伦', 'bili-dl:bilibili:BV1ltx:p1'])
+
+  // 取链挂起超过 25s deadline 自动截断回退 B 站
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const hangingHybrid = new HybridMusicProvider(
+    emptyProvider(),
+    emptyProvider({
+      searchSongs: async () => [{ id: 'bilibili:BV1qhc:p1', title: '青花瓷 周杰伦', artist: 'UP' }],
+      getDownloadUrl: async (id) => playbackUrl('https://bili.test/qhc.m4a', { resolvedId: id }),
+    }),
+    new GdStudioMusicClient(),
+    () =>
+      ({
+        searchKugouSongs: async () => [{ id: 'chksz:kugou:hang1', title: '青花瓷', artist: '周杰伦' }],
+        searchQQSongs: async () => [],
+        getDownloadUrl: () => new Promise<ReturnType<typeof playbackUrl>>(() => {}),
+      }) as unknown as ChkszMusicProvider,
+    makeNeteaseStub(),
+  )
+  hangingHybrid.rememberSongs([{ id: 'meting:kugou:hash-qhc', title: '青花瓷', artist: '周杰伦' }])
+  const pending = hangingHybrid.getDownloadUrl('meting:kugou:hash-qhc', 'lossless')
+  await flushMicrotasks()
+  t.mock.timers.tick(25_000)
+  await flushMicrotasks()
+  assert.equal((await pending).url, 'https://bili.test/qhc.m4a')
 })

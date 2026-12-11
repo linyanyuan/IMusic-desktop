@@ -25,9 +25,12 @@ import {
 
 export const DeskRoute = {
   Home: 'home',
+  Discover: 'discover',
   Search: 'search',
-  Library: 'library',
+  Downloads: 'downloads',
+  Playlists: 'playlists',
   Favorites: 'favorites',
+  FollowedArtists: 'followedArtists',
   History: 'history',
   PlaylistDetail: 'playlistDetail',
   Category: 'category',

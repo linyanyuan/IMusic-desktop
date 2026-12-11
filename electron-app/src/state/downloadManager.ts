@@ -11,7 +11,12 @@
 import { useSyncExternalStore } from 'react'
 import type { DownloadQuality, PlaybackUrl, Song } from '../services/models'
 import { normalizeDownloadQuality } from '../services/appSettings'
+import { detectVersionKinds } from '../services/lyricMatch'
 import { getServices } from '../services/runtime'
+import {
+  normalizeArtistTokens,
+  normalizeSearchDedupeText,
+} from '../services/unifiedSearch'
 import { chainDownloadHeaders } from './offlineCache'
 import { showNotice } from './notice'
 
@@ -30,9 +35,19 @@ export interface DownloadManagerTask {
   stage: DownloadTaskStage
   received: number
   total: number | null
+  /** 严格单调递增的展示进度（0–100，始于 0，绝不倒退或来回跳动） */
+  percent: number
+  /** 实时下载速率（bytes/sec，EMA 平滑；非下载态为 0） */
+  speedBps: number
   error: string | null
   createdAt: number
 }
+
+export type EnqueueDownloadStatus =
+  | 'queued'
+  | 'already_downloading'
+  | 'already_downloaded'
+  | 'invalid'
 
 export interface DownloadManagerSnapshot {
   tasks: DownloadManagerTask[]
@@ -123,6 +138,9 @@ let runSeq = 0
 let refreshSeq = 0
 
 let progressUnsub: (() => void) | null = null
+let subscribedBridge: Window['imusicAPI'] | null = null
+/** 每个任务上次用于计算实时网速的采样点 */
+const speedSamples = new Map<string, { at: number; bytes: number }>()
 const listeners = new Set<() => void>()
 
 function buildSnapshot(): DownloadManagerSnapshot {
@@ -178,6 +196,61 @@ function songKey(song: Song): string {
   return song.id?.toString().trim() ?? ''
 }
 
+function versionSignatureOf(title: string): string {
+  return Array.from(detectVersionKinds(title)).sort().join(',')
+}
+
+function sameTrackIdentity(
+  a: { id?: string; title?: string; artist?: string },
+  b: { id?: string; title?: string; artist?: string },
+): boolean {
+  const idA = a.id?.trim() ?? ''
+  const idB = b.id?.trim() ?? ''
+  if (idA !== '' && idB !== '' && idA === idB) return true
+
+  const titleA = a.title?.trim() ?? ''
+  const titleB = b.title?.trim() ?? ''
+  const normTitleA = normalizeSearchDedupeText(titleA)
+  const normTitleB = normalizeSearchDedupeText(titleB)
+  if (normTitleA === '' || normTitleA !== normTitleB) return false
+  if (versionSignatureOf(titleA) !== versionSignatureOf(titleB)) return false
+
+  const artistsA = normalizeArtistTokens(a.artist ?? '').filter((t) => t !== '未知艺人' && t !== '未知歌手')
+  const artistsB = normalizeArtistTokens(b.artist ?? '').filter((t) => t !== '未知艺人' && t !== '未知歌手')
+  if (artistsA.length === 0 || artistsB.length === 0) return false
+  const setA = new Set(artistsA)
+  const setB = new Set(artistsB)
+  if (setA.size !== setB.size) return false
+  for (const token of setA) {
+    if (!setB.has(token)) return false
+  }
+  return true
+}
+
+/** 按严格 ID 或跨音源「同歌名+同歌手+同版本」查找已下载记录 */
+export function findDownloadedMatch(
+  song: Pick<Song, 'id' | 'title' | 'artist'>,
+): CachedTrack | null {
+  const id = song.id?.toString().trim() ?? ''
+  if (id !== '') {
+    const exact = completed.find((item) => item.id === id)
+    if (exact != null) return exact
+  }
+  return completed.find((item) => sameTrackIdentity(item, song)) ?? null
+}
+
+/** 按严格 ID 或跨音源「同歌名+同歌手+同版本」查找当前活跃下载任务 */
+export function findActiveDownloadMatch(
+  song: Pick<Song, 'id' | 'title' | 'artist'>,
+): DownloadManagerTask | null {
+  const id = song.id?.toString().trim() ?? ''
+  if (id !== '') {
+    const exact = tasks.find((t) => t.id === id && isActiveStage(t.stage))
+    if (exact != null) return exact
+  }
+  return tasks.find((t) => isActiveStage(t.stage) && sameTrackIdentity(t.song, song)) ?? null
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.trim().length > 0) return error.message.trim()
   const raw = String(error ?? '').trim()
@@ -188,21 +261,71 @@ function handleCacheProgress(progress: CacheDownloadProgress): void {
   const index = tasks.findIndex((t) => t.id === progress.id)
   if (index < 0) return
   const current = tasks[index]
-  if (!isRunningStage(current.stage)) return
+  // 仅在主进程下载/校验阶段消费进度；queued / resolving / failed / cancelled 一律忽略，
+  // 避免旧取消任务晚到的进度包污染重试后的新任务
+  if (current.stage !== 'downloading' && current.stage !== 'verifying') return
 
   const nextStage: DownloadTaskStage =
     progress.stage === 'verifying' ? 'verifying' : 'downloading'
-  const nextReceived =
+  const rawReceived =
     Number.isFinite(progress.received) && progress.received > 0 ? progress.received : 0
-  const nextTotal =
+  const validTotal =
     progress.total != null && Number.isFinite(progress.total) && progress.total > 0
       ? progress.total
       : null
 
+  // 主进程每次新下载开始都会发首帧 received === 0（stage: 'downloading'）；
+  // 若当前已持有非零进度或处于 verifying（例如旧取消任务晚到帧导致），视为新一轮 attempt 重启并回零，避免锁死新进度条
+  const isAttemptRestart =
+    rawReceived === 0 &&
+    nextStage === 'downloading' &&
+    (current.received > 0 || current.percent > 0 || current.stage === 'verifying')
+
+  if (isAttemptRestart) {
+    speedSamples.delete(progress.id)
+  }
+
+  const baseReceived = isAttemptRestart ? 0 : current.received
+  const basePercent = isAttemptRestart ? 0 : current.percent
+  const nextReceived = Math.max(baseReceived, rawReceived)
+  const nextTotal = isAttemptRestart ? validTotal : (validTotal ?? current.total)
+
+  let nextPercent = basePercent
+  if (nextStage === 'verifying') {
+    nextPercent = 100
+  } else if (nextTotal != null && nextTotal > 0) {
+    const computed = Math.min(100, Math.max(0, Math.round((nextReceived / nextTotal) * 1000) / 10))
+    nextPercent = Math.max(basePercent, computed)
+  }
+
+  let nextSpeedBps = isAttemptRestart ? 0 : current.speedBps
+  if (nextStage === 'verifying') {
+    nextSpeedBps = 0
+    speedSamples.delete(progress.id)
+  } else {
+    const now = deps.now()
+    const prev = speedSamples.get(progress.id)
+    if (prev == null) {
+      speedSamples.set(progress.id, { at: now, bytes: nextReceived })
+      nextSpeedBps = 0
+    } else {
+      const dtMs = now - prev.at
+      const deltaBytes = nextReceived - prev.bytes
+      if (dtMs >= 100 && deltaBytes > 0) {
+        const instant = (deltaBytes * 1000) / dtMs
+        nextSpeedBps =
+          current.speedBps > 0 ? Math.round(current.speedBps * 0.65 + instant * 0.35) : Math.round(instant)
+        speedSamples.set(progress.id, { at: now, bytes: nextReceived })
+      }
+    }
+  }
+
   if (
     current.stage === nextStage &&
     current.received === nextReceived &&
-    current.total === nextTotal
+    current.total === nextTotal &&
+    current.percent === nextPercent &&
+    current.speedBps === nextSpeedBps
   ) {
     return
   }
@@ -214,6 +337,8 @@ function handleCacheProgress(progress: CacheDownloadProgress): void {
           stage: nextStage,
           received: nextReceived,
           total: nextTotal,
+          percent: nextPercent,
+          speedBps: nextSpeedBps,
         }
       : t,
   )
@@ -221,10 +346,12 @@ function handleCacheProgress(progress: CacheDownloadProgress): void {
 }
 
 function ensureProgressSubscription(): void {
-  if (progressUnsub != null) return
   const bridge = deps.getApi()
   if (bridge?.onCacheProgress == null) return
+  if (progressUnsub != null && subscribedBridge === bridge) return
+  progressUnsub?.()
   progressUnsub = bridge.onCacheProgress(handleCacheProgress)
+  subscribedBridge = bridge
 }
 
 function updateTask(
@@ -253,11 +380,14 @@ async function startTask(task: DownloadManagerTask): Promise<void> {
   const token = ++runSeq
   runningRuns.set(task.id, token)
 
+  speedSamples.delete(task.id)
   updateTask(task.id, (t) => ({
     ...t,
     stage: 'resolving',
     received: 0,
     total: null,
+    percent: 0,
+    speedBps: 0,
     error: null,
   }))
 
@@ -273,11 +403,14 @@ async function startTask(task: DownloadManagerTask): Promise<void> {
     const playUrl = await deps.resolveDownloadUrl(task.song, task.quality)
     if (isStale()) return
 
+    speedSamples.delete(task.id)
     updateTask(task.id, (t) => ({
       ...t,
       stage: 'downloading',
       received: 0,
       total: null,
+      percent: 0,
+      speedBps: 0,
     }))
 
     await bridge.cacheDownload(
@@ -295,15 +428,18 @@ async function startTask(task: DownloadManagerTask): Promise<void> {
 
     if (isStale()) return
 
+    speedSamples.delete(task.id)
     tasks = tasks.filter((t) => t.id !== task.id)
     publish()
     deps.notify(`已下载：${task.song.title}`)
     void refreshCompletedDownloads()
   } catch (error) {
     if (isStale()) return
+    speedSamples.delete(task.id)
     updateTask(task.id, (t) => ({
       ...t,
       stage: 'failed',
+      speedBps: 0,
       error: errorMessage(error),
     }))
   } finally {
@@ -348,19 +484,30 @@ export async function refreshCompletedDownloads(): Promise<void> {
 
 /**
  * 单曲加入下载队列：
- * - 已在队列或执行中：跳过；
+ * - 已在队列或执行中（含跨音源同曲）：跳过；
+ * - 已下载到本地（含跨音源同曲）：跳过，避免重复下载；
  * - 曾失败或已取消：重置为 queued 并重新调度；
  * - 未显式指定 quality 时实时读取设置中的 downloadQuality。
  */
-export function enqueueDownloadSong(song: Song, quality?: DownloadQuality): void {
+export function enqueueDownloadSong(
+  song: Song,
+  quality?: DownloadQuality,
+): EnqueueDownloadStatus {
   ensureProgressSubscription()
   const id = songKey(song)
-  if (id === '') return
+  if (id === '') return 'invalid'
 
-  const existing = tasks.find((t) => t.id === id)
-  if (existing != null && isActiveStage(existing.stage)) return
-
+  if (findActiveDownloadMatch(song) != null) return 'already_downloading'
   const resolvedQuality = normalizeDownloadQuality(quality ?? deps.getDefaultQuality())
+  const existingDownloaded = findDownloadedMatch(song)
+  if (
+    existingDownloaded != null &&
+    (quality == null ||
+      existingDownloaded.quality == null ||
+      existingDownloaded.quality === resolvedQuality)
+  ) {
+    return 'already_downloaded'
+  }
   const nextTask: DownloadManagerTask = {
     id,
     song,
@@ -368,6 +515,8 @@ export function enqueueDownloadSong(song: Song, quality?: DownloadQuality): void
     stage: 'queued',
     received: 0,
     total: null,
+    percent: 0,
+    speedBps: 0,
     error: null,
     createdAt: deps.now(),
   }
@@ -375,10 +524,11 @@ export function enqueueDownloadSong(song: Song, quality?: DownloadQuality): void
   tasks = [...tasks.filter((t) => t.id !== id), nextTask]
   publish()
   pumpQueue()
+  return 'queued'
 }
 
 /**
- * 批量加入下载队列：跳过空 id、已在队列中的活跃任务以及已完成曲目；
+ * 批量加入下载队列：跳过空 id、已在队列中的活跃任务以及已完成曲目（均支持跨音源同曲去重）；
  * 失败/取消任务会被重置入队。返回实际新增/重试入队的条数。
  */
 export function enqueueDownloadBatch(
@@ -387,7 +537,6 @@ export function enqueueDownloadBatch(
 ): number {
   ensureProgressSubscription()
   const resolvedQuality = normalizeDownloadQuality(quality ?? deps.getDefaultQuality())
-  const completedIds = new Set(completed.map((item) => item.id))
 
   let addedCount = 0
   let nextTasks = [...tasks]
@@ -395,10 +544,13 @@ export function enqueueDownloadBatch(
 
   for (const song of songs) {
     const id = songKey(song)
-    if (id === '' || completedIds.has(id)) continue
+    if (id === '') continue
+    if (findDownloadedMatch(song) != null) continue
 
-    const existing = nextTasks.find((t) => t.id === id)
-    if (existing != null && isActiveStage(existing.stage)) continue
+    const activeDuplicate = nextTasks.find(
+      (t) => isActiveStage(t.stage) && (t.id === id || sameTrackIdentity(t.song, song)),
+    )
+    if (activeDuplicate != null) continue
 
     nextTasks = [
       ...nextTasks.filter((t) => t.id !== id),
@@ -409,6 +561,8 @@ export function enqueueDownloadBatch(
         stage: 'queued',
         received: 0,
         total: null,
+        percent: 0,
+        speedBps: 0,
         error: null,
         createdAt: tick,
       },
@@ -446,8 +600,9 @@ export function cancelDownloadTask(songId: string): void {
     runningRuns.delete(songId)
   }
 
+  speedSamples.delete(songId)
   tasks = tasks.map((t) =>
-    t.id === songId ? { ...t, stage: 'cancelled' as const, error: null } : t,
+    t.id === songId ? { ...t, stage: 'cancelled' as const, speedBps: 0, error: null } : t,
   )
   publish()
 
@@ -465,11 +620,14 @@ export function retryDownloadTask(songId: string): void {
   if (target == null) return
   if (target.stage !== 'failed' && target.stage !== 'cancelled') return
 
+  speedSamples.delete(songId)
   updateTask(songId, (t) => ({
     ...t,
     stage: 'queued',
     received: 0,
     total: null,
+    percent: 0,
+    speedBps: 0,
     error: null,
   }))
   pumpQueue()
@@ -482,11 +640,14 @@ export function retryAllFailedDownloads(): void {
   tasks = tasks.map((t) => {
     if (t.stage !== 'failed' && t.stage !== 'cancelled') return t
     changed = true
+    speedSamples.delete(t.id)
     return {
       ...t,
       stage: 'queued' as const,
       received: 0,
       total: null,
+      percent: 0,
+      speedBps: 0,
       error: null,
     }
   })
@@ -522,7 +683,8 @@ export function cancelAllActiveDownloads(): void {
         runningRuns.delete(task.id)
       }
       toCancelIds.push(task.id)
-      next.push({ ...task, stage: 'cancelled', error: null })
+      speedSamples.delete(task.id)
+      next.push({ ...task, stage: 'cancelled', speedBps: 0, error: null })
       continue
     }
     next.push(task)
@@ -567,6 +729,8 @@ export function __setDownloadManagerDepsForTests(
 ): void {
   progressUnsub?.()
   progressUnsub = null
+  subscribedBridge = null
+  speedSamples.clear()
   deps = { ...defaultDeps(), ...overrides }
 }
 
@@ -574,6 +738,8 @@ export function __setDownloadManagerDepsForTests(
 export function __resetDownloadManagerForTests(): void {
   progressUnsub?.()
   progressUnsub = null
+  subscribedBridge = null
+  speedSamples.clear()
   tasks = []
   completed = []
   loadingCompleted = false

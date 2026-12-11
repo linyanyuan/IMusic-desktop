@@ -20,6 +20,7 @@ import { useLibrary } from '../state/hooks'
 import { showNotice } from '../state/notice'
 import { useRoute, DeskRoute } from '../state/route'
 import { getServices } from '../services/runtime'
+import { isToplistCollectionId } from '../services/hotCharts'
 import { toSongs, durationSeconds, formatTotalDuration, playlistCover } from '../state/songUtils'
 import type { Song } from '../services/models'
 
@@ -260,7 +261,14 @@ export function PlaylistDetailView() {
                 aria-label="删除歌单"
                 onClick={() => {
                   if (window.confirm(`删除歌单「${name}」？此操作不可恢复。`)) {
-                    void library.deletePlaylist(id).then(() => route.go(DeskRoute.Library))
+                    void library
+                      .deletePlaylist(id)
+                      .then(() => route.go(DeskRoute.Playlists))
+                      .catch((err) => {
+                        showNotice(
+                          `删除歌单失败：${err instanceof Error && err.message ? err.message : String(err)}`,
+                        )
+                      })
                   }
                 }}
                 className="flex items-center gap-2 rounded-full bg-fill px-5 py-2 text-[13.5px] font-medium text-secondary transition-colors hover:bg-accent/10 hover:text-accent"
@@ -275,6 +283,7 @@ export function PlaylistDetailView() {
 
       <SongTable
         songs={songs}
+        highlightTopRank={isToplistCollectionId(id)}
         selectionScopeKey={id}
         onPlay={(song) => {
           const queue = songs.map((s) => s.extra)

@@ -18,7 +18,7 @@ export function HistoryView() {
     <div className="space-y-7">
       <div className="flex items-end justify-between">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight text-primary">历史播放</h1>
+          <h1 className="text-3xl font-bold tracking-tight text-primary">最近播放</h1>
           <p className="mt-1.5 text-[13px] text-secondary">
             共 {songs.length} 首{library.isLoading ? ' · 同步中…' : ''}
           </p>

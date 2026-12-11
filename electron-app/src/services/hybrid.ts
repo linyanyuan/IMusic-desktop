@@ -40,6 +40,8 @@ import {
   interleaveSongs,
   type CategoryPlaylistOptions,
   type CategorySongOptions,
+  type HighQualityPlaylistOptions,
+  type HighQualityPlaylistsPage,
 } from './netease'
 import { neteaseCatsForGenreKeys } from '../state/genres'
 import type { ChkszMusicProvider } from './chksz'
@@ -47,6 +49,8 @@ import {
   ChkszMusicClient,
   ChkszApiKeyMissingError,
   ChkszApiError,
+  ChkszRequestTimeoutError,
+  ChkszTransportError,
   type ChkszResolver,
 } from './chksz'
 import {
@@ -55,8 +59,30 @@ import {
   type NeteaseLyricProvider,
 } from './lyricResolver'
 import { isUsableLyric } from './lyricText'
-import { metingTencentMid, metingTencentSongId } from './meting'
-import { mergeUnifiedAllResults, mergeUnifiedSearchSongs } from './unifiedSearch'
+import { metingKugouId, metingTencentMid, metingTencentSongId } from './meting'
+import {
+  isSubstituteSongTitle,
+  mergeUnifiedAllResults,
+  mergeUnifiedSearchSongs,
+  normalizeArtistDedupeKey,
+  normalizeArtistTokens,
+  normalizeSearchDedupeText,
+} from './unifiedSearch'
+import {
+  HotChartsClient,
+  isHotArtistCollectionId,
+  isHotChartPlaylistId,
+  isQqToplistId,
+  type ExtraToplistEntry,
+  type HotArtistsPage,
+  type HotArtistsQueryOptions,
+  type HotChartKey,
+  type HotChartQueryOptions,
+  type HotChartResult,
+  type NewSongArea,
+  type NewSongsResult,
+  type SearchHotkey,
+} from './hotCharts'
 
 const HARD_INSTRUMENTAL_MARKERS = [
   '伴奏',
@@ -111,6 +137,8 @@ const CHKSZ_CROSS_SOURCE_HEDGE_MS = 1_500
  * 结果只作临时展示，不写曲库。
  */
 const CHKSZ_CROSS_SOURCE_STRICT_BUDGET_MS = 4_000
+const CHKSZ_KUGOU_DOWNLOAD_SEARCH_TIMEOUT_MS = 6_000
+const KUGOU_CHKSZ_MATCH_CACHE_LIMIT = 200
 
 /**
  * 单轮最多发多少个不同的腾讯查询。
@@ -206,9 +234,13 @@ export class HybridMusicProvider implements MusicProvider {
   private readonly searchSourceCache = new Map<string, { items: RawSong[]; expiresAt: number }>()
   private readonly searchSourceInflight = new Map<string, Promise<RawSong[]>>()
   private lastChkszForSearchCache: ChkszMusicProvider | null = null
+  /** `meting:kugou:*` 下载模式精确命中并成功取链的 ChKSz ID 映射（仅存成功，不写负缓存） */
+  private readonly kugouChkszMatchCache = new Map<string, string>()
 
   /** 「按网易云歌曲 id 取歌词」的唯一入口（原站 → GD → ChKSz，带缓存/单飞） */
   private readonly neteaseLyrics: NeteaseLyricsResolver
+  /** 热门歌手与官方热歌榜单客户端（QQ 主源 + 网易云双源互补） */
+  private readonly hotCharts: HotChartsClient
 
   constructor(
     private readonly metadata: MusicProvider,
@@ -232,12 +264,15 @@ export class HybridMusicProvider implements MusicProvider {
     private readonly chkszDetailBudgetMs: number = CHKSZ_CROSS_SOURCE_DETAIL_BUDGET_MS,
     /** 在线播放直链超过该时长未返回时并行拉起 B 站兜底的宽限（ms），默认 `PLAYBACK_FALLBACK_HEDGE_MS` */
     private readonly playbackHedgeMs: number = PLAYBACK_FALLBACK_HEDGE_MS,
+    /** 热门歌手与热歌榜单客户端（可选，便于单测注入） */
+    hotCharts?: HotChartsClient,
   ) {
     this.neteaseLyrics = new NeteaseLyricsResolver({
       netease: this.netease,
       gdStudio: this.gdStudio,
       resolveChksz: this.resolveChksz,
     })
+    this.hotCharts = hotCharts ?? new HotChartsClient({ netease: this.netease })
   }
 
   /** 当前 key 对应的 ChKSz provider；未配置 key 时为 null */
@@ -830,9 +865,67 @@ export class HybridMusicProvider implements MusicProvider {
     return metadataPlaylists.map(withSourceLabel)
   }
 
+  /** 热门歌手分页（QQ 主源支持三维筛选 + 网易云歌手榜自动回退） */
+  getHotArtists(opts?: HotArtistsQueryOptions): Promise<HotArtistsPage> {
+    return this.hotCharts.getHotArtists(opts)
+  }
+
+  /** 官方热门歌曲榜单（QQ + 网易云双源去重聚合） */
+  async getHotChartSongs(
+    key: HotChartKey = 'hot',
+    opts?: HotChartQueryOptions,
+  ): Promise<HotChartResult> {
+    const result = await this.hotCharts.getHotChartSongs(key, opts)
+    if (result.songs.length > 0) this.cacheSongs(result.songs)
+    return result
+  }
+
+  /** 网易云官方精品歌单分页（游标 before 翻页） */
+  getHighQualityPlaylists(opts?: HighQualityPlaylistOptions): Promise<HighQualityPlaylistsPage> {
+    return this.netease.getHighQualityPlaylists(opts)
+  }
+
+  /** 双源新歌速递（QQ + 网易云按地区并行聚合去重） */
+  async getNewSongs(
+    area: NewSongArea = 'all',
+    opts?: { limit?: number; fresh?: boolean },
+  ): Promise<NewSongsResult> {
+    const result = await this.hotCharts.getNewSongs(area, opts)
+    if (result.songs.length > 0) this.cacheSongs(result.songs)
+    return result
+  }
+
+  /** 扩展官方/全球榜单列表（排除 4 个核心主榜） */
+  getExtraToplists(opts?: { fresh?: boolean }): Promise<ExtraToplistEntry[]> {
+    return this.hotCharts.getExtraToplists(opts)
+  }
+
+  /** 实时搜索热词（QQ 音乐移动端热搜，已过滤广告跳转项） */
+  getSearchHotkeys(limit = 16, opts?: { fresh?: boolean }): Promise<SearchHotkey[]> {
+    return this.hotCharts.getSearchHotkeys(limit, opts)
+  }
+
   // ---------- 歌单/详情 ----------
 
   async getPlaylist(id: string, limit?: number): Promise<RawSong> {
+    // 热门歌手合集（`qq-artist:<mid>` / `netease-artist:<id>`）
+    if (isHotArtistCollectionId(id)) {
+      const playlist = dedupePlaylistSongs(await this.hotCharts.getArtistPlaylist(id, limit))
+      this.cachePlaylistSongs(playlist)
+      return playlist
+    }
+    // 4 大官方双源聚合榜（`hot-chart:<key>`）
+    if (isHotChartPlaylistId(id)) {
+      const playlist = dedupePlaylistSongs(await this.hotCharts.getHotChartPlaylist(id, limit))
+      this.cachePlaylistSongs(playlist)
+      return playlist
+    }
+    // QQ 官方榜单合集（`qq-toplist:<topId>`）
+    if (isQqToplistId(id)) {
+      const playlist = dedupePlaylistSongs(await this.hotCharts.getToplistPlaylist(id, limit))
+      this.cachePlaylistSongs(playlist)
+      return playlist
+    }
     // 网易云公开歌单（分类浏览/首页进入）：id 形如 `netease-playlist:<id>`
     if (NeteasePublicClient.isNeteasePlaylistId(id)) {
       const playlist = dedupePlaylistSongs(await this.netease.getPlaylist(id, limit))
@@ -1014,6 +1107,7 @@ export class HybridMusicProvider implements MusicProvider {
     opts: {
       verb: string
       resolveChkszUrl: (provider: ChkszMusicProvider, songId: string) => Promise<PlaybackUrl>
+      onError?: (error: unknown) => void
     },
   ): Promise<PlaybackUrl | null> {
     try {
@@ -1033,20 +1127,291 @@ export class HybridMusicProvider implements MusicProvider {
         lyrics: direct.lyrics.trim() !== ''
           ? direct.lyrics
           : usableLyricText(cached?.['lyrics']),
-        // 仅原生 chksz:* 曲目返回 ChKSz resolvedId；对 meting:tencent:* / gdstudio:netease:*
-        // 留空，避免播放层把 chksz:qq:* 写进 song.extra.playbackId 毒死后续 B 站回退。
+        // 仅原生 chksz:* 曲目返回 ChKSz resolvedId；对 meting:tencent:* / gdstudio:netease:* / meting:kugou:*
+        // 留空，避免播放层把 chksz:* 写进 song.extra.playbackId 毒死后续 B 站回退。
         resolvedId: ChkszMusicClient.isChkszId(originalId) ? direct.resolvedId || originalId : '',
         coverUrl: direct.coverUrl.trim() !== ''
           ? direct.coverUrl
           : httpsUrlOf(cached?.['coverUrl']),
       })
     } catch (e) {
+      opts.onError?.(e)
       if (e instanceof ChkszApiKeyMissingError) throw e
       // 播放/下载取链时，401/402/403/429/503/5xx 与网络波动统一静默降级至备用链，
       // 避免中断听歌（Key 失效/额度状态由设置页「测试连接」独立诊断上报）。
       console.log(`[Hybrid] ChKSz ${opts.verb}取链降级 (${originalId}): ${e}`)
       return null
     }
+  }
+
+  private rememberKugouChkszMatch(metingId: string, chkszId: string): void {
+    if (this.kugouChkszMatchCache.has(metingId)) {
+      this.kugouChkszMatchCache.delete(metingId)
+    } else if (this.kugouChkszMatchCache.size >= KUGOU_CHKSZ_MATCH_CACHE_LIMIT) {
+      const oldest = this.kugouChkszMatchCache.keys().next().value
+      if (oldest !== undefined) this.kugouChkszMatchCache.delete(oldest)
+    }
+    this.kugouChkszMatchCache.set(metingId, chkszId)
+  }
+
+  /**
+   * `meting:kugou:*` 下载专用 ChKSz 精确匹配（酷狗 → QQ，失败静默返回 null 交由 B 站兜底）。
+   *
+   * 仅在下载模式且配置了 ChKSz Key 时调用：
+   * - 按「歌名 + 歌手」依次检索 ChKSz 酷狗与 QQ，通过 `pickExactChkszDownloadMatch` 严格防翻唱/错歌；
+   * - 命中并成功取到直链后缓存 `meting:kugou:* → chksz:*` 映射，避免重复下载反复消耗搜索额度；
+   * - 全程严格受 `deadline` 约束（含 `tryDirect` 本身），区分整池错误 / 瞬时错误 / 确定性失效，
+   *   避免瞬时抖动误清已验证映射，并透传 `prefetchedDetail` 给 B 站兜底复用（不重复拉详情）。
+   */
+  private async tryChkszDownloadForMetingKugou(
+    id: string,
+    chksz: ChkszMusicProvider,
+    deadline: number,
+    opts: {
+      verb: string
+      resolveChkszUrl: (provider: ChkszMusicProvider, songId: string) => Promise<PlaybackUrl>
+    },
+  ): Promise<{ url: PlaybackUrl | null; prefetchedDetail?: RawSong }> {
+    let poolUnavailable = false
+    let prefetchedDetail: RawSong | undefined
+
+    const tryDirect = async (
+      chkszSongId: string,
+    ): Promise<{ url: PlaybackUrl | null; transient: boolean }> => {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return { url: null, transient: true }
+
+      let lastError: unknown = null
+      try {
+        const direct = await withTimeout(
+          this.tryChkszDirectUrl(id, chkszSongId, chksz, {
+            verb: opts.verb,
+            resolveChkszUrl: opts.resolveChkszUrl,
+            onError: (err) => {
+              lastError = err
+              if (isChkszPoolStopError(err)) poolUnavailable = true
+            },
+          }),
+          remaining,
+        )
+        return {
+          url: direct,
+          // 空直链且无明确确定性 API 错误时按瞬态处理，避免误删已验证的酷狗→ChKSz 映射
+          transient: direct == null && (lastError == null || isTransientChkszError(lastError)),
+        }
+      } catch (e) {
+        if (isChkszPoolStopError(e)) poolUnavailable = true
+        return {
+          url: null,
+          transient: isTransientChkszError(e) || isTimeoutError(e),
+        }
+      }
+    }
+
+    // 1) 进程内已验证的映射直出：仅在确定性失效时清除缓存，瞬时网络/5xx/超时保留映射并直接降级
+    const cachedChkszId = this.kugouChkszMatchCache.get(id)
+    if (cachedChkszId != null && cachedChkszId !== '') {
+      const cachedAttempt = await tryDirect(cachedChkszId)
+      if (cachedAttempt.url != null) return { url: cachedAttempt.url }
+      if (poolUnavailable || cachedAttempt.transient) return { url: null }
+      this.kugouChkszMatchCache.delete(id)
+    }
+
+    // 2) 补齐歌名与歌手（冷启动仅传裸 id 时向 Meting 拉一次详情并写回缓存，供回退复用）
+    let target: RawSong | undefined = this.songCache.get(id)
+    if (!hasUsableKugouMatchMeta(target)) {
+      const detailRemaining = deadline - Date.now()
+      if (detailRemaining <= 0) return { url: null }
+      try {
+        const detail = await withTimeout(
+          this.metadata.getSongDetail(id),
+          Math.min(CHKSZ_KUGOU_DOWNLOAD_SEARCH_TIMEOUT_MS, detailRemaining),
+        )
+        target = this.mergeCachedDetail(id, detail)
+        prefetchedDetail = target
+        this.rememberSongs([{ ...target, id }])
+      } catch (e) {
+        console.log(`[Hybrid] meting:kugou 补全元数据失败 (${id}): ${e}`)
+        return { url: null }
+      }
+    }
+
+    if (target == null || !hasUsableKugouMatchMeta(target)) {
+      return { url: null, prefetchedDetail }
+    }
+    const rawTitle = target['title']?.toString().trim() ?? ''
+    const rawArtist = target['artist']?.toString().trim() ?? ''
+    const query = `${rawTitle} ${rawArtist}`.replace(/\s+/g, ' ').trim()
+    if (query === '') return { url: null, prefetchedDetail }
+
+    // 3) 先 ChKSz 酷狗，未命中/取链失败再 ChKSz QQ；任意一步遇整池鉴权/额度错误立刻短路
+    const searchSteps: Array<{
+      label: string
+      search: (q: string) => Promise<RawSong[]>
+    }> = [
+      { label: '酷狗', search: (q) => chksz.searchKugouSongs(q, 1) },
+      { label: 'QQ', search: (q) => chksz.searchQQSongs(q, 1) },
+    ]
+
+    for (const step of searchSteps) {
+      if (poolUnavailable) return { url: null, prefetchedDetail }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return { url: null, prefetchedDetail }
+
+      let candidates: RawSong[]
+      try {
+        candidates = await withTimeout(
+          step.search(query),
+          Math.min(CHKSZ_KUGOU_DOWNLOAD_SEARCH_TIMEOUT_MS, remaining),
+        )
+      } catch (e) {
+        if (isChkszPoolStopError(e)) poolUnavailable = true
+        console.log(`[Hybrid] ChKSz ${step.label}下载匹配搜索降级 (${id}): ${e}`)
+        if (poolUnavailable) return { url: null, prefetchedDetail }
+        continue
+      }
+
+      const matched = pickExactChkszDownloadMatch(target, candidates)
+      if (matched == null) continue
+
+      const matchedId = matched['id']?.toString().trim() ?? ''
+      if (matchedId === '') continue
+
+      const attempt = await tryDirect(matchedId)
+      if (attempt.url != null) {
+        this.rememberKugouChkszMatch(id, matchedId)
+        return { url: attempt.url, prefetchedDetail }
+      }
+    }
+
+    return { url: null, prefetchedDetail }
+  }
+
+  /**
+   * 跨目录下载的免费网易云精确匹配桥（用于 `meting:kugou:*` / `meting:tencent:*` 在 ChKSz QQ/酷狗未命中或无 Key 时）：
+   * 先走免费网易云公开搜索精确匹配到 `neteaseId`，再按「无损/VIP 优先 ChKSz 网易云 → GDStudio 无损/320K → ChKSz 网易云兜底」取高音质，
+   * 避免一上来就退回 B 站 M4A。
+   */
+  private async tryNeteaseDownloadBridge(
+    id: string,
+    deadline: number,
+    opts: {
+      verb: string
+      quality?: DownloadQuality
+      resolveGdStudio: (songId: string) => Promise<PlaybackUrl>
+      resolveChkszUrl: (provider: ChkszMusicProvider, songId: string) => Promise<PlaybackUrl>
+    },
+    prefetchedDetail?: RawSong,
+  ): Promise<{ url: PlaybackUrl | null; prefetchedDetail?: RawSong }> {
+    let target: RawSong | undefined = prefetchedDetail ?? this.songCache.get(id)
+    let resolvedDetail = prefetchedDetail
+    if (prefetchedDetail == null && !hasUsableKugouMatchMeta(target) && isMetingId(id)) {
+      const detailRemaining = deadline - Date.now()
+      if (detailRemaining <= 0) return { url: null, prefetchedDetail: resolvedDetail }
+      try {
+        const detail = await withTimeout(
+          this.metadata.getSongDetail(id),
+          Math.min(CHKSZ_KUGOU_DOWNLOAD_SEARCH_TIMEOUT_MS, detailRemaining),
+        )
+        target = this.mergeCachedDetail(id, detail)
+        resolvedDetail = target
+        this.rememberSongs([{ ...target, id }])
+      } catch {
+        return { url: null, prefetchedDetail: resolvedDetail }
+      }
+    }
+
+    if (target == null || !hasUsableKugouMatchMeta(target)) {
+      return { url: null, prefetchedDetail: resolvedDetail }
+    }
+
+    const rawTitle = target['title']?.toString().trim() ?? ''
+    const rawArtist = target['artist']?.toString().trim() ?? ''
+    const query = `${rawTitle} ${rawArtist}`.replace(/\s+/g, ' ').trim()
+    if (query === '') return { url: null, prefetchedDetail: resolvedDetail }
+
+    const searchRemaining = deadline - Date.now()
+    if (searchRemaining <= 0) return { url: null, prefetchedDetail: resolvedDetail }
+
+    let candidates: RawSong[]
+    try {
+      const searchPromise =
+        typeof this.netease.searchCloudSongs === 'function'
+          ? this.netease.searchCloudSongs(query, 1, 10)
+          : this.netease.searchSongs(query, 1, 10)
+      candidates = await withTimeout(
+        searchPromise,
+        Math.min(CHKSZ_KUGOU_DOWNLOAD_SEARCH_TIMEOUT_MS, searchRemaining),
+      )
+    } catch (e) {
+      console.log(`[Hybrid] 网易云下载桥接搜索降级 (${id}): ${e}`)
+      return { url: null, prefetchedDetail: resolvedDetail }
+    }
+
+    const matched = pickExactNeteaseDownloadMatch(target, candidates)
+    if (matched == null) return { url: null, prefetchedDetail: resolvedDetail }
+
+    const matchedId = matched['id']?.toString().trim() ?? ''
+    const gdsParsed = GdStudioMusicClient.parseSongId(matchedId)
+    const chksz163 = ChkszMusicClient.parseSongId(matchedId)
+    const neteaseId =
+      chksz163 ?? (gdsParsed != null && gdsParsed[0] === 'netease' ? gdsParsed[1] : null)
+    if (neteaseId == null || neteaseId === '') {
+      return { url: null, prefetchedDetail: resolvedDetail }
+    }
+
+    const gdsSongId = GdStudioMusicClient.buildSongId({ source: 'netease', mediaId: neteaseId })
+    const chkszSongId = ChkszMusicClient.buildSongId(neteaseId)
+    const fee = matched['neteaseFee']
+    const isVip = fee === 1 || fee === 4
+    const chksz = this.chksz
+    const preferChksz = chksz != null && (isVip || opts.quality === 'lossless')
+
+    const tryChksz = async (): Promise<PlaybackUrl | null> => {
+      if (chksz == null) return null
+      const rem = deadline - Date.now()
+      if (rem <= 0) return null
+      try {
+        return await withTimeout(
+          this.tryChkszDirectUrl(id, chkszSongId, chksz, {
+            verb: opts.verb,
+            resolveChkszUrl: opts.resolveChkszUrl,
+          }),
+          rem,
+        )
+      } catch {
+        return null
+      }
+    }
+
+    const tryGds = async (): Promise<PlaybackUrl | null> => {
+      const rem = deadline - Date.now()
+      if (rem <= 0) return null
+      try {
+        return await withTimeout(
+          this.tryGdStudioDirectUrl(gdsSongId, {
+            verb: opts.verb,
+            resolveGdStudio: opts.resolveGdStudio,
+          }),
+          rem,
+        )
+      } catch {
+        return null
+      }
+    }
+
+    if (preferChksz) {
+      const fromChksz = await tryChksz()
+      if (fromChksz != null) return { url: fromChksz, prefetchedDetail: resolvedDetail }
+      const fromGds = await tryGds()
+      if (fromGds != null) return { url: fromGds, prefetchedDetail: resolvedDetail }
+      return { url: null, prefetchedDetail: resolvedDetail }
+    }
+
+    const fromGds = await tryGds()
+    if (fromGds != null) return { url: fromGds, prefetchedDetail: resolvedDetail }
+    const fromChksz = await tryChksz()
+    return { url: fromChksz, prefetchedDetail: resolvedDetail }
   }
 
   private async tryGdStudioDirectUrl(
@@ -1098,6 +1463,7 @@ export class HybridMusicProvider implements MusicProvider {
       errorPrefix: string
       resolvePlayback: (playbackId: string) => Promise<PlaybackUrl>
     },
+    prefetchedDetail?: RawSong,
   ): Promise<PlaybackUrl> {
     try {
       const usableBilibiliId = (raw: unknown): string => {
@@ -1108,9 +1474,10 @@ export class HybridMusicProvider implements MusicProvider {
       const existingPlaybackId = usableBilibiliId(cached?.['playbackId'])
       const detail = this.mergeCachedDetail(
         id,
-        existingPlaybackId !== '' && cached != null
-          ? cached
-          : await this.metadata.getSongDetail(id),
+        prefetchedDetail ??
+          (existingPlaybackId !== '' && cached != null
+            ? cached
+            : await this.metadata.getSongDetail(id)),
       )
       const detailPlaybackId = usableBilibiliId(detail['playbackId'])
       let resolvedId = detailPlaybackId
@@ -1293,10 +1660,16 @@ export class HybridMusicProvider implements MusicProvider {
         throw new ChkszApiKeyMissingError('ChKSz 未启用')
       }
       const deadline = Date.now() + opts.chkszBudgetMs
-      const fallbackTask = () =>
-        chkszQqMid != null
+      const fallbackTask = async (): Promise<PlaybackUrl> => {
+        if (opts.mode === 'download' && chkszQqMid == null) {
+          const bridged = await this.tryNeteaseDownloadBridge(id, deadline, { ...opts, verb })
+          if (bridged.url != null) return bridged.url
+          return this.resolveBilibiliFallbackForMeting(id, opts, bridged.prefetchedDetail)
+        }
+        return chkszQqMid != null
           ? this.resolveBilibiliFallbackForChksz(id, deadline, opts)
           : this.resolveBilibiliFallbackForMeting(id, opts)
+      }
 
       if (chksz == null) return fallbackTask()
 
@@ -1338,8 +1711,32 @@ export class HybridMusicProvider implements MusicProvider {
       })
     }
 
-    // 6) 其余 Meting 歌曲（如 meting:kugou:*）：走详情 → playbackId / B 站搜索
-    return this.resolveBilibiliFallbackForMeting(id, opts)
+    // 6) Meting 酷狗单曲（meting:kugou:*）：下载模式先走 ChKSz 酷狗/QQ 精确匹配，
+    //    未命中或无 Key 时再走免费网易云精确匹配桥（ChKSz 网易云 / GDStudio 无损），全部失败再回退 B 站
+    let prefetchedDetail: RawSong | undefined
+    if (opts.mode === 'download' && metingKugouId(id) !== '') {
+      const deadline = Date.now() + opts.chkszBudgetMs
+      if (this.chksz != null) {
+        const chksz = this.chksz
+        const attempt = await this.tryChkszDownloadForMetingKugou(id, chksz, deadline, {
+          verb,
+          resolveChkszUrl: opts.resolveChkszUrl,
+        })
+        if (attempt.url != null) return attempt.url
+        prefetchedDetail = attempt.prefetchedDetail
+      }
+      const bridged = await this.tryNeteaseDownloadBridge(
+        id,
+        deadline,
+        { ...opts, verb },
+        prefetchedDetail,
+      )
+      if (bridged.url != null) return bridged.url
+      if (bridged.prefetchedDetail != null) prefetchedDetail = bridged.prefetchedDetail
+    }
+
+    // 7) 其余 Meting 歌曲（及在线播放/无 Key/匹配失败的 meting:kugou:*）：走详情 → playbackId / B 站搜索
+    return this.resolveBilibiliFallbackForMeting(id, opts, prefetchedDetail)
   }
 
   // ---------- 歌词 ----------
@@ -2292,6 +2689,175 @@ export class HybridMusicProvider implements MusicProvider {
 }
 
 // ================= 匹配/清洗（静态工具） =================
+
+const CHKSZ_EXACT_MATCH_MAX_DURATION_DIFF_MS = 15_000
+const CHKSZ_MATCH_MIN_VALID_DURATION_MS = 10_000
+const CHKSZ_MATCH_MAX_DURATION_BONUS = 15
+const CHKSZ_MATCH_SCORE_EXACT_ARTIST = 100
+const CHKSZ_MATCH_SCORE_PARTIAL_ARTIST = 60
+const CHKSZ_MATCH_SCORE_EXACT_VERSION = 20
+
+function isChkszPoolStopError(error: unknown): boolean {
+  if (error instanceof ChkszApiKeyMissingError) return true
+  if (error instanceof ChkszApiError) {
+    return (
+      error.kind === 'auth' ||
+      error.kind === 'quota' ||
+      error.kind === 'banned' ||
+      error.kind === 'rate_limit'
+    )
+  }
+  return false
+}
+
+function isTransientChkszError(error: unknown): boolean {
+  if (error instanceof ChkszRequestTimeoutError || error instanceof ChkszTransportError) {
+    return true
+  }
+  if (error instanceof ChkszApiError) {
+    return (
+      error.kind === 'network' ||
+      error.kind === 'server' ||
+      error.kind === 'unavailable'
+    )
+  }
+  if (error instanceof Error) {
+    return (
+      error.name === 'ChkszRequestTimeoutError' ||
+      error.name === 'ChkszTransportError' ||
+      error.name === 'AbortError' ||
+      isTimeoutError(error)
+    )
+  }
+  return false
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('timeout after ')
+}
+
+function splitNormalizedArtistTokens(artist: string): string[] {
+  const trimmed = artist.trim()
+  if (trimmed === '' || trimmed === '未知艺人') return []
+  return normalizeArtistTokens(trimmed).filter((segment) => segment !== '未知艺人')
+}
+
+function hasUsableKugouMatchMeta(song: RawSong | undefined): boolean {
+  if (song == null) return false
+  const rawTitle = song['title']?.toString().trim() ?? ''
+  if (rawTitle === '' || rawTitle === '未知歌曲') return false
+  if (normalizeSearchDedupeText(rawTitle) === '') return false
+  const rawArtist = song['artist']?.toString().trim() ?? ''
+  return splitNormalizedArtistTokens(rawArtist).length > 0
+}
+
+function pickExactDownloadMatchByPredicate(
+  target: RawSong,
+  candidates: readonly RawSong[],
+  acceptId: (candId: string) => boolean,
+): RawSong | null {
+  if (!hasUsableKugouMatchMeta(target)) return null
+
+  const rawTargetTitle = target['title']?.toString().trim() ?? ''
+  const rawTargetArtist = target['artist']?.toString().trim() ?? ''
+  const targetTitle = normalizeSearchDedupeText(rawTargetTitle)
+  const targetArtistTokens = splitNormalizedArtistTokens(rawTargetArtist)
+  const targetArtistSet = new Set(targetArtistTokens)
+  const targetArtistFull = normalizeArtistDedupeKey(rawTargetArtist)
+  const targetVersions = new Set(detectVersionKinds(rawTargetTitle))
+  const targetSubstitute = isSubstituteSongTitle(rawTargetTitle)
+  const targetDuration = durationOf(target)
+
+  let best: RawSong | null = null
+  let bestScore = -1
+
+  for (const candidate of candidates) {
+    const candId = candidate['id']?.toString().trim() ?? ''
+    if (!acceptId(candId)) {
+      continue
+    }
+
+    const rawCandTitle = candidate['title']?.toString().trim() ?? ''
+    if (rawCandTitle === '') continue
+    if (normalizeSearchDedupeText(rawCandTitle) !== targetTitle) continue
+
+    const candVersions = new Set(detectVersionKinds(rawCandTitle))
+    const candSubstitute = isSubstituteSongTitle(rawCandTitle)
+    if (!targetSubstitute && candSubstitute) continue
+    if (targetVersions.size === 0) {
+      if (candVersions.size > 0) continue
+    } else {
+      let coversAll = true
+      for (const kind of targetVersions) {
+        if (!candVersions.has(kind)) {
+          coversAll = false
+          break
+        }
+      }
+      if (!coversAll) continue
+    }
+
+    const rawCandArtist = candidate['artist']?.toString().trim() ?? ''
+    const candArtistTokens = splitNormalizedArtistTokens(rawCandArtist)
+    if (candArtistTokens.length === 0) continue
+    const artistOverlap = candArtistTokens.some((token) => targetArtistSet.has(token))
+    if (!artistOverlap) continue
+
+    const candDuration = durationOf(candidate)
+    let durationBonus = 0
+    if (
+      targetDuration > CHKSZ_MATCH_MIN_VALID_DURATION_MS &&
+      candDuration > CHKSZ_MATCH_MIN_VALID_DURATION_MS
+    ) {
+      const diffMs = Math.abs(targetDuration - candDuration)
+      if (diffMs > CHKSZ_EXACT_MATCH_MAX_DURATION_DIFF_MS) continue
+      durationBonus = Math.max(0, CHKSZ_MATCH_MAX_DURATION_BONUS - Math.floor(diffMs / 1000))
+    }
+
+    const exactArtist = normalizeArtistDedupeKey(rawCandArtist) === targetArtistFull
+    const exactVersion = candVersions.size === targetVersions.size
+    const score =
+      (exactArtist ? CHKSZ_MATCH_SCORE_EXACT_ARTIST : CHKSZ_MATCH_SCORE_PARTIAL_ARTIST) +
+      (exactVersion ? CHKSZ_MATCH_SCORE_EXACT_VERSION : 0) +
+      durationBonus
+
+    if (score > bestScore) {
+      bestScore = score
+      best = candidate
+    }
+  }
+
+  return best
+}
+
+/**
+ * 为 `meting:kugou:*` 下载从 ChKSz 酷狗/QQ 候选中挑选**严格精确匹配**的曲目。
+ */
+export function pickExactChkszDownloadMatch(
+  target: RawSong,
+  candidates: readonly RawSong[],
+): RawSong | null {
+  return pickExactDownloadMatchByPredicate(
+    target,
+    candidates,
+    (candId) =>
+      ChkszMusicClient.isChkszKugouSongId(candId) || ChkszMusicClient.parseQqSongId(candId) != null,
+  )
+}
+
+/**
+ * 为跨源下载桥接从网易云候选中挑选**严格精确匹配**的曲目。
+ */
+export function pickExactNeteaseDownloadMatch(
+  target: RawSong,
+  candidates: readonly RawSong[],
+): RawSong | null {
+  return pickExactDownloadMatchByPredicate(target, candidates, (candId) => {
+    if (ChkszMusicClient.parseSongId(candId) != null) return true
+    const gds = GdStudioMusicClient.parseSongId(candId)
+    return gds != null && gds[0] === 'netease'
+  })
+}
 
 export function bestMetadataMatch(
   target: RawSong,

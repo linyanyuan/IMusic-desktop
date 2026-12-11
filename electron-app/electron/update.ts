@@ -22,12 +22,9 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
 } from 'node:fs'
 import { promises as fsp } from 'node:fs'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -57,14 +54,25 @@ const UPDATE_MANIFEST_PATH = '/releases/latest/download/desktop-update.json'
  */
 const ALWAYS_ALLOWED_HOSTS = ['github.com']
 
-/** 静默检查的节流窗口（4 小时，避免发版当天重启被 24h 节流收不到更新） */
+/** 进程内静默检查的节流窗口（4 小时）；冷启动每次都会立即检查，避免发版当天重启收不到更新 */
 export const AUTO_CHECK_THROTTLE_MS = 4 * 60 * 60 * 1000
 /** manifest 请求总超时 */
 const MANIFEST_TIMEOUT_MS = 30_000
 /** 下载空闲看门狗：连续这么久没有新数据就中止（对应 Dio 的 receiveTimeout 意图） */
 const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000
-/** 进度上报间隔（字节），与 Dart 端 1MB 节流一致 */
-const PROGRESS_STEP_BYTES = 1024 * 1024
+/** 进度上报时间节流间隔（ms），避免 1MB 粗粒度步进在慢速网络下显得卡死 */
+const PROGRESS_THROTTLE_MS = 120
+
+export type UpdateProgressPhase = 'preparing' | 'downloading' | 'verifying'
+export type UpdateDownloadMode = 'diff' | 'full'
+
+export interface UpdateProgress {
+  received: number
+  total: number | null
+  phase: UpdateProgressPhase
+  mode: UpdateDownloadMode
+  speedBytesPerSec: number | null
+}
 
 export interface UpdateManifest {
   version: string
@@ -264,7 +272,7 @@ function cacheFilePaths(
   return { installer: base, blockmap: `${base}.blockmap` }
 }
 
-/** 删掉缓存目录里属于**其它版本**的 installer-*（只动本模块自己写的文件） */
+/** 删掉缓存目录里属于**其它版本**的 installer-*（及任何中断遗留的 *.tmp） */
 async function pruneUpdateCache(keepVersion: string): Promise<void> {
   const keepPrefix = `installer-${normalizeCacheVersion(keepVersion)}`
   const dir = updateCacheDir()
@@ -276,7 +284,7 @@ async function pruneUpdateCache(keepVersion: string): Promise<void> {
   }
   for (const name of entries) {
     if (!name.startsWith('installer-')) continue
-    if (name.startsWith(keepPrefix)) continue
+    if (!name.endsWith('.tmp') && name.startsWith(keepPrefix)) continue
     await fsp.rm(path.join(dir, name), { force: true, recursive: true }).catch(() => undefined)
   }
 }
@@ -303,7 +311,44 @@ type DifferentialAttempt =
 // 服务本体
 // ---------------------------------------------------------------------------
 
-type ProgressListener = (progress: { received: number; total: number | null }) => void
+type ProgressListener = (progress: UpdateProgress) => void
+
+/**
+ * 统一的下载进度节流 + EMA 速率平滑器（差量与全量路径共用，避免两处逻辑漂移）。
+ */
+function createProgressReporter(
+  mode: UpdateDownloadMode,
+  onProgress?: ProgressListener,
+): (received: number, total: number | null, force?: boolean) => void {
+  let lastReportTime = 0
+  let lastSpeedTime = Date.now()
+  let lastSpeedBytes = 0
+  let smoothedSpeed: number | null = null
+
+  return (received: number, total: number | null, force = false) => {
+    const now = Date.now()
+    if (!force && now - lastReportTime < PROGRESS_THROTTLE_MS) return
+    const dtMs = now - lastSpeedTime
+    if (dtMs >= 250) {
+      const instant = ((received - lastSpeedBytes) * 1000) / dtMs
+      if (instant >= 0 && Number.isFinite(instant)) {
+        smoothedSpeed = smoothedSpeed == null ? instant : smoothedSpeed * 0.65 + instant * 0.35
+      }
+      lastSpeedTime = now
+      lastSpeedBytes = received
+    }
+    lastReportTime = now
+    const safeReceived = total != null && total > 0 ? Math.min(received, total) : received
+    onProgress?.({
+      received: safeReceived,
+      total,
+      phase: 'downloading',
+      mode,
+      speedBytesPerSec:
+        smoothedSpeed != null && smoothedSpeed > 0 ? Math.round(smoothedSpeed) : null,
+    })
+  }
+}
 
 /**
  * 清单拉取失败的用户可读原因。
@@ -338,8 +383,13 @@ export class UpdateService {
   private readonly baseUrl: string
   private downloadAbort: AbortController | null = null
   private downloading = false
+  private installing = false
   /** 最近一次拉清单的失败原因；成功或尚未拉取时为 null */
   private manifestError: string | null = null
+  /** 当前进程内最近一次成功检查的时间戳（冷启动为 null，确保重启即可检测到新版本） */
+  private lastAutoCheckAt: number | null = null
+  /** 下载完成后的差量旧包缓存任务（供 installAndQuit 退出前限时收尾，避免 app.exit 截断复制） */
+  private pendingCacheTask: Promise<void> | null = null
 
   constructor(baseUrl?: string) {
     // 供 QA 用本地假 manifest 服务替换上游
@@ -401,39 +451,9 @@ export class UpdateService {
     return url.toString()
   }
 
-  private get prefsPath(): string {
-    return path.join(app.getPath('userData'), 'update-prefs.json')
-  }
-
-  private readLastCheck(): number | null {
-    try {
-      const raw = JSON.parse(readFileSync(this.prefsPath, 'utf8')) as Record<string, unknown>
-      const value = raw['update_last_check_iso']
-      if (typeof value !== 'string') return null
-      const parsed = Date.parse(value)
-      return Number.isNaN(parsed) ? null : parsed
-    } catch {
-      return null
-    }
-  }
-
-  private writeLastCheck(when: Date): void {
-    try {
-      mkdirSync(path.dirname(this.prefsPath), { recursive: true })
-      writeFileSync(
-        this.prefsPath,
-        JSON.stringify({ update_last_check_iso: when.toISOString() }, null, 2),
-        'utf8',
-      )
-    } catch {
-      // 节流时间戳写失败不影响更新流程
-    }
-  }
-
   private shouldAutoCheck(): boolean {
-    const last = this.readLastCheck()
-    if (last == null) return true
-    return Date.now() - last >= AUTO_CHECK_THROTTLE_MS
+    if (this.lastAutoCheckAt == null) return true
+    return Date.now() - this.lastAutoCheckAt >= AUTO_CHECK_THROTTLE_MS
   }
 
   /** 拉取远端 manifest；失败时记录原因并返回 null（自动检查忽略原因，手动检查会展示） */
@@ -455,7 +475,7 @@ export class UpdateService {
         return null
       }
       this.manifestError = null
-      this.writeLastCheck(new Date())
+      this.lastAutoCheckAt = Date.now()
       return manifest
     } catch (error) {
       this.manifestError = describeManifestFailure(null, error)
@@ -529,12 +549,20 @@ export class UpdateService {
       // 这里提前把数字打出来，排查「为什么没走差量」时不用再加日志。
       const oldMap = parseBlockmap(oldBlockmapRaw)
       const newMap = parseBlockmap(newBlockmapRaw)
+      let plannedDownloadBytes = 0
       if (oldMap != null && newMap != null) {
-        const planned = downloadBytes(computeDiffOperations(oldMap, newMap))
-        const percent = Math.round((planned / newMap.totalSize) * 1000) / 10
+        plannedDownloadBytes = downloadBytes(computeDiffOperations(oldMap, newMap))
+        const percent = Math.round((plannedDownloadBytes / newMap.totalSize) * 1000) / 10
         console.log(
-          `[update] 差量下载：需下载 ${planned} 字节（${percent}%），共 ${newMap.file.sizes.length} 块`,
+          `[update] 差量下载：需下载 ${plannedDownloadBytes} 字节（${percent}%），共 ${newMap.file.sizes.length} 块`,
         )
+      }
+
+      let completedDownloaded = 0
+      const reportDiff = createProgressReporter('diff', onProgress)
+      const emitDiffProgress = (liveBytes: number, force = false) => {
+        const totalForBar = plannedDownloadBytes > 0 ? plannedDownloadBytes : null
+        reportDiff(liveBytes, totalForBar, force)
       }
 
       const outcome = await downloadDifferential({
@@ -553,12 +581,34 @@ export class UpdateService {
           if (response.status !== 206) {
             throw new Error(`服务器未返回 206（HTTP ${response.status}），无法差量下载`)
           }
-          const buffer = Buffer.from(await response.arrayBuffer())
-          armIdleWatchdog()
+          let buffer: Buffer
+          if (response.body != null && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader()
+            const parts: Uint8Array[] = []
+            let chunkReceived = 0
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              if (value != null && value.byteLength > 0) {
+                parts.push(value)
+                chunkReceived += value.byteLength
+                armIdleWatchdog()
+                emitDiffProgress(completedDownloaded + chunkReceived)
+              }
+            }
+            buffer = Buffer.concat(parts)
+          } else {
+            buffer = Buffer.from(await response.arrayBuffer())
+            armIdleWatchdog()
+          }
+          completedDownloaded += buffer.byteLength
           return buffer
         },
-        // 进度条的总量优先用清单里的明文大小（比 blockmap 算出的更权威）
-        onProgress: (received, total) => onProgress?.({ received, total: manifest.size ?? total }),
+        onDownloadProgress: (downloaded, planned) => {
+          if (planned > 0 && plannedDownloadBytes === 0) plannedDownloadBytes = planned
+          completedDownloaded = downloaded
+          emitDiffProgress(downloaded, true)
+        },
         signal: controller.signal,
       })
 
@@ -583,36 +633,48 @@ export class UpdateService {
   private async downloadFullPackage(options: {
     downloadUrl: string
     partialPath: string
+    manifestSize?: number | null
     controller: AbortController
     onProgress?: ProgressListener
     armIdleWatchdog: () => void
-  }): Promise<string> {
-    const { downloadUrl, partialPath, controller, onProgress, armIdleWatchdog } = options
+  }): Promise<{ digest: string; received: number; total: number }> {
+    const { downloadUrl, partialPath, manifestSize, controller, onProgress, armIdleWatchdog } =
+      options
     const response = await updateHttpFetch(downloadUrl, { signal: controller.signal })
     if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`)
-    const totalHeader = response.headers.get('content-length')
-    const total = totalHeader != null ? Number.parseInt(totalHeader, 10) : null
+    const totalHeader = response.headers.get('content-length')?.trim() ?? ''
+    const headerSize = /^\d+$/.test(totalHeader) ? Number.parseInt(totalHeader, 10) : null
+    const total =
+      (headerSize != null && headerSize > 0 ? headerSize : null) ??
+      (manifestSize != null && manifestSize > 0 ? manifestSize : null)
     if (response.body == null) throw new Error('下载失败：响应体为空')
 
     const hash = createHash('sha256')
     let received = 0
-    let lastReported = 0
-    onProgress?.({ received: 0, total })
+    const reportFull = createProgressReporter('full', onProgress)
+    reportFull(0, total, true)
 
     const source = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0])
-    source.on('data', (chunk: Buffer) => {
-      hash.update(chunk)
-      received += chunk.length
-      armIdleWatchdog()
-      if (received - lastReported >= PROGRESS_STEP_BYTES) {
-        lastReported = received
-        onProgress?.({ received, total })
-      }
+    const meter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk)
+        received += chunk.length
+        armIdleWatchdog()
+        reportFull(received, total)
+        callback(null, chunk)
+      },
     })
 
-    await pipeline(source, createWriteStream(partialPath))
-    onProgress?.({ received, total: total ?? received })
-    return hash.digest('hex')
+    await pipeline(source, meter, createWriteStream(partialPath))
+    const finalTotal = total ?? received
+    onProgress?.({
+      received,
+      total: finalTotal,
+      phase: 'downloading',
+      mode: 'full',
+      speedBytesPerSec: null,
+    })
+    return { digest: hash.digest('hex'), received, total: finalTotal }
   }
 
   /**
@@ -627,15 +689,18 @@ export class UpdateService {
     blockmapRaw: Uint8Array | null
   }): Promise<void> {
     const { manifest, finalPath, extension, blockmapRaw } = options
+    let installerTmp: string | null = null
+    let blockmapTmp: string | null = null
     try {
       await fsp.mkdir(updateCacheDir(), { recursive: true })
       const cached = cacheFilePaths(manifest.version, extension)
 
       // 原子写：先 .tmp 再 rename，避免「缓存里出现半个安装包」被下次差量当成旧包
-      const installerTmp = `${cached.installer}.tmp`
+      installerTmp = `${cached.installer}.tmp`
       await fsp.copyFile(finalPath, installerTmp)
       await fsp.rm(cached.installer, { force: true })
       await fsp.rename(installerTmp, cached.installer)
+      installerTmp = null
 
       let raw = blockmapRaw
       if (raw == null && manifest.blockmapUrl != null) {
@@ -651,14 +716,17 @@ export class UpdateService {
         }
       }
       if (raw != null) {
-        const blockmapTmp = `${cached.blockmap}.tmp`
+        blockmapTmp = `${cached.blockmap}.tmp`
         await fsp.writeFile(blockmapTmp, raw)
         await fsp.rm(cached.blockmap, { force: true })
         await fsp.rename(blockmapTmp, cached.blockmap)
+        blockmapTmp = null
       }
 
       await pruneUpdateCache(manifest.version)
     } catch (error) {
+      if (installerTmp != null) await fsp.rm(installerTmp, { force: true }).catch(() => undefined)
+      if (blockmapTmp != null) await fsp.rm(blockmapTmp, { force: true }).catch(() => undefined)
       console.warn('[update] 写入差量缓存失败（不影响本次更新）：', errorText(error))
     }
   }
@@ -694,6 +762,13 @@ export class UpdateService {
     try {
       armIdleWatchdog()
       const downloadUrl = this.assertAllowedUrl(manifest.downloadUrl, '安装包下载')
+      onProgress?.({
+        received: 0,
+        total: manifest.size ?? null,
+        phase: 'preparing',
+        mode: 'full',
+        speedBytesPerSec: null,
+      })
 
       // ---- ① 先试差量下载：只下变化的块（任何失败都静默回退全量） ----
       const attempt = await this.attemptDifferentialDownload({
@@ -707,7 +782,18 @@ export class UpdateService {
       })
 
       let digest: string
+      let verifyMode: UpdateDownloadMode
+      let verifyTotal: number | null
       if (attempt.ok) {
+        verifyMode = 'diff'
+        verifyTotal = attempt.downloaded > 0 ? attempt.downloaded : (manifest.size ?? null)
+        onProgress?.({
+          received: verifyTotal ?? 0,
+          total: verifyTotal,
+          phase: 'verifying',
+          mode: verifyMode,
+          speedBytesPerSec: null,
+        })
         digest = await sha256OfFile(partialPath)
       } else {
         // 用户取消 / 看门狗超时已经把这个 AbortController 废了：别再回退全量，
@@ -715,15 +801,33 @@ export class UpdateService {
         if (controller.signal.aborted) throw new Error(attempt.reason)
         if (attempt.reason !== DIFFERENTIAL_SKIPPED) {
           console.warn('[update] 差量下载失败，回退全量：', attempt.reason)
+          onProgress?.({
+            received: 0,
+            total: manifest.size ?? null,
+            phase: 'preparing',
+            mode: 'full',
+            speedBytesPerSec: null,
+          })
         }
         // 差量半成品必须清掉：写流用 'w' 会截断，但残留文件仍会误导排查
         await fsp.rm(partialPath, { force: true }).catch(() => undefined)
-        digest = await this.downloadFullPackage({
+        const full = await this.downloadFullPackage({
           downloadUrl,
           partialPath,
+          manifestSize: manifest.size,
           controller,
           onProgress,
           armIdleWatchdog,
+        })
+        digest = full.digest
+        verifyMode = 'full'
+        verifyTotal = full.total
+        onProgress?.({
+          received: full.received,
+          total: verifyTotal,
+          phase: 'verifying',
+          mode: verifyMode,
+          speedBytesPerSec: null,
         })
       }
       clearIdleWatchdog()
@@ -738,13 +842,16 @@ export class UpdateService {
       await fsp.rm(finalPath, { force: true })
       await fsp.rename(partialPath, finalPath)
 
-      // ---- ③ 留作下一版差量的旧包（失败不影响本次更新）----
-      await this.cacheInstallerForNextUpdate({
+      // ---- ③ 留作下一版差量的旧包：后台异步落盘，同时保存任务句柄供 installAndQuit 退出前限时等待 ----
+      const cacheTask = this.cacheInstallerForNextUpdate({
         manifest,
         finalPath,
         extension,
         blockmapRaw: attempt.blockmapRaw,
+      }).finally(() => {
+        if (this.pendingCacheTask === cacheTask) this.pendingCacheTask = null
       })
+      this.pendingCacheTask = cacheTask
 
       return finalPath
     } catch (error) {
@@ -768,24 +875,45 @@ export class UpdateService {
    * .exe → 直接执行（NSIS）；.msi → msiexec；.zip → PowerShell 绿色包更新脚本。
    */
   async installAndQuit(filePath: string): Promise<void> {
-    const extension = path.extname(filePath).toLowerCase()
-    if (extension === '.exe') {
-      const installer = spawn(filePath, [], { detached: true, stdio: 'ignore' })
-      installer.unref()
-      setTimeout(() => app.exit(0), 300)
-      return
+    if (this.installing) return
+    this.installing = true
+    try {
+      // 若差量缓存拷贝仍在进行，限时最多等 2.5s 让本地落盘收尾，避免 app.exit(0) 截断复制留 .tmp
+      if (this.pendingCacheTask != null) {
+        let timer: NodeJS.Timeout | null = null
+        try {
+          await Promise.race([
+            this.pendingCacheTask.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 2500)
+            }),
+          ])
+        } finally {
+          if (timer != null) clearTimeout(timer)
+        }
+      }
+      const extension = path.extname(filePath).toLowerCase()
+      if (extension === '.exe') {
+        const installer = spawn(filePath, [], { detached: true, stdio: 'ignore' })
+        installer.unref()
+        setTimeout(() => app.exit(0), 300)
+        return
+      }
+      if (extension === '.msi') {
+        const installer = spawn('msiexec.exe', ['/i', filePath], { detached: true, stdio: 'ignore' })
+        installer.unref()
+        app.exit(0)
+        return
+      }
+      if (extension === '.zip') {
+        await this.runZipUpdater(filePath)
+        return
+      }
+      throw new Error(`不支持的安装包类型: ${extension}`)
+    } catch (error) {
+      this.installing = false
+      throw error
     }
-    if (extension === '.msi') {
-      const installer = spawn('msiexec.exe', ['/i', filePath], { detached: true, stdio: 'ignore' })
-      installer.unref()
-      app.exit(0)
-      return
-    }
-    if (extension === '.zip') {
-      await this.runZipUpdater(filePath)
-      return
-    }
-    throw new Error(`不支持的安装包类型: ${extension}`)
   }
 
   /** 绿色包更新：脚本会等当前进程退出、覆盖安装目录、再拉起新版本 */

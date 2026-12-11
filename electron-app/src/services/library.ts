@@ -51,6 +51,62 @@ export class LibraryMutationCancelled extends Error {
 
 export type PlaybackMetadataResolver = (song: Song) => Promise<Record<string, unknown>>
 
+export interface ImportPlaylistSourceMeta {
+  platform: 'netease' | 'qq' | 'kugou'
+  externalId: string
+  importedAt?: string
+}
+
+export interface ImportPlaylistInput {
+  /** 新建歌单时的名称；追加模式下可选 */
+  name?: string
+  description?: string
+  coverUrl?: string
+  songs: readonly Song[]
+  /** 指定时追加到已有自建歌单；不传则原子新建一个自建歌单 */
+  targetPlaylistId?: string
+  importSource?: ImportPlaylistSourceMeta
+}
+
+export interface ImportPlaylistResult {
+  playlist: Record<string, unknown>
+  addedCount: number
+  skippedCount: number
+  created: boolean
+}
+
+/**
+ * 瘦身导入歌曲元数据，剥离歌词等大字段，控制 `PUT /api/library` 同步请求体体积。
+ */
+export function compactImportedSong(song: Song): Record<string, unknown> {
+  const base = songToJson(song)
+  const rawDuration = base['duration']
+  let duration: number | string = 0
+  if (typeof rawDuration === 'number' && Number.isFinite(rawDuration)) {
+    duration = rawDuration
+  } else if (typeof rawDuration === 'string' && rawDuration.trim() !== '') {
+    duration = rawDuration.trim()
+  }
+  const out: Record<string, unknown> = {
+    id: asString(base['id']).trim(),
+    title: asString(base['title']).trim() || '未知歌曲',
+    artist: asString(base['artist']).trim() || '未知艺人',
+    album: asString(base['album']).trim(),
+    duration,
+    resultType: 'song',
+  }
+  const cover = coverUrlOf(base)
+  if (cover !== '') out['coverUrl'] = cover
+  const source = asString(base['source']).trim()
+  if (source !== '') out['source'] = source
+  const sourceLabel = asString(base['sourceLabel']).trim()
+  if (sourceLabel !== '') out['sourceLabel'] = sourceLabel
+  if (typeof base['neteaseFee'] === 'number' && Number.isFinite(base['neteaseFee'])) {
+    out['neteaseFee'] = base['neteaseFee']
+  }
+  return out
+}
+
 // ---------------------------------------------------------------------------
 // song_identity.dart 移植
 // ---------------------------------------------------------------------------
@@ -903,7 +959,84 @@ export class LibraryService {
       isCollected: false, // 用户自建
     }
 
-    const entityKey = `playlist:${asString(newPlaylist['id'])}`
+    await this.commitNewPlaylist(newPlaylist)
+    return newPlaylist
+  }
+
+  /**
+   * 原子导入外部歌单（新建或追加到已有自建歌单）。
+   *
+   * 不走 addSongsToPlaylist 的逐曲 resolvePlaybackMetadata（避免 300~500 首并发请求风暴），
+   * 仅保留瘦身后的播放/展示元数据，通过单次乐观更新与单次远端同步落盘，失败整体回滚。
+   */
+  async importPlaylist(input: ImportPlaylistInput): Promise<ImportPlaylistResult> {
+    const targetId = input.targetPlaylistId?.trim() ?? ''
+    if (targetId !== '') {
+      return this.appendImportedSongs(targetId, input.songs, input.coverUrl)
+    }
+
+    const name = input.name?.trim() || '导入歌单'
+    const description = input.description?.trim() ?? ''
+    const seen = new Set<string>()
+    const compacted: Record<string, unknown>[] = []
+    let skippedCount = 0
+
+    for (const song of input.songs) {
+      const raw = compactImportedSong(song)
+      const identities = songIdentityValues(raw)
+      if (identities.size === 0 || this.hasIdentityOverlap(seen, identities)) {
+        skippedCount += 1
+        continue
+      }
+      for (const id of identities) seen.add(id)
+      compacted.push(raw)
+    }
+
+    const existingIds = new Set(this.state.userPlaylists.map((p) => asString(p['id'])))
+    let idNum = Date.now()
+    while (existingIds.has(String(idNum))) idNum += 1
+    const playlistId = String(idNum)
+    const now = new Date().toISOString()
+    const coverUrl =
+      input.coverUrl?.trim() ||
+      compacted.map((item) => coverUrlOf(item)).find((c) => c !== '') ||
+      ''
+
+    const newPlaylist: Record<string, unknown> = {
+      id: playlistId,
+      name,
+      title: name,
+      description,
+      subtitle: description,
+      ...(coverUrl !== '' ? { coverUrl } : {}),
+      songs: compacted,
+      songCount: compacted.length,
+      createdAt: now,
+      isCollected: false,
+      ...(input.importSource != null
+        ? {
+            importSource: {
+              platform: input.importSource.platform,
+              externalId: input.importSource.externalId,
+              importedAt: input.importSource.importedAt ?? now,
+            },
+          }
+        : {}),
+    }
+
+    await this.commitNewPlaylist(newPlaylist)
+
+    return {
+      playlist: newPlaylist,
+      addedCount: compacted.length,
+      skippedCount,
+      created: true,
+    }
+  }
+
+  private async commitNewPlaylist(newPlaylist: Record<string, unknown>): Promise<void> {
+    const playlistId = asString(newPlaylist['id'])
+    const entityKey = `playlist:${playlistId}`
     const operationId = this.claimEntities([entityKey])
     this.setState({ userPlaylists: [...this.state.userPlaylists, newPlaylist] })
 
@@ -916,16 +1049,134 @@ export class LibraryService {
     } catch (error) {
       if (this.ownsEntity(entityKey, operationId)) {
         this.setState({
-          userPlaylists: this.state.userPlaylists.filter(
-            (p) => p['id'] !== newPlaylist['id'],
-          ),
+          userPlaylists: this.state.userPlaylists.filter((p) => asString(p['id']) !== playlistId),
         })
       }
       throw error
     } finally {
       this.releaseEntity(entityKey, operationId)
     }
-    return newPlaylist
+  }
+
+  private async appendImportedSongs(
+    playlistId: string,
+    songs: readonly Song[],
+    fallbackCover?: string,
+  ): Promise<ImportPlaylistResult> {
+    const target = this.state.userPlaylists.find((item) => asString(item['id']) === playlistId)
+    if (target == null || target['isCollected'] === true) {
+      throw new Error('目标歌单不存在或不支持追加曲目')
+    }
+
+    const existingIdentities = this.collectIdentitySet(listOfMaps(target['songs']))
+    const entries: Array<{ id: string; raw: Record<string, unknown>; identities: Set<string> }> = []
+    let skippedCount = 0
+
+    for (const song of songs) {
+      const raw = compactImportedSong(song)
+      const identities = songIdentityValues(raw)
+      if (identities.size === 0 || this.hasIdentityOverlap(existingIdentities, identities)) {
+        skippedCount += 1
+        continue
+      }
+      for (const id of identities) existingIdentities.add(id)
+      entries.push({ id: asString(raw['id']), raw, identities })
+    }
+
+    if (entries.length === 0) {
+      return { playlist: target, addedCount: 0, skippedCount, created: false }
+    }
+
+    const parentEntityKey = `playlist:${playlistId}`
+    const entityKeys = new Set<string>([
+      parentEntityKey,
+      ...entries.map((entry) => `playlist-song:${playlistId}:${entry.id}`),
+    ])
+    const operationId = this.claimEntities(entityKeys)
+    const previousCover = coverUrlOf(target)
+    const resolvedCover =
+      fallbackCover?.trim() ||
+      entries.map((entry) => coverUrlOf(entry.raw)).find((c) => c !== '') ||
+      ''
+    const wroteCover = previousCover === '' && resolvedCover !== ''
+
+    let updatedPlaylist: Record<string, unknown> = target
+    this.setState({
+      userPlaylists: this.state.userPlaylists.map((playlist) => {
+        if (asString(playlist['id']) !== playlistId) return playlist
+        const nextSongs = [...listOfMaps(playlist['songs']), ...entries.map((e) => e.raw)]
+        updatedPlaylist = withBackfilledCover(
+          { ...playlist, songs: nextSongs, songCount: nextSongs.length },
+          resolvedCover,
+        )
+        return updatedPlaylist
+      }),
+    })
+
+    const addedSet = new Set(entries.map((entry) => entry.raw))
+    try {
+      await this.enqueueRemoteMutation((committed) => {
+        let foundPlaylist = false
+        const userPlaylists = committed.userPlaylists.map((playlist) => {
+          if (asString(playlist['id']) !== playlistId) return playlist
+          foundPlaylist = true
+          const nextSongs = [...listOfMaps(playlist['songs'])]
+          const committedIdentities = this.collectIdentitySet(nextSongs)
+          for (const entry of entries) {
+            if (!this.hasIdentityOverlap(committedIdentities, entry.identities)) {
+              nextSongs.push(entry.raw)
+              for (const id of entry.identities) committedIdentities.add(id)
+            }
+          }
+          return withBackfilledCover(
+            { ...playlist, songs: nextSongs, songCount: nextSongs.length },
+            resolvedCover,
+          )
+        })
+        if (!foundPlaylist) {
+          throw new Error('Playlist no longer exists')
+        }
+        return this.candidateLibrary(committed, { userPlaylists })
+      })
+      return {
+        playlist: updatedPlaylist,
+        addedCount: entries.length,
+        skippedCount,
+        created: false,
+      }
+    } catch (error) {
+      this.setState({
+        userPlaylists: this.state.userPlaylists.map((playlist) => {
+          if (asString(playlist['id']) !== playlistId) return playlist
+          const nextSongs = listOfMaps(playlist['songs']).filter((item) => !addedSet.has(item))
+          const restoredCover =
+            wroteCover && coverUrlOf(playlist) === resolvedCover
+              ? { coverUrl: previousCover }
+              : {}
+          return {
+            ...playlist,
+            ...restoredCover,
+            songs: nextSongs,
+            songCount: nextSongs.length,
+          }
+        }),
+      })
+      if (
+        this.ownsEntity(parentEntityKey, operationId) &&
+        !this.committedLibrary.userPlaylists.some(
+          (playlist) => asString(playlist['id']) === playlistId,
+        )
+      ) {
+        this.setState({
+          userPlaylists: this.state.userPlaylists.filter(
+            (playlist) => asString(playlist['id']) !== playlistId,
+          ),
+        })
+      }
+      throw error
+    } finally {
+      for (const key of entityKeys) this.releaseEntity(key, operationId)
+    }
   }
 
   /** 等价 Dart collectPlaylist（已收藏则取消收藏） */

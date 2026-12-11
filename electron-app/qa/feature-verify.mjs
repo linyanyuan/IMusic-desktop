@@ -95,7 +95,9 @@ try {
   // ---------- 首页：口味引导卡或个性化副标题 ----------
   await waitFor(`document.querySelector('h1') != null`)
   const home = await evalJs(`(() => ({
-    onboarding: document.querySelector('[data-testid="taste-onboarding"]') != null,
+    onboarding:
+      document.querySelector('[data-testid="taste-onboarding-modal"]') != null ||
+      document.querySelector('[data-testid="taste-onboarding"]') != null,
     adjustLink: document.querySelector('[data-testid="taste-adjust-link"]') != null,
     headings: window.__v.headings(),
     tasteStore: localStorage.getItem('imusic:tastePreferences'),

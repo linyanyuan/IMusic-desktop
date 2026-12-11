@@ -63,10 +63,10 @@ export function registerLyricsWindowIpc(options: LyricsWindowIpcOptions): void {
     const anchor = options.getMainWindow()?.getBounds()
     const display = anchor != null ? screen.getDisplayMatching(anchor) : screen.getPrimaryDisplay()
     const area = display.workArea
-    const width = 760
-    const height = 120
+    const width = 820
+    const height = 156
     const x = Math.round(area.x + (area.width - width) / 2)
-    const y = Math.round(area.y + area.height - height - 64)
+    const y = Math.round(area.y + area.height - height - 56)
 
     lyricsWindow = new BrowserWindow({
       width,
@@ -74,8 +74,8 @@ export function registerLyricsWindowIpc(options: LyricsWindowIpcOptions): void {
       x,
       y,
       minWidth: 480,
-      minHeight: 80,
-      maxHeight: 320,
+      minHeight: 108,
+      maxHeight: 360,
       transparent: true, // 透明底 + 圆角歌词条（对应 Win32 透明工具窗）
       frame: false,
       resizable: true,

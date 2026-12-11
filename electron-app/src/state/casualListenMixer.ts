@@ -3,8 +3,9 @@
  *
  * 约定：
  * - v1 不包含「不喜欢 / 不感兴趣」过滤；
- * - 默认频道 `taste` 严格优先推送用户已选口味对应的网易云分类单曲（约 85% 口味新歌 + 约 15% 红心熟歌），
+ * - 默认频道 `taste`（私人漫游）100% 严格按用户已选口味对应的网易云分类单曲推送（不混入红心熟歌），
  *   仅在用户尚未选口味时回退到按时段推荐分类；
+ * - 频道 `favorites`（红心熟歌）按 55% 红心收藏 + 45% 基于红心歌曲推导出的同口味延伸新歌混播；
  * - 所有频道写死的分类名必须是 `genres.ts` 中 `BROWSE_CATEGORIES.neteaseCat` 真实存在的网易云分类。
  */
 
@@ -33,14 +34,14 @@ export const CASUAL_CHANNELS: readonly CasualChannelPreset[] = [
     id: 'taste',
     label: '私人漫游',
     shortLabel: '漫游',
-    description: '按你的口味实时推送 · 无限续播',
+    description: '只按你选择的口味实时推送 · 无限续播',
     categories: [],
   },
   {
     id: 'favorites',
     label: '红心熟歌',
     shortLabel: '红心',
-    description: '精选红心收藏与同口味新歌混播',
+    description: '红心收藏与按红心口味发现的新歌混播',
     categories: [],
   },
   {
@@ -179,11 +180,104 @@ export function shuffleWithRandom<T>(
   return result
 }
 
-function primaryArtistOf(song: RawSong): string {
+function displayPrimaryArtistOf(song: RawSong): string {
   const raw = asText(song['artist']).trim()
   if (raw === '') return ''
   const first = raw.split(/[/、,]/)[0] ?? ''
-  return first.trim().toLowerCase()
+  return first.trim()
+}
+
+function primaryArtistOf(song: RawSong): string {
+  return displayPrimaryArtistOf(song).toLowerCase()
+}
+
+const IGNORED_SEED_ARTISTS = new Set([
+  '未知艺人',
+  '未知歌手',
+  'unknown',
+  'various artists',
+  '群星',
+  'va',
+])
+
+export interface FavoriteTasteSeeds {
+  /** 按出现频次排序的红心高频主唱歌手 */
+  artists: string[]
+  /** 供关联歌单/相似风格扩展检索的查询种子（高频歌手 + 代表曲目） */
+  queries: string[]
+  /** 红心曲库变化签名（新增/取消红心时用于重置 favorites 频道游标） */
+  signature: string
+}
+
+/**
+ * 从红心收藏曲库提取「红心口味画像」种子（纯函数，无网络依赖）：
+ * 1. 按出现频次统计高频主唱歌手；
+ * 2. 结合不同歌手的代表红心曲目生成协同检索种子，避免推荐结果局限于单一歌手；
+ * 3. 输出轻量签名供控制器检测红心变化并重置游标。
+ */
+export function extractFavoriteTasteSeeds(
+  likedSongs: readonly RawSong[],
+  maxSeeds = 6,
+): FavoriteTasteSeeds {
+  const safeMax = Math.max(1, Math.floor(maxSeeds))
+  const artistCounts = new Map<string, { display: string; count: number; sampleTitle: string }>()
+  const songIds: string[] = []
+
+  for (const song of likedSongs) {
+    if (!isPlayableRawSong(song)) continue
+    const id = asText(song['id']).trim()
+    if (id !== '') songIds.push(id)
+
+    const display = displayPrimaryArtistOf(song)
+    const normalized = display.toLowerCase()
+    if (normalized === '' || normalized.length < 2 || IGNORED_SEED_ARTISTS.has(normalized)) {
+      continue
+    }
+    const title = asText(song['title']).trim()
+    const existing = artistCounts.get(normalized)
+    if (existing == null) {
+      artistCounts.set(normalized, { display, count: 1, sampleTitle: title })
+    } else {
+      existing.count += 1
+      if (existing.sampleTitle === '' && title !== '') existing.sampleTitle = title
+    }
+  }
+
+  const ranked = [...artistCounts.values()].sort((a, b) => b.count - a.count)
+  const artists = ranked.slice(0, safeMax).map((item) => item.display)
+
+  const queries: string[] = []
+  const seenQuery = new Set<string>()
+  const pushQuery = (q: string) => {
+    const trimmed = q.trim()
+    const key = trimmed.toLowerCase()
+    if (trimmed === '' || seenQuery.has(key) || queries.length >= safeMax) return
+    seenQuery.add(key)
+    queries.push(trimmed)
+  }
+
+  // 先放高频歌手名（更容易搜到该风格/同圈层的精选歌单）
+  for (const item of ranked) {
+    pushQuery(item.display)
+  }
+  // 歌手数较少时，再补「代表曲名 歌手」种子提升发现多样性
+  for (const item of ranked) {
+    if (item.sampleTitle !== '') {
+      pushQuery(`${item.sampleTitle} ${item.display}`)
+    }
+  }
+  // 极端情况（所有红心都是「未知艺人」）退化用歌名作为种子
+  if (queries.length === 0) {
+    for (const song of likedSongs) {
+      if (!isPlayableRawSong(song)) continue
+      pushQuery(asText(song['title']))
+    }
+  }
+
+  const firstId = songIds[0] ?? ''
+  const lastId = songIds[songIds.length - 1] ?? ''
+  const signature = `${songIds.length}:${firstId}:${lastId}:${artists.slice(0, 4).join(',')}`
+  return { artists, queries, signature }
 }
 
 export function spreadByArtist<T extends RawSong>(
@@ -338,25 +432,11 @@ export function mixCasualBatch(input: MixCasualBatchInput): RawSong[] {
   let selected: RawSong[]
 
   if (input.channelId === 'taste') {
-    const desiredLiked =
-      limit <= 1 ? 0 : Math.min(3, Math.round(limit * 0.15), limit - 1)
-    const desiredPrimary = limit - desiredLiked
-
-    const chosenPrimary = takeUnique(primaryPool, desiredPrimary, usedKeys)
-    const chosenLiked = takeUnique(likedPool, desiredLiked, usedKeys)
-
-    const remainingSlots = limit - chosenPrimary.length - chosenLiked.length
-    if (remainingSlots > 0) {
-      chosenPrimary.push(...takeUnique(primaryPool, remainingSlots, usedKeys))
-    }
-    const stillMissing = limit - chosenPrimary.length - chosenLiked.length
-    if (stillMissing > 0) {
-      chosenLiked.push(...takeUnique(likedPool, stillMissing, usedKeys))
-    }
-
-    selected = interleaveWeighted(chosenPrimary, chosenLiked)
+    // 私人漫游：100% 严格只推送用户所选口味分类的单曲，不混入红心熟歌
+    selected = takeUnique(primaryPool, limit, usedKeys)
   } else if (input.channelId === 'favorites') {
-    const desiredLiked = Math.min(limit, Math.max(1, Math.round(limit * 0.8)))
+    // 红心熟歌：55% 红心收藏 + 45% 基于红心口味发现的延伸新歌
+    const desiredLiked = Math.min(limit, Math.max(1, Math.round(limit * 0.55)))
     const chosenLiked = takeUnique(likedPool, desiredLiked, usedKeys)
     const chosenPrimary = takeUnique(primaryPool, limit - chosenLiked.length, usedKeys)
 
@@ -390,14 +470,23 @@ export function pickInstantSeedSongs(input: {
     return []
   }
 
-  const defaultLimit = input.channelId === 'favorites' ? 12 : 10
+  // 红心熟歌：若用户还没有红心收藏，不拿首页缓存冒充红心秒播，直接走网络拉取并给空红心提示
+  if (input.channelId === 'favorites' && input.likedSongs.length < 3) {
+    return []
+  }
+
+  // 红心熟歌首包只用 6 首红心即时秒播，紧接着后台追加的 55/45 红心口味新歌很快就能听到
+  const defaultLimit = input.channelId === 'favorites' ? 6 : 10
   const limit = input.limit ?? defaultLimit
   const recent = (input.recentHistory ?? []).slice(0, 15)
 
+  const seedPrimary = input.channelId === 'favorites' ? [] : input.cachedRecommended
+  const seedLiked = input.channelId === 'taste' ? [] : input.likedSongs
+
   const withHistoryExclusion = mixCasualBatch({
     channelId: input.channelId,
-    primarySongs: input.cachedRecommended,
-    likedSongs: input.likedSongs,
+    primarySongs: seedPrimary,
+    likedSongs: seedLiked,
     excludeSongs: recent,
     excludeKeys: input.excludeKeys,
     limit,
@@ -410,8 +499,8 @@ export function pickInstantSeedSongs(input: {
 
   return mixCasualBatch({
     channelId: input.channelId,
-    primarySongs: input.cachedRecommended,
-    likedSongs: input.likedSongs,
+    primarySongs: seedPrimary,
+    likedSongs: seedLiked,
     excludeKeys: input.excludeKeys,
     limit,
     random: input.random,

@@ -11,6 +11,7 @@ import { registerWindowIpc } from './windowIpc'
 import { registerShortcutIpc, unregisterGlobalShortcuts } from './shortcuts'
 import { registerUpdateIpc } from './update'
 import { registerLyricsWindowIpc } from './lyricsWindow'
+import { registerPlaylistImportIpc } from './playlistImportIpc'
 
 // 主进程以 ESM 打包（package.json "type": "module"），无 __dirname，
 // 需从 import.meta.url 推导当前目录。
@@ -75,11 +76,18 @@ function createWindow() {
     mainWindow = null
   })
 
-  // 鼠标侧键（XButton1/2）→ 视图前进/后退，转发给渲染进程处理
+  // 鼠标侧键（XButton1/2）与触摸板手势 → 视图前进/后退，转发给渲染进程处理
   mainWindow.on('app-command', (_event, command) => {
     if (command === 'browser-backward') {
       mainWindow?.webContents.send('imusic:navHistory', 'back')
     } else if (command === 'browser-forward') {
+      mainWindow?.webContents.send('imusic:navHistory', 'forward')
+    }
+  })
+  mainWindow.on('swipe', (_event, direction) => {
+    if (direction === 'left') {
+      mainWindow?.webContents.send('imusic:navHistory', 'back')
+    } else if (direction === 'right') {
       mainWindow?.webContents.send('imusic:navHistory', 'forward')
     }
   })
@@ -90,6 +98,7 @@ registerAudioCacheHandlers()
 registerShortcutIpc()
 registerUpdateIpc(() => mainWindow)
 registerLyricsWindowIpc({ currentDir, getMainWindow: () => mainWindow })
+registerPlaylistImportIpc(() => mainWindow)
 
 function bootstrap() {
   app.whenReady().then(() => {

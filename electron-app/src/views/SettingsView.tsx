@@ -38,7 +38,9 @@ import { formatBytes } from '../state/format'
 import { argbToCss } from '../state/color'
 import {
   checkForUpdate,
+  clampProgressRatio,
   installAndQuit,
+  reopenUpdateDialog,
   useAppVersion,
   useUpdateState,
 } from '../state/update'
@@ -1184,10 +1186,22 @@ function AboutSection() {
           hint: `发现新版本 v${state.manifest.version}，点击立即更新`,
         }
       case 'downloading': {
-        const percent =
-          state.total != null && state.total > 0
-            ? `${Math.round((state.received / state.total) * 100)}%`
-            : '…'
+        if (state.phase === 'preparing') {
+          return {
+            label: '准备下载…',
+            disabled: true,
+            hint: `正在准备下载 v${state.manifest.version}…`,
+          }
+        }
+        if (state.phase === 'verifying') {
+          return {
+            label: '校验中…',
+            disabled: true,
+            hint: `正在校验 v${state.manifest.version} 安装包完整性…`,
+          }
+        }
+        const ratio = clampProgressRatio(state.received, state.total)
+        const percent = ratio != null ? `${Math.round(ratio * 100)}%` : '…'
         return {
           label: `下载中 ${percent}`,
           disabled: true,
@@ -1239,6 +1253,10 @@ function AboutSection() {
           onClick={() => {
             if (state.kind === 'downloaded') {
               void installAndQuit()
+              return
+            }
+            if (state.kind === 'available' && state.dismissed === true) {
+              reopenUpdateDialog()
               return
             }
             void checkForUpdate(true)

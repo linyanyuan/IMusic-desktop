@@ -10,6 +10,8 @@ import { AuthService } from './auth'
 import { LibraryService } from './library'
 import { tastePreferences } from './tastePreferences'
 import { TasteSyncService } from './tasteSync'
+import { followedArtists } from './followedArtists'
+import { FollowedArtistsSyncService } from './followedArtistsSync'
 
 export interface Services {
   settings: AppSettings
@@ -17,6 +19,7 @@ export interface Services {
   music: MusicService
   library: LibraryService
   tasteSync: TasteSyncService
+  followedArtistsSync: FollowedArtistsSyncService
 }
 
 let cached: Services | null = null
@@ -47,6 +50,7 @@ export function getServices(): Services {
   // 口味同步：与移动端 adapters/runtime.ts 一致，用**已有全局 tastePreferences 单例**
   // 装配一次（不做成 React 生命周期对象），base url 默认复用 auth 的 AUTH_BASE_URL。
   const tasteSync = new TasteSyncService({ auth, preferences: tastePreferences })
+  const followedArtistsSync = new FollowedArtistsSyncService({ auth, store: followedArtists })
 
   // ChKSz Key 池：设置页可配置多条 key，轮询分摊配额，失效（401/403/429）自动切换。
   // 池对象在设置变更时就地更新（AppSettings.subscribe）—— client 持有的是同一引用，
@@ -61,6 +65,6 @@ export function getServices(): Services {
     chkszApiKeyProvider: () => BUILD_TIME_CHKSZ_API_KEY,
     chkszKeyPool,
   })
-  cached = { settings, auth, music, library, tasteSync }
+  cached = { settings, auth, music, library, tasteSync, followedArtistsSync }
   return cached
 }

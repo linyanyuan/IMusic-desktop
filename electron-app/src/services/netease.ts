@@ -211,6 +211,19 @@ export interface CategoryPlaylistOptions {
   fresh?: boolean
 }
 
+export interface HighQualityPlaylistOptions {
+  cat?: string
+  limit?: number
+  before?: number
+  fresh?: boolean
+}
+
+export interface HighQualityPlaylistsPage {
+  playlists: RawSong[]
+  lasttime: number
+  more: boolean
+}
+
 /** 单次请求的可选项 —— 主要给歌词调用收紧超时与透传取消信号 */
 export interface NeteaseRequestOptions {
   /** 本次请求的整体超时（ms）；不传则用客户端构造时的 `timeoutMs` */
@@ -318,6 +331,16 @@ export class NeteasePublicClient {
     const cover = normalizeNeteaseCover(httpToHttps(asString(raw['coverImgUrl'])))
     const songCount = Number(raw['trackCount'])
     const playCount = Number(raw['playCount'])
+    const copywriter = asString(raw['copywriter']).trim()
+    const updateFrequency = asString(raw['updateFrequency']).trim()
+    const rawTracks = Array.isArray(raw['tracks']) ? raw['tracks'] : []
+    const previewTracks = rawTracks
+      .filter(isRecord)
+      .map((track) => ({
+        title: asString(track['first']).trim(),
+        artist: asString(track['second']).trim(),
+      }))
+      .filter((track) => track.title !== '')
 
     return {
       id: NeteasePublicClient.buildPlaylistId(rawId),
@@ -330,6 +353,9 @@ export class NeteasePublicClient {
       ...(cover !== '' ? { coverUrl: cover } : {}),
       songCount: Number.isFinite(songCount) && songCount > 0 ? songCount : 0,
       ...(Number.isFinite(playCount) && playCount > 0 ? { playCount } : {}),
+      ...(copywriter !== '' ? { copywriter } : {}),
+      ...(updateFrequency !== '' ? { updateFrequency } : {}),
+      ...(previewTracks.length > 0 ? { previewTracks } : {}),
     }
   }
 
@@ -359,6 +385,88 @@ export class NeteasePublicClient {
 
     // 空结果不缓存：上游偶发限流会回 200 + 空列表，把空数组写进 30 分钟缓存会让
     // 首页热门歌单 / 分类页在这段时间里一直显示空态（my-music-new 移动端同口径）。
+    if (mapped.length > 0) this.writeCache(cacheKey, mapped)
+    return mapped
+  }
+
+  /** 官方精品歌单列表（支持按分类与游标 before 翻页） */
+  async getHighQualityPlaylists(
+    opts: HighQualityPlaylistOptions = {},
+  ): Promise<HighQualityPlaylistsPage> {
+    const cat = (opts.cat ?? '全部').trim() || '全部'
+    const limit = normalizePositiveInt(opts.limit, 12)
+    const before =
+      opts.before != null && Number.isFinite(opts.before) && opts.before > 0
+        ? Math.floor(opts.before)
+        : 0
+    const cacheKey = `hq:${cat}:${limit}:${before}`
+
+    const cached = opts.fresh === true ? null : this.readCache<HighQualityPlaylistsPage>(cacheKey)
+    if (cached != null) return cached
+
+    const url = `${API_BASE}/api/playlist/highquality/list?cat=${encodeURIComponent(
+      cat,
+    )}&limit=${limit}${before > 0 ? `&lasttime=${before}` : ''}`
+    const json = await this.fetchJson(url)
+    const rawRows = Array.isArray(json['playlists']) ? json['playlists'].filter(isRecord) : []
+    const playlists = rawRows
+      .map((row) => NeteasePublicClient.mapPlaylistRow(row))
+      .filter((row): row is RawSong => row != null)
+
+    const rawLasttime = Number(json['lasttime'])
+    const lastRow = rawRows.length > 0 ? rawRows[rawRows.length - 1] : null
+    const fallbackUpdateTime = lastRow != null ? Number(lastRow['updateTime']) : 0
+    let lasttime = 0
+    if (Number.isFinite(rawLasttime) && rawLasttime > 0) {
+      lasttime = rawLasttime
+    } else if (Number.isFinite(fallbackUpdateTime) && fallbackUpdateTime > 0) {
+      lasttime = fallbackUpdateTime
+    }
+    const more = json['more'] === true
+
+    const page: HighQualityPlaylistsPage = { playlists, lasttime, more }
+    if (playlists.length > 0) this.writeCache(cacheKey, page)
+    return page
+  }
+
+  /** 网易云新歌速递（公开接口，免鉴权）：`/api/v1/discovery/new/songs` */
+  async getNewSongs(
+    areaId = 0,
+    limit = 30,
+    opts?: { fresh?: boolean },
+  ): Promise<RawSong[]> {
+    const safeAreaId = Number.isFinite(areaId) ? Math.floor(areaId) : 0
+    const safeLimit = normalizePositiveInt(limit, 30)
+    const cacheKey = `newsongs:${safeAreaId}:${safeLimit}`
+
+    const cached = opts?.fresh === true ? null : this.readCache<RawSong[]>(cacheKey)
+    if (cached != null) return cached
+
+    const url = `${API_BASE}/api/v1/discovery/new/songs?areaId=${safeAreaId}&limit=${safeLimit}`
+    const json = await this.fetchJson(url)
+    const rows = Array.isArray(json['data']) ? json['data'].filter(isRecord) : []
+    const mapped = rows
+      .map((row) => NeteasePublicClient.mapSong(row))
+      .filter((row): row is RawSong => row != null)
+      .slice(0, safeLimit)
+
+    if (mapped.length > 0) this.writeCache(cacheKey, mapped)
+    return mapped
+  }
+
+  /** 网易云全部官方榜单摘要（含 updateFrequency 与 tracks 前三首预览）：`/api/toplist/detail` */
+  async getTopLists(opts?: { fresh?: boolean }): Promise<RawSong[]> {
+    const cacheKey = 'toplist-detail'
+    const cached = opts?.fresh === true ? null : this.readCache<RawSong[]>(cacheKey)
+    if (cached != null) return cached
+
+    const url = `${API_BASE}/api/toplist/detail`
+    const json = await this.fetchJson(url)
+    const rows = Array.isArray(json['list']) ? json['list'].filter(isRecord) : []
+    const mapped = rows
+      .map((row) => NeteasePublicClient.mapPlaylistRow(row))
+      .filter((row): row is RawSong => row != null)
+
     if (mapped.length > 0) this.writeCache(cacheKey, mapped)
     return mapped
   }
@@ -516,6 +624,72 @@ export class NeteasePublicClient {
     return detail
   }
 
+  /** 批量抽样一组歌单的前 maxTracks 首，过滤空/失败项（getCategorySongs 与 getQueryRelatedSongs 共用） */
+  private async samplePlaylistsToLists(
+    playlists: readonly RawSong[],
+    maxTracks: number,
+  ): Promise<RawSong[][]> {
+    if (playlists.length === 0) return []
+    const details = await Promise.all(
+      playlists.map((playlist) =>
+        this.getPlaylistSample(asString(playlist['id']), maxTracks).catch(() => null),
+      ),
+    )
+    const lists: RawSong[][] = []
+    for (const detail of details) {
+      if (detail != null && Array.isArray(detail['songs']) && detail['songs'].length > 0) {
+        lists.push(detail['songs'] as RawSong[])
+      }
+    }
+    return lists
+  }
+
+  /**
+   * 基于查询词（红心歌手或代表曲目）扩展同口味单曲（公开接口，免鉴权）：
+   * 优先搜关联歌单抽样（天然带出同一听歌圈层的相似风格/相似歌手新歌），
+   * 再辅以 cloudsearch/pc 单曲补充，交错去重后返回。
+   */
+  async getQueryRelatedSongs(
+    query: string,
+    page = 1,
+    opts?: {
+      playlistsPerPage?: number
+      maxTracksPerPlaylist?: number
+      directSongLimit?: number
+    },
+  ): Promise<RawSong[]> {
+    const keyword = query.trim()
+    if (keyword === '') return []
+    const safePage = Math.max(1, Math.floor(page))
+    const perPage = normalizePositiveInt(opts?.playlistsPerPage, 2, 4)
+    const maxTracks = normalizePositiveInt(opts?.maxTracksPerPlaylist, 15, MAX_PLAYLIST_SONGS)
+    const directLimit = normalizePositiveInt(opts?.directSongLimit, 10, 20)
+
+    const [playlistsOutcome, directOutcome] = await Promise.allSettled([
+      this.searchPlaylists(keyword, safePage, perPage),
+      this.searchCloudSongs(keyword, safePage, directLimit),
+    ])
+
+    const lists: RawSong[][] = []
+    if (playlistsOutcome.status === 'fulfilled') {
+      lists.push(...(await this.samplePlaylistsToLists(playlistsOutcome.value, maxTracks)))
+    } else {
+      console.log(
+        `[Netease] 同口味扩展歌单搜索失败 (${keyword}): ${String(playlistsOutcome.reason)}`,
+      )
+    }
+    if (directOutcome.status === 'fulfilled') {
+      if (directOutcome.value.length > 0) lists.push(directOutcome.value)
+    } else {
+      console.log(
+        `[Netease] 同口味扩展单曲搜索失败 (${keyword}): ${String(directOutcome.reason)}`,
+      )
+    }
+
+    if (lists.length === 0) return []
+    return lightShuffle(interleaveSongs(lists, CATEGORY_SONGS_TARGET))
+  }
+
   /**
    * 分类「热门单曲」：取该分类第 page 批热门歌单（默认每批 3 个）→ 轻量抽样详情 →
    * 轮询交错合并、按 id 与「标题+歌手」去重，返回最多 30 首。
@@ -547,16 +721,7 @@ export class NeteasePublicClient {
     })
     if (playlists.length === 0) return []
 
-    const details = await Promise.all(
-      playlists.map((playlist) =>
-        this.getPlaylistSample(asString(playlist['id']), maxTracks).catch(() => null),
-      ),
-    )
-    const lists = details
-      .filter((detail): detail is RawSong => detail != null)
-      .map((detail) => (Array.isArray(detail['songs']) ? (detail['songs'] as RawSong[]) : []))
-      .filter((songs) => songs.length > 0)
-
+    const lists = await this.samplePlaylistsToLists(playlists, maxTracks)
     return lightShuffle(interleaveSongs(lists, CATEGORY_SONGS_TARGET))
   }
 

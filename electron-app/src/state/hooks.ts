@@ -10,6 +10,9 @@ import type { AppSettings } from '../services/appSettings'
 import type { TastePreferencesStore } from '../services/tastePreferences'
 import { tastePreferences } from '../services/tastePreferences'
 import type { TasteSyncService } from '../services/tasteSync'
+import type { FollowedArtistsStore } from '../services/followedArtists'
+import { followedArtists } from '../services/followedArtists'
+import type { FollowedArtistsSyncService } from '../services/followedArtistsSync'
 import { getServices } from '../services/runtime'
 
 function useSubscription<T>(target: T & { subscribe?: (fn: () => void) => () => void }): T {
@@ -47,4 +50,14 @@ export function useTastePreferences(): TastePreferencesStore {
  */
 export function useTasteSync(): TasteSyncService {
   return useSubscription(getServices().tasteSync)
+}
+
+/** 关注的歌手（localStorage + 按账号云端同步）：store 变更时自动重渲染 */
+export function useFollowedArtists(): FollowedArtistsStore {
+  return useSubscription(followedArtists)
+}
+
+/** 关注歌手同步状态（按账号）：服务变更时自动重渲染，用 getSnapshot() 取当前值 */
+export function useFollowedArtistsSync(): FollowedArtistsSyncService {
+  return useSubscription(getServices().followedArtistsSync)
 }

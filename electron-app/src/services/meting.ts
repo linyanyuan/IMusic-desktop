@@ -85,6 +85,13 @@ export function metingTencentMid(id: string): string {
   return text.startsWith(prefix) ? text.substring(prefix.length).trim() : ''
 }
 
+/** `meting:kugou:<id>` → 酷狗 rawId；其它 vendor / 空 id 返回 ''。 */
+export function metingKugouId(id: string): string {
+  const prefix = 'meting:kugou:'
+  const text = (id ?? '').trim()
+  return text.startsWith(prefix) ? text.substring(prefix.length).trim() : ''
+}
+
 export interface MetingMusicProviderOptions {
   baseUrl?: string
   /** Dart 里是 ref.read(authTokenProvider)；非空时加 Authorization: Bearer */

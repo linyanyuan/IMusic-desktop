@@ -15,7 +15,8 @@ import { useAuth, useLibrary, useSettings } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
 import { toSong } from '../state/songUtils'
 
-const PROGRESS_INTERVAL_MS = 500
+const PROGRESS_INTERVAL_MS = 150
+const FONT_SIZE_STEP = 2
 
 /** 轻量内容指纹：歌词改了但长度不变时也能触发立即推送 */
 function hashText(text: string): number {
@@ -39,7 +40,10 @@ export function DesktopLyricsBridge() {
   libraryRef.current = library
   const authRef = useRef(auth)
   authRef.current = auth
-  // 歌词窗口刚打开时强制推一次当前状态，否则要等到下一次播放态变化才显示
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
+  // 仅在桌面歌词窗口打开时推状态，关闭期间零 IPC；打开瞬间强制推一次
+  const [lyricsOpen, setLyricsOpen] = useState(false)
   const [pushTick, setPushTick] = useState(0)
 
   const song = player.currentSong
@@ -51,10 +55,10 @@ export function DesktopLyricsBridge() {
   // 与 PlayerBar 一致：用身份比较，否则 B 站分P歌收藏后心形不高亮
   const isFavorite = songModel != null && library.isLiked(songModel)
 
-  // 状态推送
+  // 状态推送（仅歌词窗开启时发送；进度 150ms 高精度同步）
   useEffect(() => {
     const api = window.imusicAPI
-    if (api?.lyricsSendState == null) return
+    if (!lyricsOpen || api?.lyricsSendState == null) return
 
     // 换歌 / 歌词 / 播放态 / 收藏 / 设置变化要绕过节流立即发
     const core = `${pushTick}|${songId}|${hashText(player.lyrics)}|${player.isPlaying}|${isFavorite}|${snapshot.lyricsFontSize}|${snapshot.lyricsColorValue}`
@@ -77,6 +81,7 @@ export function DesktopLyricsBridge() {
       canFavorite: song != null,
     })
   }, [
+    lyricsOpen,
     pushTick,
     songId,
     song,
@@ -89,16 +94,30 @@ export function DesktopLyricsBridge() {
     snapshot.lyricsColorValue,
   ])
 
-  // 歌词窗口打开时立即推一次当前播放状态（否则新窗口停在默认态「暂无歌词」）
+  // 同步歌词窗口开关状态：启动时查询一次 + 订阅开关事件，打开时立即推送当前态
   useEffect(() => {
     const api = window.imusicAPI
-    if (api?.onLyricsToggled == null) return
-    return api.onLyricsToggled((open) => {
+    if (api == null) return
+    let alive = true
+    void api
+      .lyricsIsOpen?.()
+      .then((open) => {
+        if (!alive) return
+        setLyricsOpen(open)
+        if (open) setPushTick((n) => n + 1)
+      })
+      .catch(() => {})
+    const off = api.onLyricsToggled?.((open) => {
+      setLyricsOpen(open)
       if (open) setPushTick((n) => n + 1)
     })
+    return () => {
+      alive = false
+      off?.()
+    }
   }, [])
 
-  // 歌词窗口回发的控制命令（对照 Flutter 的 previous / playPause / next / toggleFavorite）
+  // 歌词窗口回发的控制命令（播控 / 收藏 / 快捷字号调整）
   useEffect(() => {
     const api = window.imusicAPI
     if (api?.onLyricsCommand == null) return
@@ -111,6 +130,12 @@ export function DesktopLyricsBridge() {
         if (current != null) {
           toggleLikeGuarded(authRef.current, libraryRef.current, toSong(current))
         }
+      } else if (command === 'fontSizeDec') {
+        const cur = settingsRef.current.lyricsFontSize
+        settingsRef.current.setLyricsFontSize(cur - FONT_SIZE_STEP)
+      } else if (command === 'fontSizeInc') {
+        const cur = settingsRef.current.lyricsFontSize
+        settingsRef.current.setLyricsFontSize(cur + FONT_SIZE_STEP)
       }
     })
   }, [])

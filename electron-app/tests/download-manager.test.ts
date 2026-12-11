@@ -452,3 +452,99 @@ test('取消排队中/下载中任务、防晚到错误覆盖、批量取消与�
 
   __resetDownloadManagerForTests()
 })
+
+test('取消后重试：resolving 阶段忽略旧进度，且新 attempt 首帧 0 字节可解除旧晚到进度锁死', async () => {
+  __resetDownloadManagerForTests()
+
+  const progressHolder: { cb: ((p: CacheDownloadProgress) => void) | null } = { cb: null }
+  const resolveGates: Array<Deferred<PlaybackUrl>> = []
+  const downloadGates: Array<Deferred<{ url: string; bytes: number }>> = []
+  let now = 1_700_000_000_000
+
+  const fakeApi = {
+    cacheList: async () => [],
+    cacheDownload: () => {
+      const gate = createDeferred<{ url: string; bytes: number }>()
+      downloadGates.push(gate)
+      return gate.promise
+    },
+    cacheCancelDownload: async () => true,
+    onCacheProgress: (cb: (p: CacheDownloadProgress) => void) => {
+      progressHolder.cb = cb
+      return () => {
+        progressHolder.cb = null
+      }
+    },
+  } as unknown as Window['imusicAPI']
+
+  __setDownloadManagerDepsForTests({
+    getApi: () => fakeApi,
+    getDefaultQuality: () => 'high',
+    resolveDownloadUrl: () => {
+      const gate = createDeferred<PlaybackUrl>()
+      resolveGates.push(gate)
+      return gate.promise
+    },
+    notify: () => undefined,
+    now: () => now,
+  })
+
+  enqueueDownloadSong(makeSong('r1'))
+  assert.equal(resolveGates.length, 1)
+  resolveGates[0].resolve(playbackUrl('https://cdn.example.com/r1-v1.mp3'))
+  await flushMicrotasks()
+
+  const emit = progressHolder.cb!
+  now += 200
+  emit({ id: 'r1', received: 1_500_000, total: 2_000_000, stage: 'downloading' })
+  assert.equal(getDownloadManagerState().tasks[0]?.percent, 75)
+
+  // 取消并立刻重试：新任务进入 resolving
+  cancelDownloadTask('r1')
+  retryDownloadTask('r1')
+  assert.equal(resolveGates.length, 2)
+  assert.equal(getDownloadManagerState().tasks[0]?.stage, 'resolving')
+  assert.equal(getDownloadManagerState().tasks[0]?.percent, 0)
+
+  // resolving 阶段收到旧任务的晚到进度（甚至 verifying 100%）必须直接丢弃
+  now += 200
+  emit({ id: 'r1', received: 2_000_000, total: 2_000_000, stage: 'verifying' })
+  assert.equal(getDownloadManagerState().tasks[0]?.stage, 'resolving')
+  assert.equal(getDownloadManagerState().tasks[0]?.received, 0)
+  assert.equal(getDownloadManagerState().tasks[0]?.percent, 0)
+
+  // 新任务解析完成进入 downloading
+  resolveGates[1].resolve(playbackUrl('https://cdn.example.com/r1-v2.mp3'))
+  await flushMicrotasks()
+  assert.equal(getDownloadManagerState().tasks[0]?.stage, 'downloading')
+
+  // 极端竞态：刚进 downloading 就被旧任务最后一帧高进度污染
+  now += 200
+  emit({ id: 'r1', received: 1_800_000, total: 2_000_000, stage: 'downloading' })
+  assert.equal(getDownloadManagerState().tasks[0]?.percent, 90)
+
+  // 主进程新 attempt 首帧（received=0, stage='downloading'）到达：回零解锁并采用新 total
+  now += 200
+  emit({ id: 'r1', received: 0, total: 4_000_000, stage: 'downloading' })
+  let task = getDownloadManagerState().tasks[0]
+  assert.equal(task?.stage, 'downloading')
+  assert.equal(task?.received, 0)
+  assert.equal(task?.total, 4_000_000)
+  assert.equal(task?.percent, 0)
+  assert.equal(task?.speedBps, 0)
+
+  // 新 attempt 后续正常推进，且同一 attempt 内乱序低字节仍不回跳
+  now += 200
+  emit({ id: 'r1', received: 400_000, total: 4_000_000, stage: 'downloading' })
+  task = getDownloadManagerState().tasks[0]
+  assert.equal(task?.percent, 10)
+  assert.ok((task?.speedBps ?? 0) > 0)
+
+  now += 200
+  emit({ id: 'r1', received: 200_000, total: 4_000_000, stage: 'downloading' })
+  assert.equal(getDownloadManagerState().tasks[0]?.percent, 10)
+
+  downloadGates[1].resolve({ url: 'imusic-audio://local/r1', bytes: 4_000_000 })
+  await flushMicrotasks()
+  __resetDownloadManagerForTests()
+})

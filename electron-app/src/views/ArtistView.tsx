@@ -6,13 +6,16 @@
  */
 
 import { useEffect, useMemo, useState } from 'react'
-import { Loader2, Mic2, Play, RotateCw, Shuffle } from 'lucide-react'
+import { Check, Loader2, Mic2, Play, Plus, RotateCw, Shuffle } from 'lucide-react'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { Cover } from '../components/Cover'
 import { SongTable } from '../components/SongTable'
 import { usePlayer } from '../contexts/PlayerContext'
+import { MAX_FOLLOWED_ARTISTS, normalizeFollowedArtistName } from '../services/followedArtists'
 import type { Song } from '../services/models'
 import { getServices } from '../services/runtime'
+import { useFollowedArtists } from '../state/hooks'
+import { showNotice } from '../state/notice'
 import { useRoute } from '../state/route'
 import {
   dedupeSongsById,
@@ -37,6 +40,7 @@ function nonEmptyText(value: unknown): string | null {
 export function ArtistView() {
   const route = useRoute()
   const player = usePlayer()
+  const followedArtists = useFollowedArtists()
 
   const artistId = (route.artistId ?? '').trim()
 
@@ -92,6 +96,13 @@ export function ArtistView() {
   }, [artistId, reloadToken])
 
   const songs = artist?.songs ?? []
+  const canFollow =
+    artist != null &&
+    artist.id !== '' &&
+    normalizeFollowedArtistName(artist.name) !== ''
+  const followed = canFollow
+    ? followedArtists.isFollowed({ id: artist.id, name: artist.name })
+    : false
   const totalSeconds = useMemo(
     () => songs.reduce((sum, song) => sum + durationSeconds(song), 0),
     [songs],
@@ -191,6 +202,48 @@ export function ArtistView() {
             >
               <Shuffle size={15} strokeWidth={2} />
               随机播放
+            </button>
+            <button
+              type="button"
+              data-testid="artist-follow-btn"
+              disabled={!canFollow}
+              onClick={() => {
+                if (!canFollow) return
+                const res = followedArtists.toggle({
+                  id: artist.id,
+                  name: artist.name,
+                  avatarUrl: artist.coverUrl ?? '',
+                })
+                if (res.action === 'followed' || (res.action === undefined && res.followed)) {
+                  showNotice(`已关注 ${artist.name}`)
+                } else if (res.action === 'unfollowed') {
+                  showNotice(`已取消关注 ${artist.name}`)
+                } else if (res.action === 'limit_reached') {
+                  showNotice(`最多关注 ${MAX_FOLLOWED_ARTISTS} 位歌手`)
+                } else {
+                  showNotice('暂时无法关注该歌手')
+                }
+              }}
+              className={
+                followed
+                  ? 'group/follow flex items-center gap-1.5 rounded-full bg-accent/10 px-5 py-2 text-[13.5px] font-medium text-accent transition-colors hover:bg-accent/15 disabled:opacity-40'
+                  : 'flex items-center gap-1.5 rounded-full border border-subtle bg-card/75 px-5 py-2 text-[13.5px] font-medium text-primary transition-colors hover:border-accent/40 hover:text-accent disabled:opacity-40'
+              }
+            >
+              {followed ? (
+                <>
+                  <span className="inline-flex items-center gap-1.5 group-hover/follow:hidden">
+                    <Check size={15} strokeWidth={2} />
+                    已关注
+                  </span>
+                  <span className="hidden group-hover/follow:inline">取消关注</span>
+                </>
+              ) : (
+                <>
+                  <Plus size={15} strokeWidth={2} />
+                  关注
+                </>
+              )}
             </button>
           </div>
         </div>

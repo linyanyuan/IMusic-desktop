@@ -54,6 +54,10 @@ export function applySourceRequestHeaders(
   } else if (/(?:^|\.)qq\.com$|(?:^|\.)gtimg\.cn$/.test(host)) {
     delete headers.referer
     headers.Referer = 'https://y.qq.com/'
+    if (host === 'u.y.qq.com') {
+      delete headers.origin
+      headers.Origin = 'https://y.qq.com'
+    }
   } else if (/(?:^|\.)kugou\.com$/.test(host)) {
     // 酷狗直链与封面无需自定义 Referer；清理本地开发态可能带上的 Referer 避免触发防盗链
     delete headers.Referer

@@ -69,7 +69,7 @@ declare global {
       updateCancel: () => Promise<{ ok: boolean }>
       /** 下载进度；返回退订函数 */
       onUpdateProgress: (
-        callback: (progress: { received: number; total: number | null }) => void,
+        callback: (progress: UpdateProgress) => void,
       ) => () => void
 
       // ---- 独立桌面歌词窗口（主进程实现，见 electron/lyricsWindow.ts） ----
@@ -90,6 +90,30 @@ declare global {
       // ---- 视图前进/后退（鼠标侧键由主进程 app-command 转发） ----
       /** 主窗口：订阅前进/后退请求；返回退订函数 */
       onNavHistory: (callback: (direction: 'back' | 'forward') => void) => () => void
+
+      // ---- 外部歌单一键导入（主进程 net.fetch，见 electron/playlistImportIpc.ts） ----
+      playlistImportResolve?: (req: {
+        requestId: string
+        rawInput: string
+        preferredPlatform?: 'netease' | 'qq' | 'kugou'
+        maxSongs?: number
+      }) => Promise<
+        | { ok: true; preview: import('../services/playlistImport').ImportedPlaylistPreview }
+        | {
+            ok: false
+            code: import('../services/playlistImport').PlaylistImportErrorCode
+            message: string
+            aborted?: boolean
+          }
+      >
+      playlistImportCancel?: (requestId?: string) => Promise<{ ok: boolean }>
+      onPlaylistImportProgress?: (
+        callback: (
+          progress: import('../services/playlistImport').PlaylistImportProgress & {
+            requestId: string
+          },
+        ) => void,
+      ) => () => void
     }
   }
 
@@ -108,6 +132,8 @@ declare global {
     quality?: 'lossless' | 'high' | 'standard'
     /** 封面 URL（离线列表展示用），旧索引缺省 */
     coverUrl?: string
+    /** 实际落盘文件名（如「天龙八部之宿敌 - 许嵩.flac」），旧索引缺省 */
+    fileName?: string
   }
 
   /** 主进程广播的单曲缓存/下载实时进度 */
@@ -116,6 +142,17 @@ declare global {
     received: number
     total: number | null
     stage: 'downloading' | 'verifying'
+  }
+
+  type UpdateProgressPhase = 'preparing' | 'downloading' | 'verifying'
+  type UpdateDownloadMode = 'diff' | 'full'
+
+  interface UpdateProgress {
+    received: number
+    total: number | null
+    phase?: UpdateProgressPhase
+    mode?: UpdateDownloadMode
+    speedBytesPerSec?: number | null
   }
 
   interface UpdateManifest {
@@ -146,6 +183,12 @@ declare global {
     canFavorite: boolean
   }
 
-  /** 歌词窗口 → 主窗口的控制命令（对照 Flutter lyrics_window_channel） */
-  type DesktopLyricsCommand = 'togglePlay' | 'prev' | 'next' | 'toggleFavorite'
+  /** 歌词窗口 → 主窗口的控制命令（对照 Flutter lyrics_window_channel，扩展快捷字号调整） */
+  type DesktopLyricsCommand =
+    | 'togglePlay'
+    | 'prev'
+    | 'next'
+    | 'toggleFavorite'
+    | 'fontSizeDec'
+    | 'fontSizeInc'
 }

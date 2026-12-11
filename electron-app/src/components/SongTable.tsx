@@ -51,6 +51,8 @@ export interface SongTableProps {
   hideBatchLike?: boolean
   /** 嵌入在色差卡片容器内时使用透明非吸顶表头，与卡片背景自然融合 */
   embedded?: boolean
+  /** 排行榜模式：前三名序号使用主强调色加粗高亮 */
+  highlightTopRank?: boolean
 }
 
 interface ContextMenuState {
@@ -74,6 +76,12 @@ const CONTEXT_MENU_WIDTH = 220
 const GRID_WITH_ALBUM = 'grid-cols-[40px_32px_minmax(0,2.4fr)_minmax(0,1.4fr)_minmax(0,1.6fr)_64px_28px]'
 const GRID_NO_ALBUM = 'grid-cols-[40px_32px_minmax(0,3fr)_minmax(0,1.6fr)_64px_28px]'
 
+function rankNumberClass(isCurrent: boolean, highlightTopRank: boolean, index: number): string {
+  if (isCurrent) return 'font-semibold text-accent'
+  if (highlightTopRank && index < 3) return 'font-bold text-accent'
+  return 'text-secondary'
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
@@ -96,6 +104,7 @@ export function SongTable({
   selectionScopeKey,
   hideBatchLike = false,
   embedded = false,
+  highlightTopRank = false,
 }: SongTableProps) {
   const player = usePlayer()
   const library = useLibrary()
@@ -407,7 +416,7 @@ export function SongTable({
               ) : (
                 <>
                   <span
-                    className={`text-[13px] tabular-nums ${isCurrent ? 'text-accent' : 'text-secondary'} group-hover:hidden`}
+                    className={`text-[13px] tabular-nums ${rankNumberClass(isCurrent, highlightTopRank, index)} group-hover:hidden`}
                   >
                     {index + 1}
                   </span>
