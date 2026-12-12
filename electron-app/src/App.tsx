@@ -25,6 +25,7 @@ import { PlaylistsView } from './views/PlaylistsView'
 import { FocusView } from './views/FocusView'
 import { ProfileView } from './views/ProfileView'
 import { useAuth, useLibrary, useSettings } from './state/hooks'
+import { getServices } from './services/runtime'
 import { songCover, toSong } from './state/songUtils'
 import { useShortcuts } from './state/shortcuts'
 import { UpdateDialog } from './components/UpdateDialog'
@@ -133,7 +134,10 @@ function Bootstrap() {
   useEffect(() => {
     // 更新检查与账号恢复并行，避免慢后端阻塞新版本弹窗
     void (async () => {
-      await loadAppVersion()
+      const version = await loadAppVersion()
+      if (version != null && version.trim() !== '') {
+        getServices().listeningTelemetry.setAppVersion(version)
+      }
       await checkForUpdate(false)
     })()
 
@@ -175,8 +179,22 @@ function Bootstrap() {
       void checkForUpdate(false)
     }, BACKGROUND_UPDATE_CHECK_INTERVAL_MS)
 
+    const tracker = getServices().listeningTelemetry
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') tracker.onAppBackground()
+      else if (document.visibilityState === 'visible') tracker.onAppForeground()
+    }
+    const onOnline = () => tracker.onAppForeground()
+    const onBeforeUnload = () => tracker.onAppBackground({ keepalive: true })
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('beforeunload', onBeforeUnload)
+
     return () => {
       window.clearInterval(updateTimer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('beforeunload', onBeforeUnload)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])

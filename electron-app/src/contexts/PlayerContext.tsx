@@ -692,7 +692,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   /** 核心：为某首歌建立播放源。resumeAt>0 表示从该进度续播 */
   const startSource = useCallback(
-    async (song: RawSong, resumeAt: number, options?: { skipPrefetch?: boolean }) => {
+    async (
+      song: RawSong,
+      resumeAt: number,
+      options?: { skipPrefetch?: boolean; isRecover?: boolean },
+    ) => {
       const ctl = new AbortController()
       sourceCtlRef.current?.abort()
       sourceCtlRef.current = ctl
@@ -766,8 +770,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         await withTimeout(audio.play(), PLAY_TIMEOUT_MS, 'startPlayback')
         if (ctl.signal.aborted) return
 
-        setDuration(Number.isFinite(audio.duration) ? audio.duration : 0)
+        const resolvedDuration = Number.isFinite(audio.duration) ? audio.duration : 0
+        setDuration(resolvedDuration)
         setIsPlaying(true)
+        const tracker = getServices().listeningTelemetry
+        if (options?.isRecover === true) {
+          tracker.onTrackResume(songModel, resolvedDuration)
+        } else {
+          tracker.onTrackStart(songModel, resolvedDuration)
+        }
+        tracker.onPlaybackStateChange(true, {
+          durationSec: resolvedDuration > 0 ? resolvedDuration : undefined,
+          buffering: false,
+        })
       } catch (e) {
         if (ctl.signal.aborted) return
         const message = e instanceof Error ? e.message : String(e)
@@ -792,12 +807,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setError(`播放失败（已重试 ${MAX_RECOVER_PER_SONG} 次）：${reason}`)
         setIsPlaying(false)
         setIsLoading(false)
+        getServices().listeningTelemetry.onPlaybackStateChange(false, { buffering: false })
         return
       }
       recoverCountRef.current += 1
+      getServices().listeningTelemetry.onPlaybackStateChange(false, { buffering: true })
       const resumeAt = getAudio().currentTime || 0
       console.warn(`[Player] recover #${recoverCountRef.current} (${reason}) @${resumeAt}s`)
-      void startSource(song, resumeAt, { skipPrefetch: true })
+      void startSource(song, resumeAt, { skipPrefetch: true, isRecover: true })
     },
     [clearNextTrackPrefetch, clearStallWatchdog, getAudio, startSource],
   )
@@ -814,6 +831,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // ---------- 公开动作 ----------
 
   const stopAndResetPlayback = useCallback(() => {
+    getServices().listeningTelemetry.onTrackStop()
     const audio = getAudio()
     sourceCtlRef.current?.abort()
     sourceCtlRef.current = null
@@ -855,6 +873,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   const startTrackInQueue = useCallback(
     (song: RawSong, q: RawSong[], resolvedIdx: number, sameQueue: boolean) => {
+      getServices().listeningTelemetry.onTrackStop()
       const audio = getAudio()
       const id = songKey(song)
       const targetIdentity = rawSongIdentity(song)
@@ -1299,21 +1318,45 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
     }
     const onDurationChange = () => {
-      setDuration(Number.isFinite(audio.duration) ? audio.duration : 0)
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0
+      setDuration(dur)
+      if (dur > 0) {
+        getServices().listeningTelemetry.onDurationUpdate(dur)
+      }
     }
     const onPlaying = () => {
       setIsPlaying(true)
       clearStallWatchdog()
+      getServices().listeningTelemetry.onPlaybackStateChange(true, {
+        durationSec: Number.isFinite(audio.duration) ? audio.duration : undefined,
+        buffering: false,
+      })
     }
-    const onPause = () => setIsPlaying(false)
-    const onWaiting = () => armStallWatchdog()
-    const onStalled = () => armStallWatchdog()
+    const onPause = () => {
+      setIsPlaying(false)
+      if (!audio.ended) {
+        getServices().listeningTelemetry.onPlaybackStateChange(false, { buffering: false })
+      }
+    }
+    const onWaiting = () => {
+      armStallWatchdog()
+      getServices().listeningTelemetry.onPlaybackStateChange(false, { buffering: true })
+    }
+    const onStalled = () => {
+      armStallWatchdog()
+      getServices().listeningTelemetry.onPlaybackStateChange(false, { buffering: true })
+    }
     const onError = () => recoverRef.current('audio error event')
     const onEnded = () => {
       const { currentSong: song, queue: q, currentIndex: idx, playMode: mode } = stateRef.current
       if (song != null) clearBookmark(songKey(song))
+      const isSingleLoop = mode === PlayMode.Single
+      getServices().listeningTelemetry.onTrackComplete({
+        keepTrackForLoop: isSingleLoop,
+        durationSec: Number.isFinite(audio.duration) ? audio.duration : undefined,
+      })
       if (q.length === 0) return
-      if (mode === PlayMode.Single) {
+      if (isSingleLoop) {
         audio.currentTime = 0
         void audio.play().catch(() => {})
         return

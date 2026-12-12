@@ -60,6 +60,8 @@ export interface AuthServiceDeps {
   fetchImpl?: typeof fetch
   /** 登录/注册响应里带 library 时回调（等价 Dart 的 setLibraryFromLogin） */
   onLibraryFromLogin?: (library: RemoteLibrary) => void
+  /** 登出前回调（在吊销 token 前触发，供听歌埋点尽力上报） */
+  onBeforeLogout?: () => Promise<void> | void
   /** 登出时回调（等价 Dart 的 clearAccountLibrary） */
   onAccountLibraryCleared?: () => void
 }
@@ -120,6 +122,7 @@ export class AuthService {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
   private readonly onLibraryFromLogin?: (library: RemoteLibrary) => void
+  private readonly onBeforeLogout?: () => Promise<void> | void
   private readonly onAccountLibraryCleared?: () => void
 
   private state: AuthState = { user: null, token: null, isLoading: false }
@@ -129,6 +132,7 @@ export class AuthService {
    * 长驻服务据此丢弃迟到响应。
    */
   private sessionGeneration = 0
+  private logoutInFlight: Promise<void> | null = null
   private readonly listeners = new Set<AuthListener>()
 
   constructor(deps: AuthServiceDeps = {}) {
@@ -136,6 +140,7 @@ export class AuthService {
     this.baseUrl = deps.baseUrl ?? AUTH_BASE_URL
     this.fetchImpl = deps.fetchImpl ?? ((...args) => fetch(...args))
     this.onLibraryFromLogin = deps.onLibraryFromLogin
+    this.onBeforeLogout = deps.onBeforeLogout
     this.onAccountLibraryCleared = deps.onAccountLibraryCleared
     // 等价 Dart AuthNotifier 构造时的 _loadStoredAuth（fire-and-forget）
     void this.restoreStoredAuth()
@@ -227,8 +232,26 @@ export class AuthService {
   }
 
   async logout(): Promise<void> {
+    if (this.logoutInFlight != null) {
+      return this.logoutInFlight
+    }
+    const task = this.performLogout().finally(() => {
+      if (this.logoutInFlight === task) {
+        this.logoutInFlight = null
+      }
+    })
+    this.logoutInFlight = task
+    return task
+  }
+
+  private async performLogout(): Promise<void> {
     const token = this.state.token
     if (token != null) {
+      try {
+        await this.onBeforeLogout?.()
+      } catch {
+        /* 登出前钩子失败不阻断登出 */
+      }
       try {
         await this.request('POST', '/auth/logout', undefined, token)
       } catch {

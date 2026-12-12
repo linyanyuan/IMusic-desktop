@@ -12,6 +12,7 @@ import { tastePreferences } from './tastePreferences'
 import { TasteSyncService } from './tasteSync'
 import { followedArtists } from './followedArtists'
 import { FollowedArtistsSyncService } from './followedArtistsSync'
+import { ListeningTracker } from './listeningTelemetry'
 
 export interface Services {
   settings: AppSettings
@@ -20,6 +21,14 @@ export interface Services {
   library: LibraryService
   tasteSync: TasteSyncService
   followedArtistsSync: FollowedArtistsSyncService
+  listeningTelemetry: ListeningTracker
+}
+
+function readTelemetryBaseUrl(): string | undefined {
+  const env = (import.meta as { env?: Record<string, string | undefined> }).env
+  // 须显式包含 `/api` 前缀（如 `https://api.example.com/api`）；不回退未约定的 `VITE_API_URL`
+  const raw = env?.['VITE_TELEMETRY_API_URL'] ?? ''
+  return raw.trim() || undefined
 }
 
 let cached: Services | null = null
@@ -35,9 +44,11 @@ export function getServices(): Services {
   // libraryProvider.setLibraryFromLogin(...)、登出调 clearAccountLibrary()；
   // TS 端没接线，于是「登录成功」提示出现了、云端收藏/歌单却一首也没下来。
   let library: LibraryService | null = null
+  let listeningTelemetry: ListeningTracker | null = null
 
   const auth = new AuthService({
     onLibraryFromLogin: (remote) => library?.setLibraryFromLogin(remote),
+    onBeforeLogout: () => listeningTelemetry?.flushBeforeLogout(),
     onAccountLibraryCleared: () => library?.clearAccountLibrary(),
   })
   library = new LibraryService({
@@ -51,6 +62,11 @@ export function getServices(): Services {
   // 装配一次（不做成 React 生命周期对象），base url 默认复用 auth 的 AUTH_BASE_URL。
   const tasteSync = new TasteSyncService({ auth, preferences: tastePreferences })
   const followedArtistsSync = new FollowedArtistsSyncService({ auth, store: followedArtists })
+  listeningTelemetry = new ListeningTracker({
+    auth,
+    baseUrl: readTelemetryBaseUrl(),
+    clientPlatform: 'desktop',
+  })
 
   // ChKSz Key 池：设置页可配置多条 key，轮询分摊配额，失效（401/403/429）自动切换。
   // 池对象在设置变更时就地更新（AppSettings.subscribe）—— client 持有的是同一引用，
@@ -65,6 +81,14 @@ export function getServices(): Services {
     chkszApiKeyProvider: () => BUILD_TIME_CHKSZ_API_KEY,
     chkszKeyPool,
   })
-  cached = { settings, auth, music, library, tasteSync, followedArtistsSync }
+  cached = {
+    settings,
+    auth,
+    music,
+    library,
+    tasteSync,
+    followedArtistsSync,
+    listeningTelemetry,
+  }
   return cached
 }
