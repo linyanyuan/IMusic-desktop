@@ -29,7 +29,7 @@ export interface FollowedArtistsSyncState {
 }
 
 export interface FollowedArtistsSyncDeps {
-  auth: Pick<AuthService, 'getSnapshot' | 'subscribe' | 'sessionVersion'>
+  auth: Pick<AuthService, 'getSnapshot' | 'subscribe' | 'sessionVersion'> & Partial<Pick<AuthService, 'restoreStoredAuth'>>
   store: FollowedArtistsStore
   baseUrl?: string
   fetchImpl?: typeof fetch
@@ -77,7 +77,7 @@ function syncErrorMessage(error: unknown): string {
   }
   if (error instanceof FollowedArtistsSyncRequestError) {
     if (error.status === 404) return '服务器暂不支持关注歌手同步，请升级服务端后重试'
-    if (error.status === 401) return '登录已失效，请重新登录后重试'
+    if (error.status === 401 || error.status === 403) return '关注歌手同步被拒绝。如登录已失效，请重新登录。'
   }
   return '关注歌手同步失败，请检查网络后重试'
 }
@@ -211,6 +211,9 @@ export class FollowedArtistsSyncService {
       .then(() => this.synchronize(session))
       .catch((error: unknown) => {
         if (!this.isCurrent(session)) return
+        if (error instanceof FollowedArtistsSyncRequestError && (error.status === 401 || error.status === 403)) {
+          void this.auth.restoreStoredAuth?.()
+        }
         this.setState('error', syncErrorMessage(error))
         if (canRetryAutomatically(error)) {
           const exponent = Math.min(this.retryAttempt++, 4)

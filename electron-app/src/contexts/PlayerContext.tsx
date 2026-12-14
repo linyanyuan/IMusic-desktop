@@ -22,6 +22,7 @@ import type { RawSong } from '../services/musicProvider'
 import { PlayMode, type LyricsResult, type PlaybackUrl } from '../services/models'
 import { isUsableLyric } from '../services/lyricText'
 import { getServices } from '../services/runtime'
+import { casualListen } from '../state/casualListen'
 import {
   createNextTrackPrefetchCache,
   selectNextTrackToPrefetch,
@@ -870,6 +871,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setLyricsNote('')
     setError(null)
   }, [clearNextTrackPrefetch, clearStallWatchdog, getAudio])
+
+  useEffect(() => {
+    return getServices().auth.subscribe(({ invalidated }) => {
+      if (!invalidated) return
+      // 先作废随便听听的在途推荐，避免清空队列后又自动起播。
+      casualListen.exit()
+      stopAndResetPlayback()
+    })
+  }, [stopAndResetPlayback])
 
   const startTrackInQueue = useCallback(
     (song: RawSong, q: RawSong[], resolvedIdx: number, sameQueue: boolean) => {

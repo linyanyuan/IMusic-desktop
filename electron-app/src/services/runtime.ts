@@ -53,9 +53,9 @@ export function getServices(): Services {
   })
   library = new LibraryService({
     tokenProvider: () => auth.getToken(),
-    onAuthExpired: () => {
-      void auth.logout()
-    },
+    sessionVersionProvider: () => auth.sessionVersion,
+    onAuthExpired: (token, generation, code, status) =>
+      auth.handleAuthRejection(token, generation, code, status),
   })
 
   // 口味同步：与移动端 adapters/runtime.ts 一致，用**已有全局 tastePreferences 单例**

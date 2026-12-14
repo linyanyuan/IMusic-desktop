@@ -31,6 +31,7 @@ import { SettingsShortcuts } from '../components/SettingsShortcuts'
 import { useAuth, useLibrary, useSettings, useTastePreferences, useTasteSync } from '../state/hooks'
 import { MAX_TASTE_GENRES } from '../state/genres'
 import { verifyChkszKey, type ChkszKeyCheck } from '../services/chksz'
+import { ApiError } from '../services/auth'
 import { BUILD_TIME_CHKSZ_API_KEY, type ThemeMode } from '../services/appSettings'
 import { CHKSZ_DAILY_QUOTA_PER_KEY, CHKSZ_KEY_COOLDOWN_MS } from '../services/chkszKeyPool'
 import type { DownloadQuality } from '../services/models'
@@ -203,6 +204,21 @@ function Button({
   )
 }
 
+function accountErrorMessage(error: unknown, mode: 'login' | 'register'): string {
+  if (error instanceof ApiError) {
+    if (error.code === 'ACCOUNT_DISABLED') return '账号已被禁用，请联系管理员解封'
+    if (error.status === 401) return '账号或密码不正确，请重新输入'
+    if (error.status === 409) return '该账号已注册，请直接登录'
+    if (error.status === 400) return '账号需为 2–32 位字母、数字、下划线或短横线，密码需为 6–128 位'
+    if (error.status === 429) return '操作太频繁，请稍后再试'
+    if (error.status >= 500) return '服务器暂时不可用，请稍后再试'
+  }
+  if (error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')) {
+    return '无法连接服务器，请检查网络后重试'
+  }
+  return mode === 'login' ? '登录失败，请重试' : '注册失败，请重试'
+}
+
 export function SettingsView() {
   const settings = useSettings()
   const auth = useAuth()
@@ -289,6 +305,19 @@ export function SettingsView() {
   const [avatarBusy, setAvatarBusy] = useState(false)
   const [avatarMessage, setAvatarMessage] = useState<string | null>(null)
 
+  // 正在设置页注册或同步曲库时也可能被下线，路由相同不会重新挂载表单。
+  const invalidated = auth.getSnapshot().invalidated
+  useEffect(() => {
+    if (!invalidated) return
+    setMode('login')
+    setPassword('')
+    setNickname('')
+    setAuthMessage(null)
+    setAuthError(null)
+    setAvatarMessage(null)
+    scrollToGroup('account')
+  }, [invalidated, scrollToGroup])
+
   const onAvatarFile = useCallback(
     async (file: File | undefined) => {
       if (file == null) return
@@ -316,8 +345,8 @@ export function SettingsView() {
         if (base64 === '') throw new Error('图片编码失败')
         await auth.uploadAvatar(base64, 'image/jpeg')
         setAvatarMessage('头像已更新')
-      } catch (e) {
-        setAvatarMessage(e instanceof Error ? `头像上传失败：${e.message}` : '头像上传失败')
+      } catch {
+        if (auth.isLoggedIn) setAvatarMessage('头像上传失败，请稍后重试')
       } finally {
         setAvatarBusy(false)
       }
@@ -339,6 +368,10 @@ export function SettingsView() {
       setAuthError('请填写账号与密码')
       return
     }
+    if (mode === 'register' && nickname.trim().length > 18) {
+      setAuthError('昵称不能超过 18 个字符')
+      return
+    }
     setAuthBusy(true)
     setAuthError(null)
     setAuthMessage(null)
@@ -349,6 +382,7 @@ export function SettingsView() {
         await auth.register(username.trim(), password, nickname.trim() || undefined)
       }
       setPassword('')
+      const session = auth.sessionVersion
 
       // 登录/注册响应里带 library 时，AuthService 已经通过 onLibraryFromLogin
       // 灌进本地库（runtime.ts 接线）；这里再拉一次作为兜底（响应没带库/字段改名都能兼容），
@@ -357,14 +391,15 @@ export function SettingsView() {
       try {
         await library.loadLibrary()
         syncNote = `，已同步 ${library.likedSongs.length} 首收藏 / ${library.playlists.length} 个歌单`
-      } catch (e) {
-        syncNote = `（音乐库同步失败：${e instanceof Error ? e.message : String(e)}）`
+      } catch {
+        syncNote = '（音乐库同步失败，请稍后重试）'
       }
+      if (!auth.isLoggedIn || auth.sessionVersion !== session) return
       setAuthMessage(
         mode === 'login' ? `登录成功${syncNote}` : `注册成功，已自动登录${syncNote}`,
       )
     } catch (e) {
-      setAuthError(e instanceof Error ? e.message : String(e))
+      setAuthError(accountErrorMessage(e, mode))
     } finally {
       setAuthBusy(false)
     }
@@ -377,8 +412,8 @@ export function SettingsView() {
     try {
       await auth.logout()
       setAuthMessage('已退出登录')
-    } catch (e) {
-      setAuthError(e instanceof Error ? e.message : String(e))
+    } catch {
+      setAuthError('退出登录失败，请重试')
     } finally {
       setAuthBusy(false)
     }
@@ -656,7 +691,11 @@ export function SettingsView() {
                         key={m}
                         type="button"
                         aria-label={m === 'login' ? '登录' : '注册'}
-                        onClick={() => setMode(m)}
+                        onClick={() => {
+                          setMode(m)
+                          setAuthError(null)
+                          setAuthMessage(null)
+                        }}
                         className={`flex-1 rounded-md py-1.5 text-[12.5px] font-medium transition-colors ${
                           mode === m ? 'bg-card text-primary shadow-sm' : 'text-secondary'
                         }`}
@@ -706,7 +745,7 @@ export function SettingsView() {
                   </div>
                 </>
               )}
-              {authError != null && <p className="text-[12px] text-accent">{authError}</p>}
+              {authError != null && <p role="alert" className="text-[12px] text-accent">{authError}</p>}
               {user != null && authMessage != null && (
                 <p className="text-[12px] text-secondary">{authMessage}</p>
               )}

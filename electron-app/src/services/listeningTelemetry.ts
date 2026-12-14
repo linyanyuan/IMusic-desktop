@@ -57,7 +57,7 @@ export interface ListeningTelemetryHooks {
 }
 
 export interface ListeningTrackerDeps {
-  auth: Pick<AuthService, 'getSnapshot' | 'subscribe' | 'sessionVersion'>
+  auth: Pick<AuthService, 'getSnapshot' | 'subscribe' | 'sessionVersion'> & Partial<Pick<AuthService, 'restoreStoredAuth'>>
   storage?: KeyValueStorage
   baseUrl?: string
   fetchImpl?: typeof fetch
@@ -674,8 +674,8 @@ export class ListeningTracker implements ListeningTelemetryHooks {
       } catch (error) {
         if (!this.isCurrent(session)) return
         if (error instanceof TelemetryRequestError) {
-          if (error.status === 401) {
-            this.authRejected = true
+          if (error.status === 401 || error.status === 403) {
+            this.onAuthRejected(session)
             return
           }
           if (error.status === 400) {
@@ -689,7 +689,7 @@ export class ListeningTracker implements ListeningTelemetryHooks {
             continue
           }
         }
-        if (!keepalive) this.scheduleRetry()
+        if (!keepalive && !this.authRejected) this.scheduleRetry()
         return
       }
     }
@@ -723,8 +723,8 @@ export class ListeningTracker implements ListeningTelemetryHooks {
       } catch (err) {
         if (!this.isCurrent(session)) return true
         if (err instanceof TelemetryRequestError) {
-          if (err.status === 401) {
-            this.authRejected = true
+          if (err.status === 401 || err.status === 403) {
+            this.onAuthRejected(session)
             return true
           }
           if (err.status === 400) {
@@ -733,11 +733,35 @@ export class ListeningTracker implements ListeningTelemetryHooks {
             continue
           }
         }
-        if (!keepalive) this.scheduleRetry()
+        if (!keepalive && !this.authRejected) this.scheduleRetry()
         return true
       }
     }
     return false
+  }
+
+  // 埋点可指向独立服务，只有账号接口 /me 能确认登录是否已失效。
+  private onAuthRejected(session: Session): void {
+    if (this.authRejected) return
+    this.authRejected = true
+    this.cancelRetry()
+    void this.reviewAuthSession(session)
+  }
+
+  private async reviewAuthSession(session: Session): Promise<void> {
+    if (!this.auth.restoreStoredAuth || !this.isCurrent(session)) return
+    const valid = await this.auth.restoreStoredAuth().catch(() => false)
+    if (!this.isCurrent(session)) return
+    // 复核期间和冷却期内暂停所有上报入口。网络故障先重试 /me，不反复提交整批事件。
+    this.scheduleRetry(() => {
+      if (!this.isCurrent(session)) return
+      if (!valid) {
+        void this.reviewAuthSession(session)
+        return
+      }
+      this.authRejected = false
+      void this.flush()
+    })
   }
 
   private async postBatch(
@@ -776,13 +800,13 @@ export class ListeningTracker implements ListeningTelemetryHooks {
     this.controllers.clear()
   }
 
-  private scheduleRetry(): void {
+  private scheduleRetry(retry: () => void = () => void this.flush()): void {
     this.cancelRetry()
     const exponent = Math.min(this.retryAttempt++, 4)
     const delay = Math.min(Math.round(this.retryDelayMs * 2 ** exponent), 300_000)
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null
-      void this.flush()
+      if (!this.disposed) retry()
     }, delay)
   }
 

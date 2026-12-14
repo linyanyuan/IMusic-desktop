@@ -474,7 +474,7 @@ test('AuthService.logout 并发重入复用同一 in-flight 任务，不重复�
     },
     fetchImpl: async (input) => {
       const url = String(input)
-      if (url.endsWith('/auth/me')) {
+      if (url.endsWith('/me')) {
         return new Response(
           JSON.stringify({ user: { id: 9, username: 'u9', nickname: 'U9' } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },

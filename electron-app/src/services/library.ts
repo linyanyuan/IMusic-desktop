@@ -16,7 +16,7 @@
  *   （rawSong/resolvedMap 只创建一次），用 === 等价表达。
  *
  * 与 Dart 的差异（语义取舍）：
- * - token 不再逐方法传参，改构造注入 tokenProvider（任务要求）；401 时回调
+ * - token 不再逐方法传参，改构造注入 tokenProvider（任务要求）；401/403 时回调
  *   onAuthExpired 再抛 ApiError（Dart 端无此钩子，属新增）。
  * - 本地只持久化播放历史（key 'play_history'，与 Dart 一致）；liked/playlists
  *   与 Dart 一样不落地本地快照，完全以远端为准。
@@ -33,7 +33,7 @@ import {
   type Song,
 } from './models'
 import { createDefaultStorage, type KeyValueStorage } from './storage'
-import { ApiError } from './auth'
+import { ApiError, parseRemoteLibrary } from './auth'
 
 export const LIBRARY_BASE_URL = 'http://60.205.218.90:8787/api'
 /** localStorage key —— 与 Dart SharedPreferences key 一致 */
@@ -173,7 +173,13 @@ export interface LibraryState {
 
 export interface LibraryServiceDeps {
   tokenProvider: () => string
-  onAuthExpired?: () => void
+  sessionVersionProvider?: () => number
+  onAuthExpired?: (
+    token: string,
+    generation: number,
+    code: string | undefined,
+    status: number,
+  ) => void
   storage?: KeyValueStorage
   baseUrl?: string
   fetchImpl?: typeof fetch
@@ -246,7 +252,8 @@ function parseBilibiliPage(value: unknown): number {
 
 export class LibraryService {
   private readonly tokenProvider: () => string
-  private readonly onAuthExpired?: () => void
+  private readonly sessionVersionProvider?: () => number
+  private readonly onAuthExpired?: LibraryServiceDeps['onAuthExpired']
   private readonly storage: KeyValueStorage
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
@@ -266,6 +273,13 @@ export class LibraryService {
     userPlaylists: [],
     themeMode: 'light',
   }
+  // 只有当前账号成功同步过的快照才能作为全量 PUT 的基础。
+  private readySession: number | null = null
+  private inFlightLoad: {
+    generation: number
+    sessionVersion: number
+    promise: Promise<void>
+  } | null = null
   private mutationTail: Promise<void> = Promise.resolve()
   private libraryGeneration = 0
   private nextOperationId = 0
@@ -274,6 +288,7 @@ export class LibraryService {
 
   constructor(deps: LibraryServiceDeps) {
     this.tokenProvider = deps.tokenProvider
+    this.sessionVersionProvider = deps.sessionVersionProvider
     this.onAuthExpired = deps.onAuthExpired
     this.storage = deps.storage ?? createDefaultStorage()
     this.baseUrl = deps.baseUrl ?? LIBRARY_BASE_URL
@@ -314,6 +329,10 @@ export class LibraryService {
 
   get isLoading(): boolean {
     return this.state.isLoading
+  }
+
+  get isReady(): boolean {
+    return this.readySession === (this.sessionVersionProvider?.() ?? 0)
   }
 
   subscribe(listener: LibraryListener): () => void {
@@ -429,9 +448,28 @@ export class LibraryService {
 
   // ---- 远端加载 ----
 
-  /** 等价 Dart loadLibrary */
-  async loadLibrary(): Promise<void> {
+  /** 同会话并发去重；跨会话/跨 generation 各自拉取。 */
+  loadLibrary(): Promise<void> {
     const generation = this.libraryGeneration
+    const sessionVersion = this.sessionVersionProvider?.() ?? 0
+    if (
+      this.inFlightLoad != null &&
+      this.inFlightLoad.generation === generation &&
+      this.inFlightLoad.sessionVersion === sessionVersion
+    ) {
+      return this.inFlightLoad.promise
+    }
+    const promise = this.loadLibraryInternal(generation, sessionVersion).finally(() => {
+      // 旧会话的响应不能提前结束新会话的加载状态。
+      if (this.inFlightLoad?.promise !== promise) return
+      this.inFlightLoad = null
+      if (this.isLoading) this.setState({ isLoading: false })
+    })
+    this.inFlightLoad = { generation, sessionVersion, promise }
+    return promise
+  }
+
+  private async loadLibraryInternal(generation: number, sessionVersion: number): Promise<void> {
     const mutationMarker = this.nextOperationId
     const hadPendingMutation = this.entityOwners.size > 0
     this.setState({ isLoading: true })
@@ -439,17 +477,14 @@ export class LibraryService {
       const library = await this.getRemoteLibrary()
       if (generation !== this.libraryGeneration) return
       if (
+        sessionVersion !== (this.sessionVersionProvider?.() ?? 0) ||
         hadPendingMutation ||
         mutationMarker !== this.nextOperationId ||
         this.entityOwners.size > 0
-      ) {
-        this.setState({ isLoading: false })
-        return
-      }
+      ) return
       this.applyRemoteLibrary(library, false)
     } catch (error) {
       if (generation !== this.libraryGeneration) return
-      this.setState({ isLoading: false })
       throw error
     }
   }
@@ -467,7 +502,8 @@ export class LibraryService {
   /** 等价 Dart clearAccountLibrary */
   clearAccountLibrary(): void {
     this.startLibraryGeneration()
-    this.setState({ likedSongs: [], userPlaylists: [] })
+    this.readySession = null
+    this.setState({ likedSongs: [], userPlaylists: [], isLoading: false })
     this.committedLibrary = {
       likedSongs: [],
       userPlaylists: [],
@@ -477,13 +513,14 @@ export class LibraryService {
 
   /** 等价 Dart _applyRemoteLibrary */
   private applyRemoteLibrary(library: RemoteLibrary, isLoading?: boolean): void {
-    this.startLibraryGeneration()
     const likedSongs = library.likedSongs.map((song) => this.withMobilePlaybackFields(song))
     const songs = likedSongs.map((s) => songFromJson(s))
     // 归一化 name/title（和 description/subtitle），使侧栏与详情页一致
     const playlists = library.userPlaylists.map((playlist) =>
       this.withLibraryPlaylistFields(playlist),
     )
+    this.startLibraryGeneration()
+    this.readySession = this.sessionVersionProvider?.() ?? 0
     this.committedLibrary = {
       likedSongs,
       userPlaylists: playlists,
@@ -512,12 +549,12 @@ export class LibraryService {
   ): Promise<void> {
     const generation = this.libraryGeneration
     const operation = this.mutationTail.then(async () => {
-      if (generation !== this.libraryGeneration) {
+      if (generation !== this.libraryGeneration || !this.isReady) {
         throw new LibraryMutationCancelled('Account library changed')
       }
       const candidate = buildCandidate(this.committedLibrary)
       await this.saveRemoteLibrary(candidate)
-      if (generation !== this.libraryGeneration) {
+      if (generation !== this.libraryGeneration || !this.isReady) {
         throw new LibraryMutationCancelled('Account library changed')
       }
       this.committedLibrary = candidate
@@ -548,6 +585,9 @@ export class LibraryService {
   // ---- entity claim（等价 Dart _claimEntities/_ownsEntity/_releaseEntity） ----
 
   private claimEntities(keys: Iterable<string>): number {
+    if (!this.isReady) {
+      throw new LibraryMutationCancelled('音乐库尚未同步，请稍后重试')
+    }
     const operationId = ++this.nextOperationId
     for (const key of keys) {
       this.entityOwners.set(key, operationId)
@@ -1725,7 +1765,9 @@ export class LibraryService {
   /** GET /library → {library: {...}} */
   private async getRemoteLibrary(): Promise<RemoteLibrary> {
     const json = await this.apiRequest('GET', '/library')
-    return remoteLibraryFromJson(asRecord(json['library']) ?? {})
+    const library = parseRemoteLibrary(json['library'])
+    if (!library) throw new ApiError(502, '音乐库响应无效')
+    return library
   }
 
   /** PUT /library，body {likedSongs, userPlaylists, themeMode} */
@@ -1744,11 +1786,13 @@ export class LibraryService {
     body?: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const token = this.tokenProvider()
+    const sessionVersion = this.sessionVersionProvider?.() ?? 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     try {
       const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
+        ...(method === 'GET' ? { cache: 'no-store' } : {}),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
@@ -1756,13 +1800,14 @@ export class LibraryService {
         ...(body != null ? { body: JSON.stringify(body) } : {}),
         signal: controller.signal,
       })
-      const text = await response.text()
-      if (response.status === 401) {
-        this.onAuthExpired?.()
-      }
       if (!response.ok) {
-        throw new ApiError(response.status, text)
+        const error = await ApiError.fromResponse(response)
+        if (token && (error.status === 401 || error.status === 403)) {
+          this.onAuthExpired?.(token, sessionVersion, error.code, error.status)
+        }
+        throw error
       }
+      const text = await response.text()
       if (text === '') return {}
       const parsed: unknown = JSON.parse(text)
       return asRecord(parsed) ?? {}

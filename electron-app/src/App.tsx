@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
+import { Clock3, LogOut, ShieldAlert } from 'lucide-react'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
 import { PlayerBar } from './components/PlayerBar'
@@ -125,11 +126,49 @@ function PlaybackHistoryBridge() {
   return null
 }
 
+const sessionNotices = {
+  revoked: {
+    title: '账号已下线',
+    message: '管理员已将此设备下线，播放已停止。请重新登录。',
+    icon: LogOut,
+  },
+  disabled: {
+    title: '账号已禁用',
+    message: '管理员已禁用此账号，播放已停止。如需解封，请联系管理员。',
+    icon: ShieldAlert,
+  },
+  expired: {
+    title: '登录已失效',
+    message: '播放已停止，请重新登录。如果账号已被禁用，请联系管理员。',
+    icon: Clock3,
+  },
+}
+
 /** 启动时恢复登录态并拉取音乐库 */
-function Bootstrap() {
+function Bootstrap({ onLogin }: { onLogin: () => void }) {
   const auth = useAuth()
   const library = useLibrary()
   const settings = useSettings()
+  const sessionDialog = useRef<HTMLDialogElement>(null)
+  const [reason, setReason] = useState(() => auth.getSnapshot().invalidated)
+
+  useEffect(() => {
+    const dialog = sessionDialog.current
+    if (reason && dialog && !dialog.open) dialog.showModal()
+  }, [reason])
+
+  useEffect(() => {
+    const onSessionChange = () => {
+      setReason(auth.getSnapshot().invalidated)
+      // 启动恢复登录（sessionVersion 为 0）立即拉库；手动登录首拉仍由 SettingsView 负责。
+      // loadLibrary 自身按会话/generation 去重，isReady 阻止重复拉取。
+      if (auth.isLoggedIn && auth.sessionVersion === 0 && !library.isReady) {
+        void library.loadLibrary().catch((e) => console.warn('[Bootstrap] 音乐库加载失败', e))
+      }
+    }
+    onSessionChange()
+    return auth.subscribe(onSessionChange)
+  }, [auth, library])
 
   useEffect(() => {
     // 更新检查与账号恢复并行，避免慢后端阻塞新版本弹窗
@@ -164,15 +203,6 @@ function Bootstrap() {
       } finally {
         markAuthBootstrapDone()
       }
-      // 只有已登录才拉云端音乐库：未登录时后端返回 401，没必要每次都制造一条告警
-      // （本地播放历史在 LibraryService 构造时就已从 localStorage 读入，不依赖这里）
-      if (auth.isLoggedIn) {
-        try {
-          await library.loadLibrary()
-        } catch (e) {
-          console.warn('[Bootstrap] 音乐库加载失败', e)
-        }
-      }
     })()
 
     const updateTimer = window.setInterval(() => {
@@ -180,26 +210,72 @@ function Bootstrap() {
     }, BACKGROUND_UPDATE_CHECK_INTERVAL_MS)
 
     const tracker = getServices().listeningTelemetry
+    // /me 和曲库请求各自合并并发调用。初次同步失败后，联网、聚焦和轮询均可补拉。
+    const checkSession = () => {
+      const session = auth.sessionVersion
+      void auth.restoreStoredAuth().then((valid) => {
+        if (valid && auth.isLoggedIn && auth.sessionVersion === session && !library.isReady) {
+          return library.loadLibrary()
+        }
+      }).catch((e) => console.warn('[Bootstrap] 会话复核或音乐库加载失败', e))
+    }
+    const sessionTimer = window.setInterval(checkSession, 30_000)
+    const onOnline = () => {
+      checkSession()
+      tracker.onAppForeground()
+    }
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') tracker.onAppBackground()
-      else if (document.visibilityState === 'visible') tracker.onAppForeground()
+      else if (document.visibilityState === 'visible') onOnline()
     }
-    const onOnline = () => tracker.onAppForeground()
     const onBeforeUnload = () => tracker.onAppBackground({ keepalive: true })
     document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('focus', checkSession)
     window.addEventListener('online', onOnline)
     window.addEventListener('beforeunload', onBeforeUnload)
 
     return () => {
       window.clearInterval(updateTimer)
+      window.clearInterval(sessionTimer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('focus', checkSession)
       window.removeEventListener('online', onOnline)
       window.removeEventListener('beforeunload', onBeforeUnload)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  return null
+  if (!reason) return null
+  const { title, message, icon: Icon } = sessionNotices[reason]
+  const canLogin = reason !== 'disabled'
+  return (
+    <dialog
+      ref={sessionDialog}
+      aria-labelledby="session-ended-title"
+      aria-describedby="session-ended-description"
+      className="m-auto w-[390px] max-w-full rounded-2xl border border-subtle bg-card p-6 text-primary shadow-xl backdrop:bg-black/30 backdrop:backdrop-blur-sm"
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      <div className="flex items-center gap-3">
+        <span className="flex size-9 items-center justify-center rounded-full bg-accent/10 text-accent">
+          <Icon size={19} strokeWidth={1.8} aria-hidden="true" />
+        </span>
+        <h2 id="session-ended-title" className="text-lg font-semibold">{title}</h2>
+      </div>
+      <p id="session-ended-description" className="mt-3 text-sm leading-relaxed text-primary/80">
+        {message}
+      </p>
+      <form method="dialog" className="mt-5 flex justify-end gap-2 text-sm">
+        {canLogin && <button className="rounded-lg px-4 py-2 hover:bg-hover">稍后</button>}
+        <button
+          className="rounded-lg bg-accent px-4 py-2 font-medium text-white hover:bg-accent-hover"
+          onClick={canLogin ? onLogin : undefined}
+        >
+          {canLogin ? '重新登录' : '知道了'}
+        </button>
+      </form>
+    </dialog>
+  )
 }
 
 export default function App() {
@@ -227,7 +303,10 @@ function Shell() {
 
   return (
     <>
-      <Bootstrap />
+      <Bootstrap onLogin={() => {
+        setDrawer(null)
+        route.go(DeskRoute.Settings)
+      }} />
       <PlaybackHistoryBridge />
       <CasualListenBridge />
       <DesktopLyricsBridge />

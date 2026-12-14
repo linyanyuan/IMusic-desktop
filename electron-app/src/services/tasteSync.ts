@@ -27,7 +27,7 @@ export interface TasteSyncState {
 }
 
 export interface TasteSyncDeps {
-  auth: Pick<AuthService, 'getSnapshot' | 'subscribe' | 'sessionVersion'>
+  auth: Pick<AuthService, 'getSnapshot' | 'subscribe' | 'sessionVersion'> & Partial<Pick<AuthService, 'restoreStoredAuth'>>
   preferences: TastePreferencesStore
   baseUrl?: string
   fetchImpl?: typeof fetch
@@ -74,7 +74,7 @@ function syncErrorMessage(error: unknown): string {
   if (error instanceof TasteSyncPayloadError) return '服务器返回的口味数据格式异常，请稍后重试'
   if (error instanceof TasteSyncRequestError) {
     if (error.status === 404) return '服务器暂不支持口味同步，请升级服务端后重试'
-    if (error.status === 401) return '登录已失效，请重新登录后重试'
+    if (error.status === 401 || error.status === 403) return '口味同步被拒绝。如登录已失效，请重新登录。'
   }
   return '口味同步失败，请检查网络后重试'
 }
@@ -163,6 +163,9 @@ export class TasteSyncService {
     this.setState('syncing')
     operation.promise = Promise.resolve().then(() => this.synchronize(session)).catch((error: unknown) => {
       if (!this.isCurrent(session)) return
+      if (error instanceof TasteSyncRequestError && (error.status === 401 || error.status === 403)) {
+        void this.auth.restoreStoredAuth?.()
+      }
       this.setState('error', syncErrorMessage(error))
       if (canRetryAutomatically(error)) {
         const exponent = Math.min(this.retryAttempt++, 4)

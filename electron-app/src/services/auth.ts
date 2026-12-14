@@ -5,7 +5,7 @@
  * - POST /auth/login、POST /auth/register、POST /auth/logout、GET /me
  * - Dio 对非 2xx 抛异常 → fetch 端等价地抛 ApiError（含 status）
  * - 登录/注册失败会重置状态并 rethrow；logout 的远端调用失败被吞掉
- * - 启动时用持久化 token 调 getMe 校验，失败则清除 token
+ * - 启动和运行时用 /me 校验会话，仅在服务端确认失效时清除 token
  *
  * 语义取舍：
  * - Dart 的 AuthNotifier 通过 Riverpod ref 调用 libraryProvider，TS 端改为构造注入
@@ -25,6 +25,26 @@ const REQUEST_TIMEOUT_MS = 10_000
 export class ApiError extends Error {
   readonly status: number
   readonly body: string
+
+  /** 错误正文可能来自旧版 API 或代理，缺少 code 时仍按原 HTTP 状态处理。 */
+  get code(): string | undefined {
+    try {
+      const code = asRecord(JSON.parse(this.body))?.['code']
+      return typeof code === 'string' ? code : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  static async fromResponse(response: Response): Promise<ApiError> {
+    let body = ''
+    try {
+      body = await response.text()
+    } catch {
+      // 响应头已确认拒绝会话时，即使读取正文超时也应下线。
+    }
+    return new ApiError(response.status, body)
+  }
 
   constructor(status: number, body: string) {
     super(`API request failed with status ${status}: ${body}`)
@@ -52,6 +72,8 @@ export interface AuthState {
   user: UserInfo | null
   token: string | null
   isLoading: boolean
+  /** 与用户主动退出区分，供播放器与提示框处理。 */
+  invalidated?: 'revoked' | 'disabled' | 'expired'
 }
 
 export interface AuthServiceDeps {
@@ -79,6 +101,12 @@ function toInt(value: unknown): number {
   if (typeof value === 'number') return Math.round(value)
   const parsed = Number.parseInt(String(value ?? ''), 10)
   return Number.isNaN(parsed) ? 0 : parsed
+}
+
+/** /me 的 id 允许安全正整数或纯十进制数字字符串；拒绝小数、负数、脏字符与不安全值。 */
+function parseSafePositiveInt(value: unknown): number | null {
+  const id = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -133,6 +161,7 @@ export class AuthService {
    */
   private sessionGeneration = 0
   private logoutInFlight: Promise<void> | null = null
+  private sessionCheck: { generation: number; token: string; task: Promise<boolean> } | null = null
   private readonly listeners = new Set<AuthListener>()
 
   constructor(deps: AuthServiceDeps = {}) {
@@ -174,25 +203,64 @@ export class AuthService {
     }
   }
 
-  /** 启动时恢复：token 存在则用 /me 校验；失败清除 token（与 Dart _loadStoredAuth 一致） */
-  async restoreStoredAuth(): Promise<void> {
-    const token = this.storage.getString(AUTH_TOKEN_KEY)
-    if (token == null || token === '') return
-    // 会话代次快照：构造时与 App Bootstrap 都会调本方法，/me 可能在用户手动登录/登出
-    // 之后才返回。没有这道 guard 会把旧会话「复活」到新账号上（甚至删掉新 token）。
+  /** 启动恢复与运行时复核共用一次请求。网络异常保留凭据，联网后可以重试。 */
+  restoreStoredAuth(): Promise<boolean> {
+    const token = this.state.token ?? this.storage.getString(AUTH_TOKEN_KEY)
+    if (!token || this.state.isLoading || this.logoutInFlight) return Promise.resolve(false)
     const generation = this.sessionGeneration
-    try {
-      const user = await this.getMe(token)
-      if (this.sessionGeneration !== generation) return
-      this.setState({ user, token, isLoading: false })
-    } catch {
-      if (this.sessionGeneration !== generation) return
-      this.storage.remove(AUTH_TOKEN_KEY)
+    if (this.sessionCheck?.generation === generation && this.sessionCheck.token === token) {
+      return this.sessionCheck.task
+    }
+    const task = this.getMe(token)
+      .then((user) => {
+        if (!this.isCurrentSession(token, generation) || this.state.isLoading) return false
+        // 已登录时只校验有效性，避免定时请求覆盖刚更新的头像。
+        if (!this.isLoggedIn) {
+          this.setState({ user, token, isLoading: false })
+        }
+        return true
+      })
+      .catch(() => {
+        // 401/403 已在 request 中处理，其余失败等待下次校验。
+        return false
+      })
+      .finally(() => {
+        if (this.sessionCheck?.task === task) this.sessionCheck = null
+      })
+    this.sessionCheck = { token, generation, task }
+    return task
+  }
+
+  private isCurrentSession(token: string, generation: number): boolean {
+    return !!token && !this.logoutInFlight && generation === this.sessionGeneration &&
+      token === (this.state.token ?? this.storage.getString(AUTH_TOKEN_KEY))
+  }
+
+  /** 已被服务端吊销，无需再等远端登出或埋点请求。迟到的旧会话响应不影响新登录。 */
+  invalidateSession(token: string, generation: number, code?: string): void {
+    if (!this.isCurrentSession(token, generation)) return
+    const reason = code === 'ACCOUNT_DISABLED' ? 'disabled'
+      : code === 'SESSION_REVOKED' ? 'revoked' : 'expired'
+    this.clearSession(reason)
+  }
+
+  /**
+   * 非 /me 的已认证请求（头像、曲库）被拒绝时的统一处理：
+   * 明确 ACCOUNT_DISABLED / SESSION_REVOKED 或 401 直接失效；普通 403
+   * 在通过 generation/token/登出守卫后触发一次 /me 复核，仅复核明确拒绝时下线。
+   */
+  handleAuthRejection(token: string, generation: number, code: string | undefined, status: number): void {
+    if (status === 401 || code === 'ACCOUNT_DISABLED' || code === 'SESSION_REVOKED') {
+      this.invalidateSession(token, generation, code)
+      return
+    }
+    if (status === 403 && this.isCurrentSession(token, generation)) {
+      void this.restoreStoredAuth()
     }
   }
 
   async login(username: string, password: string): Promise<void> {
-    this.setState({ ...this.state, isLoading: true })
+    this.setState({ ...this.state, isLoading: true, invalidated: undefined })
     try {
       const result = await this.loginRequest(username, password)
       this.storage.setString(AUTH_TOKEN_KEY, result.token)
@@ -212,7 +280,7 @@ export class AuthService {
   }
 
   async register(username: string, password: string, nickname?: string): Promise<void> {
-    this.setState({ ...this.state, isLoading: true })
+    this.setState({ ...this.state, isLoading: true, invalidated: undefined })
     try {
       const result = await this.registerRequest(username, password, nickname)
       this.storage.setString(AUTH_TOKEN_KEY, result.token)
@@ -246,6 +314,7 @@ export class AuthService {
 
   private async performLogout(): Promise<void> {
     const token = this.state.token
+    const generation = this.sessionGeneration
     if (token != null) {
       try {
         await this.onBeforeLogout?.()
@@ -258,6 +327,10 @@ export class AuthService {
         /* 远端登出失败吞掉，与 Dart 一致 */
       }
     }
+    if (generation === this.sessionGeneration) this.clearSession()
+  }
+
+  private clearSession(invalidated?: AuthState['invalidated']): void {
     this.storage.remove(AUTH_TOKEN_KEY)
     this.sessionGeneration += 1
     try {
@@ -265,7 +338,7 @@ export class AuthService {
     } catch {
       /* 与 Dart 一致 */
     }
-    this.setState({ user: null, token: null, isLoading: false })
+    this.setState({ user: null, token: null, isLoading: false, invalidated })
   }
 
   // ---- 原始 API（等价 Dart AuthService 的四个方法，供需要 AuthResult 的调用方使用） ----
@@ -291,7 +364,13 @@ export class AuthService {
 
   async getMe(token: string): Promise<UserInfo> {
     const json = await this.request('GET', '/me', undefined, token)
-    return userInfoFromJson(asRecord(json['user']) ?? {}, this.baseUrl)
+    const user = asRecord(json['user'])
+    const id = parseSafePositiveInt(user?.id)
+    if (!user || id == null ||
+        typeof user.username !== 'string' || !user.username.trim()) {
+      throw new ApiError(502, '账号信息响应无效')
+    }
+    return userInfoFromJson({ ...user, id }, this.baseUrl)
   }
 
   /**
@@ -301,8 +380,10 @@ export class AuthService {
    */
   async uploadAvatar(imageBase64: string, mimeType: string): Promise<UserInfo> {
     const token = this.state.token
+    const generation = this.sessionGeneration
     if (token == null || this.state.user == null) throw new ApiError(401, '未登录')
     const json = await this.request('PUT', '/me/avatar', { mimeType, imageBase64 }, token)
+    if (generation !== this.sessionGeneration) throw new ApiError(401, '登录状态已变更')
     const user = userInfoFromJson(asRecord(json['user']) ?? {}, this.baseUrl)
     this.setState({ user, token, isLoading: false })
     return user
@@ -324,11 +405,13 @@ export class AuthService {
     body?: Record<string, unknown>,
     token?: string,
   ): Promise<Record<string, unknown>> {
+    const generation = this.sessionGeneration
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     try {
       const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
+        ...(method === 'GET' ? { cache: 'no-store' } : {}),
         headers: {
           'Content-Type': 'application/json',
           ...(token != null ? { Authorization: `Bearer ${token}` } : {}),
@@ -336,10 +419,19 @@ export class AuthService {
         ...(body != null ? { body: JSON.stringify(body) } : {}),
         signal: controller.signal,
       })
-      const text = await response.text()
       if (!response.ok) {
-        throw new ApiError(response.status, text)
+        const error = await ApiError.fromResponse(response)
+        if (token && path !== '/auth/logout' && (error.status === 401 || error.status === 403)) {
+          if (path === '/me') {
+            // /me 的 401/403 即代表会话失效，直接下线，避免再次复核造成递归。
+            this.invalidateSession(token, generation, error.code)
+          } else {
+            this.handleAuthRejection(token, generation, error.code, error.status)
+          }
+        }
+        throw error
       }
+      const text = await response.text()
       if (text === '') return {}
       const parsed: unknown = JSON.parse(text)
       return asRecord(parsed) ?? {}
@@ -355,18 +447,17 @@ export class AuthService {
   }
 }
 
-/** 宽松解析登录响应里的 library，避免 auth → library 的运行时依赖 */
-function parseRemoteLibrary(value: unknown): RemoteLibrary | null {
+/** 登录与 GET /library 共用。全量写回前必须确认两张列表完整，不能把缺失字段当空库。 */
+export function parseRemoteLibrary(value: unknown): RemoteLibrary | null {
   const record = asRecord(value)
-  if (record == null) return null
+  if (!record || !isRecordList(record.likedSongs) || !isRecordList(record.userPlaylists)) return null
   return {
-    likedSongs: listOfMaps(record['likedSongs']),
-    userPlaylists: listOfMaps(record['userPlaylists']),
-    themeMode: nonEmptyString(record['themeMode']) ?? 'dark',
+    likedSongs: record.likedSongs,
+    userPlaylists: record.userPlaylists,
+    themeMode: nonEmptyString(record.themeMode) ?? 'dark',
   }
 }
 
-function listOfMaps(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value)) return []
-  return value.filter((item): item is Record<string, unknown> => asRecord(item) != null)
+function isRecordList(value: unknown): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.every((item) => asRecord(item) != null)
 }
