@@ -12,6 +12,7 @@ import { registerShortcutIpc, unregisterGlobalShortcuts } from './shortcuts'
 import { registerUpdateIpc } from './update'
 import { registerLyricsWindowIpc } from './lyricsWindow'
 import { registerPlaylistImportIpc } from './playlistImportIpc'
+import { registerClientIdentityIpc } from './clientIdentity'
 
 // 主进程以 ESM 打包（package.json "type": "module"），无 __dirname，
 // 需从 import.meta.url 推导当前目录。
@@ -99,6 +100,7 @@ registerShortcutIpc()
 registerUpdateIpc(() => mainWindow)
 registerLyricsWindowIpc({ currentDir, getMainWindow: () => mainWindow })
 registerPlaylistImportIpc(() => mainWindow)
+registerClientIdentityIpc()
 
 function bootstrap() {
   app.whenReady().then(() => {

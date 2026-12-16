@@ -273,7 +273,7 @@ export class AppSettings {
 }
 
 /** 旧版单 Key 的存储 key（与 Dart SharedPreferences 同名）；只用于迁移，不再写入 */
-const LEGACY_CHKSZ_KEY_STORAGE = 'settings_chksz_api_key'
+export const LEGACY_CHKSZ_KEY_STORAGE = 'settings_chksz_api_key'
 
 /**
  * 读 ChKSz Key 池。首次读取（新 key 不存在）时把旧版单 key 迁移进池（见

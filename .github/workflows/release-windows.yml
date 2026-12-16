@@ -95,6 +95,8 @@ jobs:
 
       - name: 构建（渲染层 + 主进程 + preload）
         working-directory: electron-app
+        env:
+          VITE_TELEMETRY_API_URL: https://imusicadmin.moyanlin.cn/api
         run: npm run build
 
       - name: 打包 NSIS + zip

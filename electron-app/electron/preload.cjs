@@ -94,4 +94,7 @@ contextBridge.exposeInMainWorld('imusicAPI', {
     ipcRenderer.on('imusic:playlistImportProgress', handler)
     return () => ipcRenderer.removeListener('imusic:playlistImportProgress', handler)
   },
+
+  // ---- 客户端启动与版本上报环境信息（主进程采集，见 electron/clientIdentity.ts） ----
+  clientTelemetryInfo: () => ipcRenderer.invoke('imusic:clientTelemetryInfo'),
 })

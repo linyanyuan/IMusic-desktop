@@ -27,6 +27,7 @@ import { FocusView } from './views/FocusView'
 import { ProfileView } from './views/ProfileView'
 import { useAuth, useLibrary, useSettings } from './state/hooks'
 import { getServices } from './services/runtime'
+import { CLIENT_LAUNCH_DAILY_CHECK_INTERVAL_MS } from './services/clientLaunchTelemetry'
 import { songCover, toSong } from './state/songUtils'
 import { useShortcuts } from './state/shortcuts'
 import { UpdateDialog } from './components/UpdateDialog'
@@ -202,6 +203,7 @@ function Bootstrap({ onLogin }: { onLogin: () => void }) {
         /* 离线启动容忍 */
       } finally {
         markAuthBootstrapDone()
+        void getServices().clientLaunchTelemetry.reportColdStart()
       }
     })()
 
@@ -210,6 +212,7 @@ function Bootstrap({ onLogin }: { onLogin: () => void }) {
     }, BACKGROUND_UPDATE_CHECK_INTERVAL_MS)
 
     const tracker = getServices().listeningTelemetry
+    const launchTelemetry = getServices().clientLaunchTelemetry
     // /me 和曲库请求各自合并并发调用。初次同步失败后，联网、聚焦和轮询均可补拉。
     const checkSession = () => {
       const session = auth.sessionVersion
@@ -220,9 +223,13 @@ function Bootstrap({ onLogin }: { onLogin: () => void }) {
       }).catch((e) => console.warn('[Bootstrap] 会话复核或音乐库加载失败', e))
     }
     const sessionTimer = window.setInterval(checkSession, 30_000)
+    const launchTelemetryTimer = window.setInterval(() => {
+      void launchTelemetry.onForegroundOrOnline()
+    }, CLIENT_LAUNCH_DAILY_CHECK_INTERVAL_MS)
     const onOnline = () => {
       checkSession()
       tracker.onAppForeground()
+      void launchTelemetry.onForegroundOrOnline()
     }
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') tracker.onAppBackground()
@@ -237,6 +244,7 @@ function Bootstrap({ onLogin }: { onLogin: () => void }) {
     return () => {
       window.clearInterval(updateTimer)
       window.clearInterval(sessionTimer)
+      window.clearInterval(launchTelemetryTimer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('focus', checkSession)
       window.removeEventListener('online', onOnline)

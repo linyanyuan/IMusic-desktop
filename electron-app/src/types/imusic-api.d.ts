@@ -114,7 +114,20 @@ declare global {
           },
         ) => void,
       ) => () => void
+
+      // ---- 客户端启动与版本上报环境信息（主进程采集，见 electron/clientIdentity.ts） ----
+      clientTelemetryInfo: () => Promise<ClientTelemetryInfo>
     }
+  }
+
+  /** 主进程返回的客户端安装标识与运行环境信息（见 electron/clientIdentity.ts） */
+  interface ClientTelemetryInfo {
+    installId: string
+    appVersion: string
+    osVersion: string
+    arch: string
+    installType: 'nsis' | 'portable' | 'unknown'
+    isPackaged: boolean
   }
 
   /** 一条离线缓存记录（cache-index.json 的一项，见 electron/audioCache.ts） */

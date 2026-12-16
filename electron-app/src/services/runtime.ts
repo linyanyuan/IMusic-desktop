@@ -13,6 +13,7 @@ import { TasteSyncService } from './tasteSync'
 import { followedArtists } from './followedArtists'
 import { FollowedArtistsSyncService } from './followedArtistsSync'
 import { ListeningTracker } from './listeningTelemetry'
+import { ClientLaunchTelemetryService } from './clientLaunchTelemetry'
 
 export interface Services {
   settings: AppSettings
@@ -22,6 +23,7 @@ export interface Services {
   tasteSync: TasteSyncService
   followedArtistsSync: FollowedArtistsSyncService
   listeningTelemetry: ListeningTracker
+  clientLaunchTelemetry: ClientLaunchTelemetryService
 }
 
 function readTelemetryBaseUrl(): string | undefined {
@@ -29,6 +31,12 @@ function readTelemetryBaseUrl(): string | undefined {
   // 须显式包含 `/api` 前缀（如 `https://api.example.com/api`）；不回退未约定的 `VITE_API_URL`
   const raw = env?.['VITE_TELEMETRY_API_URL'] ?? ''
   return raw.trim() || undefined
+}
+
+function readTelemetryAllowUnpackaged(): boolean {
+  const env = (import.meta as { env?: Record<string, string | undefined> }).env
+  const raw = (env?.['VITE_TELEMETRY_ALLOW_UNPACKAGED'] ?? '').trim().toLowerCase()
+  return raw === '1' || raw === 'true'
 }
 
 let cached: Services | null = null
@@ -62,10 +70,16 @@ export function getServices(): Services {
   // 装配一次（不做成 React 生命周期对象），base url 默认复用 auth 的 AUTH_BASE_URL。
   const tasteSync = new TasteSyncService({ auth, preferences: tastePreferences })
   const followedArtistsSync = new FollowedArtistsSyncService({ auth, store: followedArtists })
+  const telemetryBaseUrl = readTelemetryBaseUrl()
   listeningTelemetry = new ListeningTracker({
     auth,
-    baseUrl: readTelemetryBaseUrl(),
+    baseUrl: telemetryBaseUrl,
     clientPlatform: 'desktop',
+  })
+  const clientLaunchTelemetry = new ClientLaunchTelemetryService({
+    auth,
+    baseUrl: telemetryBaseUrl,
+    allowUnpackaged: readTelemetryAllowUnpackaged(),
   })
 
   // ChKSz Key 池：设置页可配置多条 key，轮询分摊配额，失效（401/403/429）自动切换。
@@ -89,6 +103,7 @@ export function getServices(): Services {
     tasteSync,
     followedArtistsSync,
     listeningTelemetry,
+    clientLaunchTelemetry,
   }
   return cached
 }
