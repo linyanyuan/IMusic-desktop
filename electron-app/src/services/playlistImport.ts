@@ -12,6 +12,7 @@ import type { Song } from './models'
 import { songFromJson } from './models'
 import { NeteasePublicClient, normalizeNeteaseCover } from './netease'
 import { dedupeSongsById } from '../state/songUtils'
+import { formatUserError } from '../state/errorMessage'
 
 export type ImportPlatform = 'netease' | 'qq' | 'kugou'
 
@@ -424,7 +425,7 @@ async function runWithTimeout<T>(
     }
     throw new PlaylistImportError(
       'network_error',
-      `网络连接失败：${error instanceof Error ? error.message : String(error)}`,
+      formatUserError(error, '网络连接失败，请检查网络或代理设置后重试'),
     )
   } finally {
     clearTimeout(timer)

@@ -148,22 +148,44 @@ export function isPcdnMediaUrl(raw: string): boolean {
 }
 
 /**
- * 从候选里挑最可能可播的那个：标准 CDN > 其他非 PCDN > PCDN（挖到底也不空手）。
+ * 按可靠性对候选地址去重排序：标准 CDN > 其他非 PCDN > PCDN。
  */
-export function pickBestMediaUrl(urls: readonly string[]): string | null {
-  const valid = urls.map((u) => u.trim()).filter((u) => u !== '')
-  if (valid.length === 0) return null
+export function rankMediaUrls(urls: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const raw of urls) {
+    const trimmed = raw.trim()
+    if (trimmed === '' || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    unique.push(trimmed)
+  }
+  if (unique.length === 0) return []
 
   const isStandard = (u: string) => {
     const host = hostOf(u)
     return host !== '' && STANDARD_CDN_SUFFIXES.some((s) => host.endsWith(s))
   }
 
-  return (
-    valid.find((u) => isStandard(u) && !isPcdnMediaUrl(u)) ??
-    valid.find((u) => !isPcdnMediaUrl(u)) ??
-    valid[0]
-  )
+  const standard: string[] = []
+  const otherNonPcdn: string[] = []
+  const pcdn: string[] = []
+  for (const u of unique) {
+    if (isPcdnMediaUrl(u)) {
+      pcdn.push(u)
+    } else if (isStandard(u)) {
+      standard.push(u)
+    } else {
+      otherNonPcdn.push(u)
+    }
+  }
+  return [...standard, ...otherNonPcdn, ...pcdn]
+}
+
+/**
+ * 从候选里挑最可能可播的那个：标准 CDN > 其他非 PCDN > PCDN（挖到底也不空手）。
+ */
+export function pickBestMediaUrl(urls: readonly string[]): string | null {
+  return rankMediaUrls(urls)[0] ?? null
 }
 
 export interface BilibiliMusicProviderOptions {
@@ -750,8 +772,9 @@ export class BilibiliMusicProvider
       const playDataRaw = playJson?.['data']
       const playData = isRecord(playDataRaw) ? playDataRaw : null
 
-      // 移动端解析逻辑：优先 dash.audio，降级 durl
+      // 移动端解析逻辑：优先 dash.audio，降级 durl；同时按全局可靠性档位保留备用节点供播放层失败切换
       let url: string | null = null
+      const allCandidateUrls: string[] = []
 
       // 1. 尝试 dash.audio（高质量音频流）
       const dash = playData?.['dash']
@@ -773,7 +796,7 @@ export class BilibiliMusicProvider
             return bandwidthB - bandwidthA
           })
 
-          // 收集所有可用音频 URL
+          // 收集所有可用音频 URL（首个有效轨的最优节点为主链，其余按全局标准 CDN > 其他非 PCDN > PCDN 排备用链）
           for (const audio of audios) {
             const urls: string[] = [
               audio['baseUrl']?.toString() ?? '',
@@ -790,18 +813,17 @@ export class BilibiliMusicProvider
               }
             }
 
-            const validUrls = urls.filter((u) => u.trim() !== '')
-            if (validUrls.length === 0) continue
+            const ranked = rankMediaUrls(urls)
+            if (ranked.length === 0) continue
+            allCandidateUrls.push(...ranked)
 
-            // 优先标准 CDN，避开 PCDN（详见 isPcdnMediaUrl 处注释）
-            const preferredUrl = pickBestMediaUrl(validUrls)
-
-            if (preferredUrl != null && preferredUrl !== '') {
-              url = preferredUrl
-              console.log(
-                `[BilibiliMusicProvider] 从 dash.audio 获取 URL(${hostOf(url) || 'unknown'})`,
-              )
-              break
+            if (url == null) {
+              url = ranked[0] ?? null
+              if (url != null) {
+                console.log(
+                  `[BilibiliMusicProvider] 从 dash.audio 获取 URL(${hostOf(url) || 'unknown'})`,
+                )
+              }
             }
           }
         }
@@ -818,7 +840,9 @@ export class BilibiliMusicProvider
               ? (item['backup_url'] as unknown[]).map((v) => v?.toString() ?? '')
               : []),
           ])
-          url = pickBestMediaUrl(durlUrls)
+          const ranked = rankMediaUrls(durlUrls)
+          allCandidateUrls.push(...ranked)
+          url = ranked[0] ?? null
           console.log(
             `[BilibiliMusicProvider] 从 durl 获取 URL(${hostOf(url ?? '') || 'unknown'})`,
           )
@@ -835,6 +859,11 @@ export class BilibiliMusicProvider
         throw new Error(message)
       }
 
+      // 跨音轨全局按可靠性排序，保证其他音轨的标准 CDN 优先于主音轨的 PCDN 镜像
+      const fallbackUrls = rankMediaUrls(allCandidateUrls)
+        .filter((u) => u !== url)
+        .slice(0, 6)
+
       console.log('[BilibiliMusicProvider] getPlayUrl 成功')
       return playbackUrl(url, {
         headers: {
@@ -842,6 +871,7 @@ export class BilibiliMusicProvider
           'User-Agent': DEFAULT_HEADERS['User-Agent'] ?? '',
         },
         resolvedId: id,
+        ...(fallbackUrls.length > 0 ? { fallbackUrls } : {}),
       })
     } catch (e) {
       console.log(`[BilibiliMusicProvider] getPlayUrl 失败: ${e}`)

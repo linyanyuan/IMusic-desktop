@@ -44,7 +44,7 @@ function createAbortError(reason?: unknown): Error {
       ? reason
       : reason instanceof Error && reason.message.length > 0
         ? reason.message
-        : 'Download aborted'
+        : '下载已取消'
   const err = new Error(message)
   err.name = 'AbortError'
   return err
@@ -111,7 +111,7 @@ async function downloadWithRedirectValidation(
     let timer: ReturnType<typeof setTimeout> | undefined
     const armWatchdog = () => {
       if (timer !== undefined) clearTimeout(timer)
-      timer = setTimeout(() => controller.abort(new Error('download stalled')), STALL_TIMEOUT_MS)
+      timer = setTimeout(() => controller.abort(new Error('下载超时无响应')), STALL_TIMEOUT_MS)
     }
     const onExternalAbort = () => {
       controller.abort(createAbortError(task.signal?.reason))
@@ -135,11 +135,11 @@ async function downloadWithRedirectValidation(
       if (isRedirect(res.status)) {
         const location = res.headers.get('location')
         if (location == null || location === '') {
-          throw new Error(`redirect ${res.status} without Location`)
+          throw new Error(`重定向响应缺少目标地址（状态码 ${res.status}）`)
         }
         const next = new URL(location, url)
         if (next.protocol !== 'https:' && next.protocol !== 'http:') {
-          throw new Error(`refusing redirect to ${next.protocol}`)
+          throw new Error(`拒绝重定向到不安全协议：${next.protocol}`)
         }
         // 重定向响应体不会被读取：主动取消，避免 undici 连接泄漏
         await res.body?.cancel().catch(() => undefined)
@@ -148,10 +148,17 @@ async function downloadWithRedirectValidation(
       }
 
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} for ${url}`)
+        if (res.status === 401) throw new Error('下载无权限访问（状态码 401）')
+        if (res.status === 403) throw new Error('音源拒绝下载访问（状态码 403）')
+        if (res.status === 404) throw new Error('未找到音频资源（状态码 404）')
+        if (res.status === 429) throw new Error('下载请求过于频繁，请稍后再试（状态码 429）')
+        if (res.status >= 500) {
+          throw new Error(`音源服务暂时不可用（状态码 ${res.status}），请稍后重试`)
+        }
+        throw new Error(`下载请求失败（状态码 ${res.status}）`)
       }
       if (res.body == null) {
-        throw new Error('empty response body')
+        throw new Error('下载响应内容为空')
       }
 
       // 只有未压缩传输才能用 Content-Length 校验完整性（压缩会被自动解码，长度对不上）
@@ -213,7 +220,7 @@ async function downloadWithRedirectValidation(
         declaredLength > 0 &&
         bytes !== declaredLength
       ) {
-        throw new Error(`incomplete download: ${bytes}/${declaredLength} bytes for ${url}`)
+        throw new Error(`文件下载不完整（已下载 ${bytes}/${declaredLength} 字节）`)
       }
       return { bytes, finalUrl: url }
     } catch (err) {
@@ -228,7 +235,7 @@ async function downloadWithRedirectValidation(
       }
     }
   }
-  throw new Error(`too many redirects (> ${MAX_REDIRECTS})`)
+  throw new Error(`下载重定向次数过多（超过 ${MAX_REDIRECTS} 次）`)
 }
 
 function isRedirect(status: number): boolean {

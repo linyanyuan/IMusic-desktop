@@ -129,18 +129,29 @@ export interface PlaybackUrl {
   resolvedId: string
   /** 解析过程中发现的封面（如 ChKSz 163_music 返回的 picUrl） */
   coverUrl: string
+  /** 可选的同曲备用直链（如 B 站其他镜像 CDN / 备用音频轨），主链加载失败时自动切换 */
+  fallbackUrls?: string[]
 }
 
 export function playbackUrl(
   url: string,
   init?: Partial<Omit<PlaybackUrl, 'url'>>,
 ): PlaybackUrl {
+  const trimmedUrl = url.trim()
+  const fallbackUrls = [
+    ...new Set(
+      (init?.fallbackUrls ?? [])
+        .map((u) => u.trim())
+        .filter((u) => u !== '' && u !== trimmedUrl),
+    ),
+  ]
   return {
-    url,
+    url: trimmedUrl,
     headers: init?.headers ?? {},
     lyrics: init?.lyrics ?? '',
     resolvedId: init?.resolvedId ?? '',
     coverUrl: init?.coverUrl ?? '',
+    ...(fallbackUrls.length > 0 ? { fallbackUrls } : {}),
   }
 }
 

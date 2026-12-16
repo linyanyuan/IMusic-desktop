@@ -484,6 +484,17 @@ test('错误映射：仅 ChKSz 密钥/未启用/未授权映射为 CHKSZ_KEY_MIS
 
   await runSearch(
     async () => {
+      throw '搜索服务开小差了'
+    },
+    'x',
+    MusicSearchScope.All,
+    1,
+    false,
+  )
+  assert.equal(getSearchState().error, '搜索服务开小差了', '非 Error 中文字符串也要保留')
+
+  await runSearch(
+    async () => {
       throw 'plain string failure'
     },
     'x',
@@ -491,7 +502,7 @@ test('错误映射：仅 ChKSz 密钥/未启用/未授权映射为 CHKSZ_KEY_MIS
     1,
     false,
   )
-  assert.equal(getSearchState().error, 'plain string failure', '非 Error 也要转成字符串')
+  assert.equal(getSearchState().error, '搜索失败，请稍后重试', '纯英文异常不得直接暴露给用户')
 
   // 加载更多遇到 ChkszApiKeyMissingError 时写入 loadMoreError，保持首屏结果与 error=null
   await runSearch(async () => [song('1')], 'x', MusicSearchScope.All, 1, false)

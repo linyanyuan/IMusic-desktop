@@ -22,6 +22,7 @@
 import { useSyncExternalStore } from 'react'
 import { ChkszApiKeyMissingError } from '../services/chksz'
 import { MusicSearchScope, type MusicSearchScope as Scope, type Song } from '../services/models'
+import { formatUserError } from './errorMessage'
 
 export type SearchTabId = 'all' | 'song' | 'artist' | 'playlist'
 
@@ -197,11 +198,12 @@ export const CHKSZ_KEY_MISSING = 'CHKSZ_KEY_MISSING'
 const KEY_CONFIG_ERROR_RE =
   /未配置.*(?:密钥|api\s*key)|ChKSz\s*未启用|密钥无效|未授权|invalid\s*api\s*key|api\s*key/i
 
-/** 仅在明确属于 ChKSz 密钥/未启用/未授权配置问题时映射为哨兵值，其余错误原样展示 */
+/** 仅在明确属于 ChKSz 密钥/未启用/未授权配置问题时映射为哨兵值，其余错误统一转为中文提示 */
 export function mapSearchError(error: unknown): string {
   if (error instanceof ChkszApiKeyMissingError) return CHKSZ_KEY_MISSING
   const message = error instanceof Error ? error.message : String(error)
-  return KEY_CONFIG_ERROR_RE.test(message) ? CHKSZ_KEY_MISSING : message
+  if (KEY_CONFIG_ERROR_RE.test(message)) return CHKSZ_KEY_MISSING
+  return formatUserError(error, '搜索失败，请稍后重试')
 }
 
 /**

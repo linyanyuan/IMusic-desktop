@@ -1,17 +1,17 @@
 /**
- * 设置页 —— 左侧分组粘性导航 + 右侧卡片区（账号与外观 / 音源与音质 / 下载与缓存 / 歌词与快捷键 / 口味与关于）。
- * 所有改动立即写 localStorage（与 Dart 侧 key 一致）并即时生效。
+ * 设置页 —— 左侧 4 组平铺导航 + 右侧 macOS 分组列表面板。
+ * 遵循克制、零冗余小字原则：左标签右控件，1px 细线分隔，改动即时生效。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ComponentType, ReactNode } from 'react'
 import {
   AlertCircle,
+  ArrowRight,
   Camera,
   Check,
   Disc3,
   FolderOpen,
-  HardDrive,
   Loader2,
   LogOut,
   Monitor,
@@ -36,6 +36,10 @@ import { BUILD_TIME_CHKSZ_API_KEY, type ThemeMode } from '../services/appSetting
 import { CHKSZ_DAILY_QUOTA_PER_KEY, CHKSZ_KEY_COOLDOWN_MS } from '../services/chkszKeyPool'
 import type { DownloadQuality } from '../services/models'
 import { formatBytes } from '../state/format'
+import { formatUserError } from '../state/errorMessage'
+import { formatCacheDirectorySwitchMessage } from '../state/offlineCache'
+import { refreshCompletedDownloads } from '../state/downloadManager'
+import { DeskRoute, useOptionalRoute } from '../state/route'
 import { argbToCss } from '../state/color'
 import {
   checkForUpdate,
@@ -49,22 +53,20 @@ import {
 const LYRICS_FONT_MIN = 16
 const LYRICS_FONT_MAX = 32
 
-type SettingsGroupId = 'account' | 'source' | 'storage' | 'lyrics' | 'about'
+type SettingsGroupId = 'account' | 'source' | 'lyrics' | 'about'
 
 interface SettingsNavItem {
   id: SettingsGroupId
   label: string
-  description: string
   icon: ComponentType<{ size?: number; strokeWidth?: number; className?: string }>
 }
 
 /** 左侧分组目录定义：顺序与右侧区块一一对应 */
 const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
-  { id: 'account', label: '账号与外观', description: '账号同步与浅/深色主题', icon: UserCircle2 },
-  { id: 'source', label: '音源与音质', description: 'ChKSz Key 池与下载音质', icon: Disc3 },
-  { id: 'storage', label: '下载与缓存', description: '保存目录与自动清理策略', icon: HardDrive },
-  { id: 'lyrics', label: '歌词与快捷键', description: '桌面歌词、外观预览与热键', icon: Type },
-  { id: 'about', label: '口味与关于', description: '个性推荐偏好与版本更新', icon: Sparkles },
+  { id: 'account', label: '账号与外观', icon: UserCircle2 },
+  { id: 'source', label: '音源与下载', icon: Disc3 },
+  { id: 'lyrics', label: '歌词与快捷键', icon: Type },
+  { id: 'about', label: '偏好与关于', icon: Sparkles },
 ]
 
 /** 外观三选一 —— 直接对应 AppSettings.setThemeMode */
@@ -78,11 +80,10 @@ const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string }> = [
 const DOWNLOAD_QUALITY_OPTIONS: Array<{
   value: DownloadQuality
   label: string
-  hint: string
 }> = [
-  { value: 'lossless', label: '无损 FLAC', hint: '优先无损音质' },
-  { value: 'high', label: '极高 320k', hint: '高码率均衡' },
-  { value: 'standard', label: '标准 128k', hint: '更省存储空间' },
+  { value: 'lossless', label: '无损 FLAC' },
+  { value: 'high', label: '极高 320k' },
+  { value: 'standard', label: '标准 128k' },
 ]
 
 /** 歌词颜色预设（Dart ARGB int，与 AppSettings 存储一致） */
@@ -113,33 +114,28 @@ function findScrollContainer(element: HTMLElement | null): HTMLElement | null {
   return null
 }
 
-function GroupHeader({ title, subtitle }: { title: string; subtitle: string }) {
+function GroupHeader({ title }: { title: string }) {
   return (
-    <div className="flex items-baseline justify-between gap-2 px-1">
-      <h2 className="text-[13px] font-semibold text-primary">{title}</h2>
-      <span className="text-[11.5px] text-secondary">{subtitle}</span>
+    <h2 className="px-1 text-[13px] font-semibold text-secondary">{title}</h2>
+  )
+}
+
+function GroupedPanel({ children }: { children: ReactNode }) {
+  return (
+    <div className="divide-y divide-subtle/70 rounded-xl border border-subtle bg-card">
+      {children}
     </div>
   )
 }
 
-function Section({
-  title,
-  description,
+function PanelRow({
   children,
+  className = '',
 }: {
-  title: string
-  description?: string
   children: ReactNode
+  className?: string
 }) {
-  return (
-    <section className="rounded-2xl border border-subtle bg-card/70 p-5 backdrop-blur-xl">
-      <h3 className="text-[15px] font-semibold text-primary">{title}</h3>
-      {description != null && (
-        <p className="mt-1 text-[12px] leading-5 text-secondary">{description}</p>
-      )}
-      <div className="mt-4 space-y-4">{children}</div>
-    </section>
-  )
+  return <section className={`px-5 py-4 ${className}`}>{children}</section>
 }
 
 function TextInput({
@@ -164,7 +160,7 @@ function TextInput({
       aria-label={ariaLabel}
       placeholder={placeholder}
       onChange={(e) => onChange(e.target.value)}
-      className={`rounded-lg border border-subtle bg-card/80 px-3 py-2 text-[13px] text-primary outline-none transition-colors placeholder:text-secondary focus:border-accent/60 ${className}`}
+      className={`h-9 rounded-lg border border-subtle bg-bg-main px-3 text-[13px] text-primary outline-none transition-colors placeholder:text-secondary focus:border-accent/60 ${className}`}
     />
   )
 }
@@ -173,13 +169,15 @@ function Button({
   children,
   onClick,
   variant = 'default',
+  type = 'button',
   disabled,
   ariaLabel,
   dataTestId,
 }: {
   children: ReactNode
-  onClick: () => void
+  onClick?: () => void
   variant?: 'default' | 'primary' | 'danger'
+  type?: 'button' | 'submit'
   disabled?: boolean
   ariaLabel?: string
   dataTestId?: string
@@ -189,15 +187,15 @@ function Button({
       ? 'bg-accent text-white hover:bg-accent-hover'
       : variant === 'danger'
         ? 'border border-accent/40 text-accent hover:bg-accent/8'
-        : 'border border-subtle text-primary hover:bg-hover'
+        : 'border border-subtle bg-bg-main text-primary hover:bg-hover'
   return (
     <button
-      type="button"
+      type={type}
       aria-label={ariaLabel}
       data-testid={dataTestId}
       disabled={disabled}
       onClick={onClick}
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12.5px] font-medium transition-colors disabled:opacity-40 ${tone}`}
+      className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-[13px] font-medium transition-colors disabled:opacity-40 ${tone}`}
     >
       {children}
     </button>
@@ -241,7 +239,6 @@ export function SettingsView() {
   const groupRefs = useRef<Record<SettingsGroupId, HTMLDivElement | null>>({
     account: null,
     source: null,
-    storage: null,
     lyrics: null,
     about: null,
   })
@@ -473,18 +470,21 @@ export function SettingsView() {
       .finally(() => setCheckingKey((current) => (current === key ? null : current)))
   }, [settings])
 
-  // ---- 缓存与下载目录 ----
+  // ---- 下载目录 ----
+  const optionalRoute = useOptionalRoute()
   const [cacheDirInput, setCacheDirInput] = useState(snapshot.cacheDirectory)
   const [cacheInfo, setCacheInfo] = useState<{ fileCount: number; totalBytes: number; directory: string } | null>(null)
   const [cacheMessage, setCacheMessage] = useState<string | null>(null)
   const [cacheBusy, setCacheBusy] = useState(false)
 
-  const refreshCacheInfo = useCallback(async () => {
+  const refreshCacheInfo = useCallback(async (opts?: { silentError?: boolean }) => {
     try {
       const info = await window.imusicAPI?.cacheStats()
       if (info != null) setCacheInfo(info)
     } catch (e) {
-      setCacheMessage(`读取缓存信息失败：${e instanceof Error ? e.message : String(e)}`)
+      if (opts?.silentError !== true) {
+        setCacheMessage(`读取下载目录信息失败：${formatUserError(e, '请稍后重试')}`)
+      }
     }
   }, [])
 
@@ -492,74 +492,73 @@ export function SettingsView() {
     void refreshCacheInfo()
   }, [refreshCacheInfo])
 
+  useEffect(() => {
+    setCacheDirInput(snapshot.cacheDirectory)
+  }, [snapshot.cacheDirectory])
+
   const applyCacheDirectory = useCallback(
     async (value: string) => {
-      settings.setCacheDirectory(value)
-      setCacheDirInput(value)
+      if (cacheBusy) return
+      const trimmed = value.trim()
+      setCacheBusy(true)
+      setCacheMessage('正在切换下载目录并迁移已下载歌曲…')
       try {
-        const effective = await window.imusicAPI?.cacheSetDirectory(
-          value.trim() === '' ? null : value.trim(),
-        )
-        setCacheMessage(effective != null ? `缓存目录已切换到 ${effective}` : '缓存目录已切换')
-        await refreshCacheInfo()
+        const api = window.imusicAPI
+        if (api?.cacheSwitchDirectory != null) {
+          const result = await api.cacheSwitchDirectory(trimmed === '' ? null : trimmed)
+          settings.setCacheDirectory(trimmed)
+          setCacheDirInput(trimmed)
+          setCacheMessage(formatCacheDirectorySwitchMessage(result))
+        } else {
+          const effective = await api?.cacheSetDirectory(trimmed === '' ? null : trimmed)
+          settings.setCacheDirectory(trimmed)
+          setCacheDirInput(trimmed)
+          setCacheMessage(effective != null ? `下载目录已切换至 ${effective}` : '下载目录已切换')
+        }
+        await Promise.all([refreshCacheInfo({ silentError: true }), refreshCompletedDownloads()])
       } catch (e) {
-        setCacheMessage(`切换缓存目录失败：${e instanceof Error ? e.message : String(e)}`)
+        setCacheMessage(`切换下载目录失败：${formatUserError(e, '请稍后重试')}`)
+      } finally {
+        setCacheBusy(false)
       }
     },
-    [refreshCacheInfo, settings],
+    [cacheBusy, refreshCacheInfo, settings],
   )
 
   const pickCacheDirectory = useCallback(async () => {
+    if (cacheBusy) return
     try {
       const picked = await window.imusicAPI?.cachePickDirectory?.()
       if (picked != null && picked.trim() !== '') {
         await applyCacheDirectory(picked)
       }
     } catch (e) {
-      setCacheMessage(`选择文件夹失败：${e instanceof Error ? e.message : String(e)}`)
+      setCacheMessage(`选择文件夹失败：${formatUserError(e, '请稍后重试')}`)
     }
-  }, [applyCacheDirectory])
+  }, [applyCacheDirectory, cacheBusy])
 
   const openCacheDirectory = useCallback(async () => {
     try {
       const ok = await window.imusicAPI?.cacheOpenDirectory?.()
       if (ok === false) {
-        setCacheMessage('无法打开当前缓存目录')
+        setCacheMessage('无法打开当前下载目录')
       }
     } catch (e) {
-      setCacheMessage(`打开目录失败：${e instanceof Error ? e.message : String(e)}`)
+      setCacheMessage(`打开目录失败：${formatUserError(e, '请稍后重试')}`)
     }
   }, [])
-
-  const clearCache = useCallback(async () => {
-    setCacheBusy(true)
-    try {
-      const result = await window.imusicAPI?.cacheClear()
-      setCacheMessage(
-        result != null
-          ? `已清理 ${result.removed} 个文件，释放 ${formatBytes(result.freedBytes)}`
-          : '已清理缓存',
-      )
-      await refreshCacheInfo()
-    } catch (e) {
-      setCacheMessage(`清理缓存失败：${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setCacheBusy(false)
-    }
-  }, [refreshCacheInfo])
 
   const user = auth.user
   const downloadQuality: DownloadQuality = snapshot.downloadQuality ?? 'lossless'
 
-  // ChKSz 状态文案：池为空时 runtime 会回落到构建期内置 key（有则可用），
-  // 所以只有「池空且无内置 key」才是真的关闭该音源。平铺 if/else 不用嵌套三元。
+  // ChKSz 简洁状态标签（避免括号堆叠废话）
   let chkszStatusText: string
   if (snapshot.chkszApiKeys.length > 0) {
-    chkszStatusText = `已配置 ${snapshot.chkszApiKeys.length} 个 Key（轮询使用，失效自动切换）`
+    chkszStatusText = `${snapshot.chkszApiKeys.length} 个 Key 轮询中`
   } else if (BUILD_TIME_CHKSZ_API_KEY.trim() !== '') {
-    chkszStatusText = '池为空，当前使用构建期内置 Key'
+    chkszStatusText = '使用内置 Key'
   } else {
-    chkszStatusText = '未配置（网易云音源已关闭）'
+    chkszStatusText = '未配置'
   }
 
   // 同步状态文案：pending 表示「本地已保存、还没传上去」，不能显示成「已同步」。
@@ -581,19 +580,16 @@ export function SettingsView() {
   const lyricsPreviewColor = argbToCss(snapshot.lyricsColorValue)
 
   return (
-    <div ref={containerRef} className="mx-auto w-full max-w-[940px] space-y-5 px-2 py-2">
-      <header className="space-y-1 px-1">
-        <h1 className="text-[22px] font-semibold tracking-tight text-primary">设置</h1>
-        <p className="text-[12.5px] text-secondary">
-          配置账号、音源音质、下载缓存与歌词外观，所有改动即时生效。
-        </p>
+    <div ref={containerRef} className="mx-auto w-full max-w-[880px] space-y-6 px-2 py-2">
+      <header className="px-1">
+        <h1 className="text-[24px] font-semibold tracking-tight text-primary">设置</h1>
       </header>
 
-      <div className="flex items-start gap-6">
-        {/* 左侧分组粘性导航 */}
+      <div className="flex items-start gap-8">
+        {/* 左侧平铺分组导航（无多余外框与伪毛玻璃） */}
         <nav
           aria-label="设置分组导航"
-          className="sticky top-0 w-[176px] shrink-0 self-start rounded-2xl border border-subtle bg-card/70 p-2 backdrop-blur-xl"
+          className="sticky top-4 w-[168px] shrink-0 self-start"
         >
           <ul className="space-y-1">
             {SETTINGS_NAV_ITEMS.map((item) => {
@@ -606,13 +602,13 @@ export function SettingsView() {
                     data-testid={`settings-nav-${item.id}`}
                     aria-current={active ? 'location' : undefined}
                     onClick={() => scrollToGroup(item.id)}
-                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] transition-colors ${
+                    className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-left text-[13px] transition-colors ${
                       active
                         ? 'bg-accent/10 font-medium text-accent'
                         : 'text-secondary hover:bg-hover hover:text-primary'
                     }`}
                   >
-                    <Icon size={15} strokeWidth={1.85} className="shrink-0" />
+                    <Icon size={16} strokeWidth={1.75} className="shrink-0" />
                     <span className="truncate">{item.label}</span>
                   </button>
                 </li>
@@ -621,8 +617,8 @@ export function SettingsView() {
           </ul>
         </nav>
 
-        {/* 右侧分组卡片区（全部渲染 + 平滑滚动锚点，完整兼容所有单测与桌面端快速浏览） */}
-        <div className="min-w-0 flex-1 space-y-7">
+        {/* 右侧分组列表面板 */}
+        <div className="min-w-0 flex-1 space-y-8">
           {/* 1. 账号与外观 */}
           <div
             id="settings-group-account"
@@ -630,578 +626,570 @@ export function SettingsView() {
             ref={(el) => {
               groupRefs.current.account = el
             }}
-            className="scroll-mt-4 space-y-4"
+            className="scroll-mt-4 space-y-2"
           >
-            <GroupHeader title="账号与外观" subtitle="云端歌单同步与界面主题" />
-
-            {/* 账号 */}
-            <Section title="账号" description="登录后可在多端同步歌单与收藏（后端与移动端共用）。">
-              {user != null ? (
-                <div className="space-y-2">
-                  <div className="flex items-center gap-3">
-                    {/* 头像：点击更换（hover 浮出相机遮罩） */}
-                    <button
-                      type="button"
-                      aria-label="更换头像"
-                      title="更换头像"
-                      disabled={avatarBusy}
-                      onClick={() => avatarInputRef.current?.click()}
-                      className="group relative h-11 w-11 shrink-0 rounded-full"
-                    >
-                      <UserAvatar user={user} size={44} />
-                      <span className="absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition-opacity group-hover:opacity-100">
-                        {avatarBusy ? (
-                          <Loader2 size={14} strokeWidth={2} className="animate-spin" />
-                        ) : (
-                          <Camera size={14} strokeWidth={2} />
-                        )}
-                      </span>
-                    </button>
-                    <input
-                      ref={avatarInputRef}
-                      type="file"
-                      accept="image/*"
-                      data-testid="avatar-file-input"
-                      className="hidden"
-                      onChange={(e) => {
-                        void onAvatarFile(e.target.files?.[0])
-                        e.target.value = '' // 允许重选同一文件
-                      }}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[13.5px] font-medium text-primary">
-                        {user.nickname || user.username}
-                      </div>
-                      <div className="truncate text-[12px] text-secondary">@{user.username}</div>
-                    </div>
-                    <Button onClick={() => void logout()} disabled={authBusy} ariaLabel="退出登录">
-                      <LogOut size={14} strokeWidth={1.75} />
-                      退出登录
-                    </Button>
-                  </div>
-                  {avatarMessage != null && (
-                    <p className="text-[12px] text-secondary">{avatarMessage}</p>
-                  )}
-                </div>
-              ) : (
-                <>
-                  <div className="flex gap-1 rounded-lg bg-hover p-1">
-                    {(['login', 'register'] as const).map((m) => (
+            <GroupHeader title="账号与外观" />
+            <GroupedPanel>
+              {/* 账号 */}
+              <PanelRow className="space-y-3">
+                <h3 className="text-[14px] font-medium text-primary">账号</h3>
+                {user != null ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-3">
                       <button
-                        key={m}
                         type="button"
-                        aria-label={m === 'login' ? '登录' : '注册'}
-                        onClick={() => {
-                          setMode(m)
-                          setAuthError(null)
-                          setAuthMessage(null)
+                        aria-label="更换头像"
+                        title="更换头像"
+                        disabled={avatarBusy}
+                        onClick={() => avatarInputRef.current?.click()}
+                        className="group relative h-11 w-11 shrink-0 rounded-full"
+                      >
+                        <UserAvatar user={user} size={44} />
+                        <span className="absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition-opacity group-hover:opacity-100">
+                          {avatarBusy ? (
+                            <Loader2 size={14} strokeWidth={1.75} className="animate-spin" />
+                          ) : (
+                            <Camera size={14} strokeWidth={1.75} />
+                          )}
+                        </span>
+                      </button>
+                      <input
+                        ref={avatarInputRef}
+                        type="file"
+                        accept="image/*"
+                        data-testid="avatar-file-input"
+                        className="hidden"
+                        onChange={(e) => {
+                          void onAvatarFile(e.target.files?.[0])
+                          e.target.value = ''
                         }}
-                        className={`flex-1 rounded-md py-1.5 text-[12.5px] font-medium transition-colors ${
-                          mode === m ? 'bg-card text-primary shadow-sm' : 'text-secondary'
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[14px] font-medium text-primary">
+                          {user.nickname || user.username}
+                        </div>
+                        <div className="truncate text-[12px] text-secondary">@{user.username}</div>
+                      </div>
+                      <Button onClick={() => void logout()} disabled={authBusy} ariaLabel="退出登录">
+                        <LogOut size={14} strokeWidth={1.75} />
+                        退出登录
+                      </Button>
+                    </div>
+                    {avatarMessage != null && (
+                      <p className="text-[12px] text-secondary">{avatarMessage}</p>
+                    )}
+                  </div>
+                ) : (
+                  <form
+                    className="space-y-3"
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      void submitAuth()
+                    }}
+                  >
+                    <div className="inline-flex gap-1 rounded-lg bg-fill p-1">
+                      {(['login', 'register'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          aria-label={m === 'login' ? '登录' : '注册'}
+                          onClick={() => {
+                            setMode(m)
+                            setAuthError(null)
+                            setAuthMessage(null)
+                          }}
+                          className={`rounded-md px-4 py-1 text-[13px] font-medium transition-colors ${
+                            mode === m ? 'bg-card text-primary shadow-sm' : 'text-secondary hover:text-primary'
+                          }`}
+                        >
+                          {m === 'login' ? '登录' : '注册'}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <TextInput
+                        value={username}
+                        onChange={setUsername}
+                        placeholder="账号"
+                        ariaLabel="账号"
+                        className="min-w-[160px] flex-1"
+                      />
+                      <TextInput
+                        value={password}
+                        onChange={setPassword}
+                        type="password"
+                        placeholder="密码"
+                        ariaLabel="密码"
+                        className="min-w-[160px] flex-1"
+                      />
+                      {mode === 'register' && (
+                        <TextInput
+                          value={nickname}
+                          onChange={setNickname}
+                          placeholder="昵称（可选）"
+                          ariaLabel="昵称"
+                          className="min-w-[160px] flex-1"
+                        />
+                      )}
+                      <Button
+                        variant="primary"
+                        type="submit"
+                        disabled={authBusy}
+                        ariaLabel="提交账号表单"
+                      >
+                        {authBusy ? '处理中…' : mode === 'login' ? '登录' : '注册'}
+                      </Button>
+                    </div>
+                  </form>
+                )}
+                {authError != null && <p role="alert" className="text-[12px] text-accent">{authError}</p>}
+                {authMessage != null && (
+                  <p className="text-[12px] text-secondary">{authMessage}</p>
+                )}
+              </PanelRow>
+
+              {/* 外观：左标签右分段控件 */}
+              <PanelRow className="flex flex-wrap items-center justify-between gap-4">
+                <h3 className="text-[14px] font-medium text-primary">外观</h3>
+                <div
+                  className="inline-flex w-[264px] gap-1 rounded-lg bg-fill p-1"
+                  role="radiogroup"
+                  aria-label="外观主题"
+                >
+                  {THEME_OPTIONS.map((option) => {
+                    const active = snapshot.themeMode === option.mode
+                    return (
+                      <button
+                        key={option.mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-theme-mode={option.mode}
+                        onClick={() => settings.setThemeMode(option.mode)}
+                        className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-[13px] font-medium transition-colors ${
+                          active ? 'bg-card text-primary shadow-sm' : 'text-secondary hover:text-primary'
                         }`}
                       >
-                        {m === 'login' ? '登录' : '注册'}
+                        {option.mode === 'light' ? (
+                          <Sun size={14} strokeWidth={1.75} />
+                        ) : option.mode === 'dark' ? (
+                          <Moon size={14} strokeWidth={1.75} />
+                        ) : (
+                          <Monitor size={14} strokeWidth={1.75} />
+                        )}
+                        {option.label}
                       </button>
-                    ))}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <TextInput
-                      value={username}
-                      onChange={setUsername}
-                      placeholder="账号"
-                      ariaLabel="账号"
-                      className="min-w-[180px] flex-1"
-                    />
-                    <TextInput
-                      value={password}
-                      onChange={setPassword}
-                      type="password"
-                      placeholder="密码"
-                      ariaLabel="密码"
-                      className="min-w-[180px] flex-1"
-                    />
-                    {mode === 'register' && (
-                      <TextInput
-                        value={nickname}
-                        onChange={setNickname}
-                        placeholder="昵称（可选）"
-                        ariaLabel="昵称"
-                        className="min-w-[180px] flex-1"
-                      />
-                    )}
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <Button
-                      variant="primary"
-                      onClick={() => void submitAuth()}
-                      disabled={authBusy}
-                      ariaLabel="提交账号表单"
-                    >
-                      {authBusy ? '处理中…' : mode === 'login' ? '登录' : '注册并登录'}
-                    </Button>
-                    {authMessage != null && (
-                      <span className="text-[12px] text-secondary">{authMessage}</span>
-                    )}
-                  </div>
-                </>
-              )}
-              {authError != null && <p role="alert" className="text-[12px] text-accent">{authError}</p>}
-              {user != null && authMessage != null && (
-                <p className="text-[12px] text-secondary">{authMessage}</p>
-              )}
-            </Section>
-
-            {/* 外观 —— 主题切换（浅色 / 深色 / 跟随系统），改动立即生效并持久保存 */}
-            <Section
-              title="外观"
-              description="切换浅色 / 深色主题，或跟随系统设置；改动立即生效，重启后保持。"
-            >
-              <div
-                className="flex gap-1 rounded-lg bg-hover p-1"
-                role="radiogroup"
-                aria-label="外观主题"
-              >
-                {THEME_OPTIONS.map((option) => {
-                  const active = snapshot.themeMode === option.mode
-                  return (
-                    <button
-                      key={option.mode}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      data-theme-mode={option.mode}
-                      onClick={() => settings.setThemeMode(option.mode)}
-                      className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-[12.5px] font-medium transition-colors ${
-                        active ? 'bg-card text-primary shadow-sm' : 'text-secondary hover:text-primary'
-                      }`}
-                    >
-                      {option.mode === 'light' ? (
-                        <Sun size={14} strokeWidth={1.75} />
-                      ) : option.mode === 'dark' ? (
-                        <Moon size={14} strokeWidth={1.75} />
-                      ) : (
-                        <Monitor size={14} strokeWidth={1.75} />
-                      )}
-                      {option.label}
-                    </button>
-                  )
-                })}
-              </div>
-            </Section>
+                    )
+                  })}
+                </div>
+              </PanelRow>
+            </GroupedPanel>
           </div>
 
-          {/* 2. 音源与音质 */}
+          {/* 2. 音源与下载 */}
           <div
             id="settings-group-source"
             data-settings-group="source"
             ref={(el) => {
               groupRefs.current.source = el
             }}
-            className="scroll-mt-4 space-y-4"
+            className="scroll-mt-4 space-y-2"
           >
-            <GroupHeader title="音源与音质" subtitle="多 Key 池分摊额度与默认下载档位" />
-
-            {/* ChKSz Key 池 */}
-            <Section
-              title="ChKSz 音源"
-              description={`用于网易云高音质与播放直链解析。每个 Key 每日 ${CHKSZ_DAILY_QUOTA_PER_KEY} 次额度，常规搜索优先免额度快源；可添加多条 Key 轮询分摊，单条失效后冷却 ${
-                CHKSZ_KEY_COOLDOWN_MS / 1000
-              } 秒自动切换。池为空时若有构建期内置 Key 则自动兜底，增删立即生效。`}
-            >
-              <div className="rounded-xl border border-subtle bg-fill/70 px-3.5 py-2.5 text-[12px] leading-5 text-secondary">
-                配额说明：每个 Key 每日 <span className="font-medium text-primary">{CHKSZ_DAILY_QUOTA_PER_KEY}</span>{' '}
-                次额度，常规搜索优先免额度快源，多 Key 自动轮询分摊。
-              </div>
-
-              {snapshot.chkszApiKeys.length === 0 ? (
-                <p className="text-[12px] text-secondary">还没有 Key，在下方输入框添加。</p>
-              ) : (
-                <ul className="space-y-1.5">
-                  {snapshot.chkszApiKeys.map((key) => {
-                    const check = keyChecks[key]
-                    const checking = checkingKey === key
+            <GroupHeader title="音源与下载" />
+            <GroupedPanel>
+              {/* 下载音质：左标签右分段控件 */}
+              <PanelRow className="flex flex-wrap items-center justify-between gap-4">
+                <h3 className="text-[14px] font-medium text-primary">下载音质</h3>
+                <div
+                  className="inline-flex w-[320px] gap-1 rounded-lg bg-fill p-1"
+                  role="radiogroup"
+                  aria-label="下载默认音质"
+                >
+                  {DOWNLOAD_QUALITY_OPTIONS.map((option) => {
+                    const active = downloadQuality === option.value
                     return (
-                      <li key={key} className="rounded-lg border border-subtle bg-fill/60 px-3 py-2">
-                        <div className="flex items-center gap-2">
-                          <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-primary">
-                            {maskChkszKey(key)}
-                          </span>
-                          <Button
-                            ariaLabel={`验证 Key ${maskChkszKey(key)}`}
-                            disabled={checking}
-                            onClick={() => checkChkszKey(key)}
-                          >
-                            {checking ? (
-                              <Loader2 size={14} className="animate-spin" />
-                            ) : (
-                              <PlugZap size={14} strokeWidth={1.75} />
-                            )}
-                            验证
-                          </Button>
-                          <Button
-                            variant="danger"
-                            ariaLabel={`删除 Key ${maskChkszKey(key)}`}
-                            onClick={() => removeChkszKey(key)}
-                          >
-                            <Trash2 size={14} strokeWidth={1.75} />
-                            删除
-                          </Button>
-                        </div>
-                        {check != null && (
-                          <p
-                            data-chksz-check={check.ok ? 'ok' : 'fail'}
-                            className={`mt-1 flex items-center gap-1.5 text-[12px] ${
-                              check.ok ? 'text-primary' : 'text-accent'
-                            }`}
-                          >
-                            {check.ok ? (
-                              <Check size={13} strokeWidth={2} />
-                            ) : (
-                              <AlertCircle size={13} strokeWidth={2} />
-                            )}
-                            {check.message}
-                          </p>
-                        )}
-                      </li>
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-testid={`download-quality-${option.value}`}
+                        onClick={() => settings.setDownloadQuality(option.value)}
+                        className={`flex-1 rounded-md py-1.5 text-[13px] font-medium transition-colors ${
+                          active ? 'bg-card text-primary shadow-sm' : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        {option.label}
+                      </button>
                     )
                   })}
-                </ul>
-              )}
+                </div>
+              </PanelRow>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <TextInput
-                  value={apiKeyInput}
-                  onChange={(v) => {
-                    setApiKeyInput(v)
-                    setKeyNotice(null)
-                  }}
-                  placeholder="chksz_..."
-                  ariaLabel="ChKSz API Key"
-                  className="min-w-[260px] flex-1 font-mono"
-                />
-                <Button variant="primary" ariaLabel="添加 ChKSz Key" onClick={addChkszKey}>
-                  添加
-                </Button>
-              </div>
-              <p className="text-[11.5px] text-secondary">
-                当前状态：
-                {chkszStatusText}
-                {keyNotice != null && <span className="ml-1 text-accent">{keyNotice}</span>}
-              </p>
-            </Section>
-
-            {/* 下载默认音质 */}
-            <Section
-              title="下载默认音质"
-              description="离线下载与本地缓存优先按所选音质获取，目标音源不支持时自动逐级降级。"
-            >
-              <div
-                className="flex gap-1 rounded-lg bg-hover p-1"
-                role="radiogroup"
-                aria-label="下载默认音质"
-              >
-                {DOWNLOAD_QUALITY_OPTIONS.map((option) => {
-                  const active = downloadQuality === option.value
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      data-testid={`download-quality-${option.value}`}
-                      onClick={() => settings.setDownloadQuality(option.value)}
-                      className={`flex flex-1 flex-col items-center justify-center rounded-md px-2 py-2 text-center transition-colors ${
-                        active ? 'bg-card text-primary shadow-sm' : 'text-secondary hover:text-primary'
-                      }`}
+              {/* 下载目录 */}
+              <PanelRow className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <h3 className="text-[14px] font-medium text-primary">下载目录</h3>
+                    <span
+                      data-testid="cache-usage"
+                      className="text-[12px] tabular-nums text-secondary"
                     >
-                      <span className="text-[12.5px] font-medium">{option.label}</span>
-                      <span className="mt-0.5 text-[11px] text-secondary">{option.hint}</span>
+                      {cacheInfo != null
+                        ? `${cacheInfo.fileCount} 首 · ${formatBytes(cacheInfo.totalBytes)}`
+                        : '统计中…'}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="刷新下载目录统计"
+                      onClick={() => void refreshCacheInfo()}
+                      className="text-secondary transition-colors hover:text-primary"
+                    >
+                      <RefreshCw size={13} strokeWidth={1.75} />
                     </button>
-                  )
-                })}
-              </div>
-            </Section>
-          </div>
+                  </div>
+                  {optionalRoute != null && (
+                    <button
+                      type="button"
+                      aria-label="前往本地与下载管理"
+                      data-testid="settings-open-downloads"
+                      onClick={() => optionalRoute.go(DeskRoute.Downloads)}
+                      className="inline-flex items-center gap-1 text-[13px] font-medium text-accent transition-opacity hover:opacity-80"
+                    >
+                      本地与下载
+                      <ArrowRight size={14} strokeWidth={1.75} />
+                    </button>
+                  )}
+                </div>
 
-          {/* 3. 下载与缓存 */}
-          <div
-            id="settings-group-storage"
-            data-settings-group="storage"
-            ref={(el) => {
-              groupRefs.current.storage = el
-            }}
-            className="scroll-mt-4 space-y-4"
-          >
-            <GroupHeader title="下载与缓存" subtitle="离线文件存放位置与自动清理" />
-
-            <Section
-              title="下载与播放缓存"
-              description="离线下载与 B 站音源缓存均保存在此处；可直接通过系统文件夹选择切换目录。"
-            >
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center gap-2">
+                <form
+                  className="flex flex-wrap items-center gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    void applyCacheDirectory(cacheDirInput)
+                  }}
+                >
                   <TextInput
                     value={cacheDirInput}
                     onChange={setCacheDirInput}
                     placeholder={cacheInfo?.directory ?? '默认目录'}
-                    ariaLabel="缓存目录"
+                    ariaLabel="下载目录"
                     className="min-w-[240px] flex-1 font-mono text-[12px]"
                   />
                   <Button
                     variant="primary"
-                    ariaLabel="保存缓存目录"
-                    onClick={() => void applyCacheDirectory(cacheDirInput)}
+                    type="submit"
+                    disabled={cacheBusy}
+                    ariaLabel="保存下载目录"
                   >
-                    保存
+                    {cacheBusy ? <Loader2 size={14} className="animate-spin" /> : null}
+                    {cacheBusy ? '迁移中…' : '保存'}
                   </Button>
-                </div>
+                </form>
+
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
-                    ariaLabel="选择缓存目录"
+                    disabled={cacheBusy}
+                    ariaLabel="选择下载目录"
                     dataTestId="cache-pick-directory"
                     onClick={() => void pickCacheDirectory()}
                   >
                     <FolderOpen size={14} strokeWidth={1.75} />
-                    选择文件夹…
+                    选择文件夹
                   </Button>
                   <Button
-                    ariaLabel="打开缓存目录"
+                    disabled={cacheBusy}
+                    ariaLabel="打开下载目录"
                     dataTestId="cache-open-directory"
                     onClick={() => void openCacheDirectory()}
                   >
                     <ExternalLink size={14} strokeWidth={1.75} />
                     打开目录
                   </Button>
-                  <Button ariaLabel="恢复默认缓存目录" onClick={() => void applyCacheDirectory('')}>
+                  <Button
+                    disabled={cacheBusy}
+                    ariaLabel="恢复默认下载目录"
+                    onClick={() => void applyCacheDirectory('')}
+                  >
                     恢复默认
                   </Button>
+                  <span className="ml-auto text-[12px] text-secondary">
+                    更改目录时自动迁移已下载歌曲
+                  </span>
                 </div>
-              </div>
 
-              <div className="flex items-center gap-2 text-[12.5px] text-primary">
-                <span className="text-secondary">当前占用：</span>
-                <span data-testid="cache-usage">
-                  {cacheInfo != null
-                    ? `${cacheInfo.fileCount} 个文件 · ${formatBytes(cacheInfo.totalBytes)}`
-                    : '统计中…'}
-                </span>
-                <button
-                  type="button"
-                  aria-label="刷新缓存统计"
-                  onClick={() => void refreshCacheInfo()}
-                  className="text-secondary transition-colors hover:text-primary"
+                {cacheMessage != null && (
+                  <p data-testid="cache-directory-message" className="text-[12px] text-secondary">
+                    {cacheMessage}
+                  </p>
+                )}
+              </PanelRow>
+
+              {/* ChKSz 音源 */}
+              <PanelRow className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-[14px] font-medium text-primary">ChKSz 音源</h3>
+                  <span className="text-[12px] tabular-nums text-secondary">
+                    {chkszStatusText}
+                  </span>
+                </div>
+
+                {snapshot.chkszApiKeys.length > 0 && (
+                  <ul className="space-y-2">
+                    {snapshot.chkszApiKeys.map((key) => {
+                      const check = keyChecks[key]
+                      const checking = checkingKey === key
+                      return (
+                        <li
+                          key={key}
+                          className="rounded-lg border border-subtle bg-bg-main px-3 py-2"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-primary">
+                              {maskChkszKey(key)}
+                            </span>
+                            <Button
+                              ariaLabel={`验证 Key ${maskChkszKey(key)}`}
+                              disabled={checking}
+                              onClick={() => checkChkszKey(key)}
+                            >
+                              {checking ? (
+                                <Loader2 size={14} className="animate-spin" />
+                              ) : (
+                                <PlugZap size={14} strokeWidth={1.75} />
+                              )}
+                              验证
+                            </Button>
+                            <Button
+                              variant="danger"
+                              ariaLabel={`删除 Key ${maskChkszKey(key)}`}
+                              onClick={() => removeChkszKey(key)}
+                            >
+                              <Trash2 size={14} strokeWidth={1.75} />
+                              删除
+                            </Button>
+                          </div>
+                          {check != null && (
+                            <p
+                              data-chksz-check={check.ok ? 'ok' : 'fail'}
+                              className={`mt-2 flex items-center gap-1.5 text-[12px] ${
+                                check.ok ? 'text-primary' : 'text-accent'
+                              }`}
+                            >
+                              {check.ok ? (
+                                <Check size={14} strokeWidth={1.75} />
+                              ) : (
+                                <AlertCircle size={14} strokeWidth={1.75} />
+                              )}
+                              {check.message}
+                            </p>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+
+                <form
+                  className="flex flex-wrap items-center gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    addChkszKey()
+                  }}
                 >
-                  <RefreshCw size={13} strokeWidth={1.75} />
-                </button>
-              </div>
-              {cacheInfo != null && (
-                <p className="break-all font-mono text-[11px] text-secondary">
-                  {cacheInfo.directory}
-                </p>
-              )}
-
-              <div className="space-y-3 border-t border-subtle pt-3">
-                <label className="flex items-center gap-2 text-[12.5px] text-primary">
-                  <input
-                    type="checkbox"
-                    aria-label="自动清理过期缓存"
-                    checked={snapshot.cacheAutoCleanupEnabled}
-                    onChange={(e) => settings.setCacheAutoCleanupEnabled(e.target.checked)}
-                    className="h-4 w-4 accent-accent"
-                  />
-                  自动清理过期缓存
-                </label>
-                <div className="flex items-center gap-2 text-[12.5px] text-primary">
-                  <span className="text-secondary">保留天数</span>
                   <TextInput
-                    type="number"
-                    value={String(snapshot.cacheRetentionDays)}
-                    onChange={(v) => settings.setCacheRetentionDays(Number(v) || 1)}
-                    ariaLabel="缓存保留天数"
-                    className="w-[80px]"
+                    value={apiKeyInput}
+                    onChange={(v) => {
+                      setApiKeyInput(v)
+                      setKeyNotice(null)
+                    }}
+                    placeholder="chksz_..."
+                    ariaLabel="ChKSz API Key"
+                    className="min-w-[240px] flex-1 font-mono text-[12px]"
                   />
-                  <span className="text-[11.5px] text-secondary">1–90 天</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <Button
-                    variant="danger"
-                    onClick={() => void clearCache()}
-                    disabled={cacheBusy}
-                    ariaLabel="清理缓存"
-                  >
-                    <Trash2 size={14} strokeWidth={1.75} />
-                    清理缓存
+                  <Button variant="primary" type="submit" ariaLabel="添加 ChKSz Key">
+                    添加
                   </Button>
-                  {cacheMessage != null && (
-                    <span className="text-[12px] text-secondary">{cacheMessage}</span>
-                  )}
+                </form>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-secondary">
+                  <span>
+                    每日每 Key {CHKSZ_DAILY_QUOTA_PER_KEY} 次额度，多 Key 自动轮询，失效冷却{' '}
+                    {CHKSZ_KEY_COOLDOWN_MS / 1000}s
+                  </span>
+                  {keyNotice != null && <span className="text-accent">{keyNotice}</span>}
                 </div>
-              </div>
-            </Section>
+              </PanelRow>
+            </GroupedPanel>
           </div>
 
-          {/* 4. 歌词与快捷键 */}
+          {/* 3. 歌词与快捷键 */}
           <div
             id="settings-group-lyrics"
             data-settings-group="lyrics"
             ref={(el) => {
               groupRefs.current.lyrics = el
             }}
-            className="scroll-mt-4 space-y-4"
+            className="scroll-mt-4 space-y-2"
           >
-            <GroupHeader title="歌词与快捷键" subtitle="桌面歌词窗口、排版预览与全局热键" />
-
-            {/* 桌面歌词窗口 */}
-            <Section
-              title="桌面歌词"
-              description="独立透明置顶歌词条，可拖到屏幕任意位置；全局热键 Ctrl+Alt+D 也可开关。"
-            >
-              <div className="flex flex-wrap items-center gap-3">
+            <GroupHeader title="歌词与快捷键" />
+            <GroupedPanel>
+              {/* 桌面歌词 */}
+              <PanelRow className="flex flex-wrap items-center justify-between gap-4">
+                <h3 className="text-[14px] font-medium text-primary">桌面歌词</h3>
                 <Button
-                  variant="primary"
+                  variant={desktopLyricsOpen ? 'default' : 'primary'}
                   ariaLabel={desktopLyricsOpen ? '关闭桌面歌词窗口' : '打开桌面歌词窗口'}
                   onClick={() => {
                     void window.imusicAPI?.lyricsToggle().then(setDesktopLyricsOpen).catch(() => {})
                   }}
                 >
-                  {desktopLyricsOpen ? '关闭桌面歌词窗口' : '打开桌面歌词窗口'}
+                  {desktopLyricsOpen ? '关闭桌面歌词' : '打开桌面歌词'}
                 </Button>
-                <span className="text-[12px] text-secondary">
-                  当前：{desktopLyricsOpen ? '已打开' : '未打开'} · 播控栏右侧也可一键开关
-                </span>
-              </div>
-            </Section>
+              </PanelRow>
 
-            {/* 歌词样式与实时预览 */}
-            <Section title="歌词" description="歌词抽屉与桌面歌词的字号与高亮颜色，改动即时生效。">
-              <div className="flex items-center gap-4">
-                <span className="w-[60px] shrink-0 text-[12.5px] text-secondary">字号</span>
-                <input
-                  type="range"
-                  min={LYRICS_FONT_MIN}
-                  max={LYRICS_FONT_MAX}
-                  value={snapshot.lyricsFontSize}
-                  aria-label="歌词字号"
-                  onChange={(e) => settings.setLyricsFontSize(Number(e.target.value))}
-                  className="h-1 flex-1 cursor-pointer accent-accent"
-                />
-                <span className="w-[46px] text-right text-[12.5px] tabular-nums text-primary">
-                  {snapshot.lyricsFontSize}px
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="w-[60px] shrink-0 text-[12.5px] text-secondary">高亮色</span>
-                <div className="flex items-center gap-2">
-                  {LYRICS_COLOR_PRESETS.map((preset) => {
-                    const selected = snapshot.lyricsColorValue === preset.value
-                    return (
-                      <button
-                        key={preset.value}
-                        type="button"
-                        aria-label={`歌词高亮色 ${preset.label}`}
-                        title={preset.label}
-                        onClick={() => settings.setLyricsColorValue(preset.value)}
-                        style={{ backgroundColor: argbToCss(preset.value) }}
-                        className={`h-6 w-6 rounded-full transition-shadow ${
-                          selected
-                            ? 'ring-2 ring-primary/30 ring-offset-2 ring-offset-card'
-                            : 'hover:ring-2 hover:ring-primary/20 hover:ring-offset-1 hover:ring-offset-card'
-                        }`}
-                      />
-                    )
-                  })}
+              {/* 歌词样式 + 真实歌词预览 */}
+              <PanelRow className="space-y-4">
+                <h3 className="text-[14px] font-medium text-primary">歌词样式</h3>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="flex items-center gap-3">
+                    <span className="w-12 shrink-0 text-[13px] text-secondary">字号</span>
+                    <input
+                      type="range"
+                      min={LYRICS_FONT_MIN}
+                      max={LYRICS_FONT_MAX}
+                      value={snapshot.lyricsFontSize}
+                      aria-label="歌词字号"
+                      onChange={(e) => settings.setLyricsFontSize(Number(e.target.value))}
+                      className="h-1 flex-1 cursor-pointer accent-accent"
+                    />
+                    <span className="w-11 text-right text-[13px] tabular-nums text-primary">
+                      {snapshot.lyricsFontSize}px
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="w-12 shrink-0 text-[13px] text-secondary">高亮色</span>
+                    <div className="flex items-center gap-2.5">
+                      {LYRICS_COLOR_PRESETS.map((preset) => {
+                        const selected = snapshot.lyricsColorValue === preset.value
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            aria-label={`歌词高亮色 ${preset.label}`}
+                            title={preset.label}
+                            onClick={() => settings.setLyricsColorValue(preset.value)}
+                            style={{ backgroundColor: argbToCss(preset.value) }}
+                            className={`h-6 w-6 rounded-full transition-shadow ${
+                              selected
+                                ? 'ring-2 ring-primary/35 ring-offset-2 ring-offset-card'
+                                : 'hover:ring-2 hover:ring-primary/20 hover:ring-offset-1 hover:ring-offset-card'
+                            }`}
+                          />
+                        )
+                      })}
+                    </div>
+                  </div>
                 </div>
-              </div>
 
-              {/* 实时预览条 */}
-              <div
-                data-testid="lyrics-preview"
-                className="rounded-xl border border-subtle bg-fill/70 px-4 py-3.5 text-center"
-              >
-                <p
-                  className="truncate font-semibold leading-snug transition-colors"
-                  style={{
-                    fontSize: `${snapshot.lyricsFontSize}px`,
-                    color: lyricsPreviewColor,
-                  }}
+                {/* 真实歌词排印预览 */}
+                <div
+                  data-testid="lyrics-preview"
+                  className="rounded-lg border border-subtle bg-bg-main px-5 py-4 text-center"
                 >
-                  此刻旋律正合心意 · 歌词实时预览
-                </p>
-                <p className="mt-1 truncate text-[12px] text-secondary">
-                  下一句歌词将以辅助色柔和呈现（当前 {snapshot.lyricsFontSize}px）
-                </p>
-              </div>
-            </Section>
+                  <p
+                    className="truncate font-semibold leading-relaxed transition-colors"
+                    style={{
+                      fontSize: `${snapshot.lyricsFontSize}px`,
+                      color: lyricsPreviewColor,
+                    }}
+                  >
+                    窗外的麻雀 在电线杆上多嘴
+                  </p>
+                  <p className="mt-1 truncate text-[13px] text-secondary">
+                    你说这一句 很有夏天的感觉
+                  </p>
+                </div>
+              </PanelRow>
 
-            {/* 快捷键 */}
-            <Section
-              title="快捷键"
-              description="应用内快捷键（空格 / F）窗口聚焦时生效；全局热键由主进程注册，窗口未聚焦时也能控制播放。"
-            >
-              <SettingsShortcuts />
-            </Section>
+              {/* 快捷键 */}
+              <PanelRow className="space-y-3">
+                <h3 className="text-[14px] font-medium text-primary">快捷键</h3>
+                <SettingsShortcuts />
+              </PanelRow>
+            </GroupedPanel>
           </div>
 
-          {/* 5. 口味与关于 */}
+          {/* 4. 偏好与关于 */}
           <div
             id="settings-group-about"
             data-settings-group="about"
             ref={(el) => {
               groupRefs.current.about = el
             }}
-            className="scroll-mt-4 space-y-4"
+            className="scroll-mt-4 space-y-2"
           >
-            <GroupHeader title="口味与关于" subtitle="个性化推荐与客户端版本更新" />
+            <GroupHeader title="偏好与关于" />
+            <GroupedPanel>
+              {/* 音乐口味 */}
+              <PanelRow className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <h3 className="text-[14px] font-medium text-primary">音乐口味</h3>
+                    <span
+                      data-testid="taste-summary"
+                      className="text-[12px] tabular-nums text-secondary"
+                    >
+                      {tastePrefs.genres.length > 0
+                        ? `已选 ${tastePrefs.genres.length}/${MAX_TASTE_GENRES} 个分类`
+                        : '未选择'}
+                    </span>
+                  </div>
+                  {tastePrefs.genres.length > 0 && (
+                    <button
+                      type="button"
+                      aria-label="清除音乐口味"
+                      onClick={() => taste.clear()}
+                      className="inline-flex items-center gap-1 text-[12px] text-secondary transition-colors hover:text-accent"
+                    >
+                      <Trash2 size={13} strokeWidth={1.75} />
+                      清除
+                    </button>
+                  )}
+                </div>
 
-            {/* 音乐口味 */}
-            <Section
-              title="音乐口味"
-              description="首页「推荐歌曲」会按这里选择的分类做个性化推荐（网易云分类热门）；清除后回到默认推荐。"
-            >
-              <TasteGenreChips
-                selected={tastePrefs.genres}
-                onChange={(genres) => taste.set({ genres })}
-              />
-              <div className="flex flex-wrap items-center gap-3">
-                <span data-testid="taste-summary" className="text-[12px] text-secondary">
-                  {tastePrefs.genres.length > 0
-                    ? `已选 ${tastePrefs.genres.length}/${MAX_TASTE_GENRES} 个分类 · 改动即时生效`
-                    : '未选择分类（使用默认推荐）'}
-                </span>
-                {tastePrefs.genres.length > 0 && (
-                  <Button ariaLabel="清除音乐口味" onClick={() => taste.clear()}>
-                    <Trash2 size={14} strokeWidth={1.75} />
-                    清除
-                  </Button>
-                )}
-              </div>
-              {/* 账号同步状态：本地优先，失败只影响同步、不影响已保存的选择 */}
-              <div className="flex flex-wrap items-center gap-3 border-t border-subtle pt-3">
-                <span
-                  data-testid="taste-sync-status"
-                  data-status={tasteSyncState.status}
-                  data-pending={tasteSyncState.pending ? 'true' : 'false'}
-                  className={`text-[12px] ${
-                    tasteSyncState.status === 'error' ? 'text-accent' : 'text-secondary'
-                  }`}
-                >
-                  {tasteSyncText}
-                </span>
-                {tasteSyncState.status === 'error' && (
-                  <Button
-                    ariaLabel="重试同步音乐口味"
-                    dataTestId="taste-sync-retry"
-                    onClick={retryTasteSync}
+                <TasteGenreChips
+                  selected={tastePrefs.genres}
+                  onChange={(genres) => taste.set({ genres })}
+                />
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <span
+                    data-testid="taste-sync-status"
+                    data-status={tasteSyncState.status}
+                    data-pending={tasteSyncState.pending ? 'true' : 'false'}
+                    className={`text-[12px] ${
+                      tasteSyncState.status === 'error' ? 'text-accent' : 'text-secondary'
+                    }`}
                   >
-                    <RefreshCw size={14} strokeWidth={1.75} />
-                    重试
-                  </Button>
-                )}
-              </div>
-            </Section>
+                    {tasteSyncText}
+                  </span>
+                  {tasteSyncState.status === 'error' && (
+                    <Button
+                      ariaLabel="重试同步音乐口味"
+                      dataTestId="taste-sync-retry"
+                      onClick={retryTasteSync}
+                    >
+                      <RefreshCw size={14} strokeWidth={1.75} />
+                      重试
+                    </Button>
+                  )}
+                </div>
+              </PanelRow>
 
-            {/* 关于 —— 对应 Flutter desktop_settings_screen.dart 的「关于」段 */}
-            <AboutSection />
+              {/* 关于与更新 */}
+              <AboutSection />
+            </GroupedPanel>
           </div>
         </div>
       </div>
@@ -1213,105 +1201,90 @@ function AboutSection() {
   const version = useAppVersion()
   const state = useUpdateState()
 
-  // 按钮文案跟随更新状态机，与 Dart 端 switch 出来的一致
   const { label, disabled, hint } = (() => {
     switch (state.kind) {
       case 'checking':
-        return { label: '检查中…', disabled: true, hint: '正在获取最新版本信息…' }
+        return { label: '检查中…', disabled: true, hint: null }
       case 'available':
         return {
-          label: `有新版本 v${state.manifest.version}`,
+          label: `更新 v${state.manifest.version}`,
           disabled: false,
-          hint: `发现新版本 v${state.manifest.version}，点击立即更新`,
+          hint: `发现新版本 v${state.manifest.version}`,
         }
       case 'downloading': {
         if (state.phase === 'preparing') {
-          return {
-            label: '准备下载…',
-            disabled: true,
-            hint: `正在准备下载 v${state.manifest.version}…`,
-          }
+          return { label: '准备下载…', disabled: true, hint: null }
         }
         if (state.phase === 'verifying') {
-          return {
-            label: '校验中…',
-            disabled: true,
-            hint: `正在校验 v${state.manifest.version} 安装包完整性…`,
-          }
+          return { label: '校验中…', disabled: true, hint: null }
         }
         const ratio = clampProgressRatio(state.received, state.total)
         const percent = ratio != null ? `${Math.round(ratio * 100)}%` : '…'
-        return {
-          label: `下载中 ${percent}`,
-          disabled: true,
-          hint: `正在下载 v${state.manifest.version}（${percent}）`,
-        }
+        return { label: `下载中 ${percent}`, disabled: true, hint: null }
       }
       case 'downloaded':
         return {
-          label: '去安装',
+          label: '安装并重启',
           disabled: false,
-          hint: `v${state.manifest.version} 已下载并校验通过，随时可以安装`,
+          hint: `v${state.manifest.version} 已就绪`,
         }
       case 'upToDate':
-        return { label: '已是最新', disabled: false, hint: '当前已是最新版本' }
+        return { label: '已是最新', disabled: false, hint: null }
       case 'error':
-        return { label: '检查失败，重试', disabled: false, hint: state.message }
+        return { label: '重试', disabled: false, hint: state.message }
       default:
         return { label: '检查更新', disabled: false, hint: null }
     }
   })()
 
   return (
-    <Section title="关于" description="检查新版本；下载会校验 sha256，安装时软件会退出并自动重启。">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-baseline gap-2">
-            <span className="text-[12.5px] text-secondary">当前版本</span>
-            <span
-              data-app-version={version ?? ''}
-              className="text-[13px] tabular-nums text-primary"
-            >
-              v{version ?? '…'}
-            </span>
-          </div>
-          {hint != null && (
-            <p
-              className={`text-[12px] ${
-                state.kind === 'error' ? 'text-accent' : 'text-secondary'
-              }`}
-            >
-              {hint}
-            </p>
-          )}
+    <PanelRow className="flex flex-wrap items-center justify-between gap-4">
+      <div className="space-y-0.5">
+        <div className="flex items-baseline gap-2.5">
+          <h3 className="text-[14px] font-medium text-primary">关于 IMusic</h3>
+          <span
+            data-app-version={version ?? ''}
+            className="text-[13px] tabular-nums text-secondary"
+          >
+            v{version ?? '…'}
+          </span>
         </div>
-        <button
-          type="button"
-          data-update-action="check"
-          disabled={disabled}
-          onClick={() => {
-            if (state.kind === 'downloaded') {
-              void installAndQuit()
-              return
-            }
-            if (state.kind === 'available' && state.dismissed === true) {
-              reopenUpdateDialog()
-              return
-            }
-            void checkForUpdate(true)
-          }}
-          className={`flex items-center gap-1.5 rounded-lg border border-subtle bg-card px-3 py-1.5 text-[12.5px] transition-colors ${
-            disabled ? 'cursor-default text-secondary' : 'text-primary hover:bg-hover'
-          }`}
-        >
-          <RefreshCw
-            size={13}
-            strokeWidth={1.75}
-            className={state.kind === 'checking' ? 'animate-spin' : ''}
-          />
-          {label}
-        </button>
+        {hint != null && (
+          <p
+            className={`text-[12px] ${
+              state.kind === 'error' ? 'text-accent' : 'text-secondary'
+            }`}
+          >
+            {hint}
+          </p>
+        )}
       </div>
-    </Section>
+      <button
+        type="button"
+        data-update-action="check"
+        disabled={disabled}
+        onClick={() => {
+          if (state.kind === 'downloaded') {
+            void installAndQuit()
+            return
+          }
+          if (state.kind === 'available' && state.dismissed === true) {
+            reopenUpdateDialog()
+            return
+          }
+          void checkForUpdate(true)
+        }}
+        className={`inline-flex h-9 items-center gap-1.5 rounded-lg border border-subtle bg-bg-main px-3.5 text-[13px] font-medium transition-colors ${
+          disabled ? 'cursor-default text-secondary' : 'text-primary hover:bg-hover'
+        }`}
+      >
+        <RefreshCw
+          size={14}
+          strokeWidth={1.75}
+          className={state.kind === 'checking' ? 'animate-spin' : ''}
+        />
+        {label}
+      </button>
+    </PanelRow>
   )
 }

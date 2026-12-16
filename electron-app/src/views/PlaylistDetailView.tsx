@@ -12,11 +12,12 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { Play, Shuffle, ListMusic, Loader2, Trash2, Heart } from 'lucide-react'
-import { SongTable } from '../components/SongTable'
+import { CollectionStickyHeader, SongTable } from '../components/SongTable'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { Cover } from '../components/Cover'
 import { usePlayer } from '../contexts/PlayerContext'
 import { useLibrary } from '../state/hooks'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { useRoute, DeskRoute } from '../state/route'
 import { getServices } from '../services/runtime'
@@ -97,7 +98,7 @@ export function PlaylistDetailView() {
           null,
         )
       } catch (e) {
-        finish(null, e instanceof Error ? e.message : String(e))
+        finish(null, formatUserError(e, '请稍后重试'))
       }
     })()
 
@@ -178,7 +179,7 @@ export function PlaylistDetailView() {
       })
     } catch (e) {
       // 写库依赖云端（未登录会 401），失败通过全局提示条告知用户
-      showNotice(`收藏失败：${e instanceof Error ? e.message : String(e)}`)
+      showNotice(`收藏失败：${formatUserError(e, '请稍后重试')}`)
     } finally {
       setCollectBusy(false)
     }
@@ -266,7 +267,7 @@ export function PlaylistDetailView() {
                       .then(() => route.go(DeskRoute.Playlists))
                       .catch((err) => {
                         showNotice(
-                          `删除歌单失败：${err instanceof Error && err.message ? err.message : String(err)}`,
+                          `删除歌单失败：${formatUserError(err, '请稍后重试')}`,
                         )
                       })
                   }
@@ -285,6 +286,53 @@ export function PlaylistDetailView() {
         songs={songs}
         highlightTopRank={isToplistCollectionId(id)}
         selectionScopeKey={id}
+        stickyHeader={
+          <CollectionStickyHeader
+            artwork={
+              cover != null ? (
+                <Cover
+                  src={cover}
+                  size={32}
+                  radius="rounded-md"
+                  className="shadow-sm"
+                  iconSize={15}
+                  seed={name}
+                />
+              ) : (
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-fill text-secondary">
+                  <ListMusic size={15} strokeWidth={1.6} />
+                </div>
+              )
+            }
+            title={name}
+            songCount={songs.length}
+            totalSeconds={totalSeconds}
+            onPlayAll={() => playAll(false)}
+            onShuffle={() => playAll(true)}
+            extraActions={
+              canCollect ? (
+                <button
+                  type="button"
+                  disabled={collectBusy}
+                  aria-label={collected ? '取消收藏歌单' : '收藏歌单'}
+                  title={collected ? '已收藏' : '收藏歌单'}
+                  onClick={() => void toggleCollect()}
+                  className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors disabled:opacity-50 ${
+                    collected
+                      ? 'bg-accent text-white hover:bg-accent-hover'
+                      : 'bg-fill text-accent hover:bg-hover'
+                  }`}
+                >
+                  {collectBusy ? (
+                    <Loader2 size={13} strokeWidth={2} className="animate-spin" />
+                  ) : (
+                    <Heart size={13} strokeWidth={2} fill={collected ? 'currentColor' : 'none'} />
+                  )}
+                </button>
+              ) : undefined
+            }
+          />
+        }
         onPlay={(song) => {
           const queue = songs.map((s) => s.extra)
           const index = songs.findIndex((s) => s.id === song.id)

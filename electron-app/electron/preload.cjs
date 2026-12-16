@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('imusicAPI', {
   cacheStats: () => ipcRenderer.invoke('imusic:cacheStats'),
   cacheClear: () => ipcRenderer.invoke('imusic:cacheClear'),
   cacheSetDirectory: (dir) => ipcRenderer.invoke('imusic:cacheSetDirectory', dir),
+  cacheSwitchDirectory: (dir) => ipcRenderer.invoke('imusic:cacheSwitchDirectory', dir),
   cacheClearExpired: (maxAgeMs) => ipcRenderer.invoke('imusic:cacheClearExpired', maxAgeMs),
   /** 播放前轻量命中检查：只 stat 缓存文件，不做 sha256；未命中 resolve null */
   cacheLookup: (id) => ipcRenderer.invoke('imusic:cacheLookup', id),

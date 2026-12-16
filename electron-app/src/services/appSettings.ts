@@ -46,7 +46,8 @@ export type ThemeMode = 'light' | 'dark' | 'system'
 
 const DEFAULTS: AppSettingsSnapshot = {
   cacheDirectory: '',
-  cacheAutoCleanupEnabled: true,
+  // Electron 版采用直链流播，本地目录仅保存用户主动下载的歌曲，默认绝不自动按天数删除
+  cacheAutoCleanupEnabled: false,
   cacheRetentionDays: 7,
   lyricsFontSize: 22,
   lyricsColorValue: 0xff1ed760,
@@ -94,12 +95,13 @@ export class AppSettings {
 
   private load(): AppSettingsSnapshot {
     const s = this.storage
+    // Electron 版已永久关闭按天数自动清理，老版本残留的 true 配置启动时主动清理，防止误删用户下载歌曲
+    if (s.getString(APP_SETTINGS_KEYS.cacheAutoCleanupEnabled) != null) {
+      s.remove(APP_SETTINGS_KEYS.cacheAutoCleanupEnabled)
+    }
     return {
       cacheDirectory: s.getString(APP_SETTINGS_KEYS.cacheDirectory) ?? DEFAULTS.cacheDirectory,
-      cacheAutoCleanupEnabled: parseBool(
-        s.getString(APP_SETTINGS_KEYS.cacheAutoCleanupEnabled),
-        DEFAULTS.cacheAutoCleanupEnabled,
-      ),
+      cacheAutoCleanupEnabled: false,
       cacheRetentionDays: parseNumber(
         s.getString(APP_SETTINGS_KEYS.cacheRetentionDays),
         DEFAULTS.cacheRetentionDays,
@@ -328,13 +330,6 @@ function loadShortcutSettings(storage: KeyValueStorage): ShortcutSettings {
   } catch {
     return ShortcutSettings.defaults()
   }
-}
-
-function parseBool(raw: string | null, fallback: boolean): boolean {
-  if (raw == null) return fallback
-  if (raw === 'true') return true
-  if (raw === 'false') return false
-  return fallback
 }
 
 /** 收窄到三值之一；非法/缺失（旧版本存储、脏数据）一律回落到 system */

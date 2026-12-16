@@ -1,6 +1,7 @@
 /** 极简居中弹窗 —— 毛玻璃遮罩 + 柔和阴影 */
 
 import { useEffect, useRef, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 
 export function Modal({
@@ -32,7 +33,7 @@ export function Modal({
 
   if (!open) return null
 
-  return (
+  const content = (
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/20 backdrop-blur-sm"
       onMouseDown={(e) => {
@@ -58,4 +59,6 @@ export function Modal({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : content
 }

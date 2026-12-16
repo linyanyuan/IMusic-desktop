@@ -9,6 +9,7 @@
  */
 
 import { useSyncExternalStore } from 'react'
+import { formatUserError } from './errorMessage'
 
 /** 后台定时静默检查更新间隔（6 小时） */
 export const BACKGROUND_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
@@ -208,8 +209,7 @@ function ensureProgressSubscription(): void {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.length > 0) return error.message
-  return String(error)
+  return formatUserError(error, '检查更新失败，请稍后重试')
 }
 
 /**
@@ -263,7 +263,7 @@ export async function checkForUpdate(manual: boolean): Promise<void> {
     // 拉不到清单 ≠ 已是最新：私有仓库/断网时清单地址会 404，若不区分就会把
     // 「根本没检查到」谎报成「已是最新」（真实踩坑：2.3.5 检测不到 2.3.6）。
     if (manual && result.error != null && result.error !== '') {
-      publish({ kind: 'error', message: result.error })
+      publish({ kind: 'error', message: errorMessage(result.error) })
       return
     }
     if (manual) {

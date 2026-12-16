@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { Heart, ListMusic, Plus } from 'lucide-react'
 import type { Song } from '../services/models'
 import { useAuth, useLibrary } from '../state/hooks'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { songCover } from '../state/songUtils'
 import { Cover } from './Cover'
@@ -81,7 +82,7 @@ export function AddToPlaylistModal({
       showNotice(message)
       onCompleted?.()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(formatUserError(e, '请稍后重试'))
     } finally {
       setBusy(false)
     }
@@ -99,7 +100,7 @@ export function AddToPlaylistModal({
       showNotice(message)
       onCompleted?.()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(formatUserError(e, '请稍后重试'))
     } finally {
       setBusy(false)
     }
@@ -126,7 +127,7 @@ export function AddToPlaylistModal({
       setName('')
       onCompleted?.()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(formatUserError(e, '请稍后重试'))
     } finally {
       setBusy(false)
     }

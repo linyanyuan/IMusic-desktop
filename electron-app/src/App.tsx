@@ -57,11 +57,12 @@ function MainContent() {
     )
   }
   return (
-    <main className="flex-1 overflow-y-auto px-8 pb-28 pt-6">
+    <main className="flex-1 overflow-y-auto px-8 pb-28">
       {/* 前进/后退按钮在标题栏（对齐 Flutter 版位置），不在内容区 */}
       {/* 视图切换淡入淡出（M5 动效项）。只动 opacity：一旦带 transform，
           就会给内部 `position: fixed` 的元素（行内右键菜单遮罩等）造出
-          包含块，反而让遮罩错位。 */}
+          包含块，反而让遮罩错位。pt-6 放在内层而不是 main 上，确保 sticky top-0
+          紧贴标题栏下沿（0px 贴合），不出现 24px 悬空漏字缝隙。 */}
       <AnimatePresence mode="wait" initial={false}>
         <motion.div
           key={
@@ -70,6 +71,7 @@ function MainContent() {
             (route.categoryKey ?? '') +
             (route.artistId ?? '')
           }
+          className="pt-6"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -182,18 +184,13 @@ function Bootstrap({ onLogin }: { onLogin: () => void }) {
     })()
 
     void (async () => {
-      // 把设置里选定的缓存目录同步给主进程（缓存读写都在主进程）
+      // 把设置里选定的下载目录同步给主进程（仅同步路径不搬迁，且绝不自动按天数清理用户已下载歌曲）
       const snapshot = settings.getSnapshot()
       try {
         const dir = snapshot.cacheDirectory
         await window.imusicAPI?.cacheSetDirectory(dir.trim() === '' ? null : dir.trim())
-        if (snapshot.cacheAutoCleanupEnabled) {
-          await window.imusicAPI?.cacheClearExpired(
-            Math.max(1, snapshot.cacheRetentionDays) * 24 * 60 * 60 * 1000,
-          )
-        }
       } catch (e) {
-        console.warn('[Bootstrap] 缓存目录下发失败', e)
+        console.warn('[Bootstrap] 下载目录下发失败', e)
       }
       // 启动即预热已完成下载列表，保证任意搜索页/歌单页右键菜单立刻识别跨音源已下载曲目
       void refreshCompletedDownloads()

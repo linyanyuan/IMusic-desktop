@@ -7,6 +7,7 @@ import { ChevronRight, CloudDownload, ListPlus } from 'lucide-react'
 import { Cover } from '../components/Cover'
 import { Modal } from '../components/Modal'
 import { useAuth, useLibrary } from '../state/hooks'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { openImportPlaylistModal } from '../state/playlistImportModal'
 import { DeskRoute, useRoute } from '../state/route'
@@ -60,7 +61,7 @@ export function PlaylistsView() {
       closeCreateModal()
       setFilter((prev) => (prev === 'collected' ? 'created' : prev))
     } catch (err) {
-      showNotice(err instanceof Error && err.message ? err.message : '新建歌单失败，请稍后重试')
+      showNotice(formatUserError(err, '新建歌单失败，请稍后重试'))
     } finally {
       setBusy(false)
     }

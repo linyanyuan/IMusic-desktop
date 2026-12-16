@@ -16,6 +16,7 @@ import type { MusicProvider, RawSong } from './musicProvider'
 import type { DownloadQuality, PlaybackUrl } from './models'
 import { playbackUrl } from './models'
 import { CHKSZ_DAILY_QUOTA_PER_KEY, type ChkszKeyPool } from './chkszKeyPool'
+import { formatUserError } from '../state/errorMessage'
 
 /** 未配置 ChKSz API key 时抛出；UI 提示去设置页填写，播放绝不能回退 B 站（配置错误而非源故障） */
 export class ChkszApiKeyMissingError extends Error {
@@ -1859,12 +1860,19 @@ export async function verifyChkszKey(
     if (error instanceof ChkszApiKeyMissingError) {
       return { ok: false, message: '未配置 API Key' }
     }
-    if (error instanceof ChkszApiError) {
-      return { ok: false, message: error.message }
+    if (
+      error instanceof ChkszApiError ||
+      error instanceof ChkszTransportError ||
+      error instanceof ChkszRequestTimeoutError
+    ) {
+      return { ok: false, message: formatUserError(error, '连接测试失败，请稍后重试') }
     }
+    console.warn(
+      `[ChKSz] verifyChkszKey unexpected error: ${networkErrorDetail(error, trimmed)}`,
+    )
     return {
       ok: false,
-      message: error instanceof Error ? error.message : String(error),
+      message: formatUserError(error, '连接测试失败，请稍后重试'),
     }
   }
 }

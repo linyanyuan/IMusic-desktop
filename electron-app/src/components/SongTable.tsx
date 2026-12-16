@@ -3,8 +3,8 @@
  * 列：#序号（或播放动效 / 多选复选框）、喜欢、封面+标题、歌手、专辑、时长（+可选相对时间）、更多
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Heart, Minus, MoreHorizontal, Pause, Play } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Check, Heart, Minus, MoreHorizontal, Pause, Play, Shuffle } from 'lucide-react'
 import type { Song } from '../services/models'
 import { usePlayer } from '../contexts/PlayerContext'
 import {
@@ -17,15 +17,75 @@ import {
 import { enqueueDownloadBatch } from '../state/downloadManager'
 import { useAuth, useLibrary } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { useRoute } from '../state/route'
-import { durationSeconds, formatTime, songCover } from '../state/songUtils'
+import { durationSeconds, formatTime, formatTotalDuration, songCover } from '../state/songUtils'
 import { AddToPlaylistModal } from './AddToPlaylistModal'
 import { BatchActionBar } from './BatchActionBar'
 import { Cover } from './Cover'
 import { PlayingIndicator } from './PlayingIndicator'
 import { SongContextMenu } from './SongContextMenu'
 import { SongInfoModal } from './SongInfoModal'
+
+export interface CollectionStickyHeaderProps {
+  artwork: ReactNode
+  title: string
+  songCount: number
+  totalSeconds: number
+  onPlayAll: () => void
+  onShuffle: () => void
+  extraActions?: ReactNode
+}
+
+/** 歌单 / 收藏 / 歌手详情共用的吸顶紧凑顶栏内容 */
+export function CollectionStickyHeader({
+  artwork,
+  title,
+  songCount,
+  totalSeconds,
+  onPlayAll,
+  onShuffle,
+  extraActions,
+}: CollectionStickyHeaderProps) {
+  return (
+    <>
+      <div className="flex min-w-0 items-center gap-3">
+        {artwork}
+        <div className="min-w-0">
+          <div className="truncate text-[14px] font-semibold leading-tight text-primary">
+            {title}
+          </div>
+          <div className="mt-0.5 text-[11px] leading-tight text-secondary">
+            {songCount} 首歌曲
+            {totalSeconds > 0 ? ` · ${formatTotalDuration(totalSeconds)}` : ''}
+          </div>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          disabled={songCount === 0}
+          onClick={onPlayAll}
+          className="flex items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-40"
+        >
+          <Play size={12} strokeWidth={2.2} fill="currentColor" />
+          播放全部
+        </button>
+        <button
+          type="button"
+          disabled={songCount === 0}
+          onClick={onShuffle}
+          className="flex items-center gap-1.5 rounded-full bg-fill px-3 py-1.5 text-[12px] font-medium text-accent transition-colors hover:bg-hover disabled:opacity-40"
+        >
+          <Shuffle size={12} strokeWidth={2} />
+          随机
+        </button>
+        {extraActions}
+      </div>
+    </>
+  )
+}
 
 export interface SongTableProps {
   songs: Song[]
@@ -53,6 +113,11 @@ export interface SongTableProps {
   embedded?: boolean
   /** 排行榜模式：前三名序号使用主强调色加粗高亮 */
   highlightTopRank?: boolean
+  /**
+   * 可选紧凑吸顶顶栏（如歌单/歌手迷你封面 + 名称 + 快捷播放按钮）。
+   * 仅在列表滚出顶部吸顶后平滑展开，并与列头共用同一块全宽贴边底板，避免两端悬空与接缝。
+   */
+  stickyHeader?: ReactNode
 }
 
 interface ContextMenuState {
@@ -82,6 +147,30 @@ function rankNumberClass(isCurrent: boolean, highlightTopRank: boolean, index: n
   return 'text-secondary'
 }
 
+/**
+ * 判定表头上方 1px 哨兵是否已滚出滚动容器顶边（触发吸顶态）。
+ * 必须同时满足 `!isIntersecting` 且位于容器顶边上方，避免表头尚在视口下方时误触发。
+ */
+export function isStickySentinelStuck(
+  entryTop: number,
+  rootTop: number,
+  isIntersecting: boolean,
+): boolean {
+  return !isIntersecting && entryTop <= rootTop + 1
+}
+
+function findScrollContainer(el: HTMLElement): HTMLElement | null {
+  let cur = el.parentElement
+  while (cur != null) {
+    const overflowY = window.getComputedStyle(cur).overflowY
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
+      return cur
+    }
+    cur = cur.parentElement
+  }
+  return null
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
@@ -105,6 +194,7 @@ export function SongTable({
   hideBatchLike = false,
   embedded = false,
   highlightTopRank = false,
+  stickyHeader,
 }: SongTableProps) {
   const player = usePlayer()
   const library = useLibrary()
@@ -118,7 +208,10 @@ export function SongTable({
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [batchBusy, setBatchBusy] = useState(false)
+  const [isStuck, setIsStuck] = useState(false)
   const anchorIdRef = useRef<string | null>(null)
+  const sentinelRef = useRef<HTMLDivElement | null>(null)
+  const compactBarRef = useRef<HTMLDivElement | null>(null)
 
   const currentId = player.currentSong?.['id']?.toString() ?? null
   const grid = showAlbum ? GRID_WITH_ALBUM : GRID_NO_ALBUM
@@ -146,6 +239,39 @@ export function SongTable({
     exitSelection()
     setContextMenu(null)
   }, [selectionScopeKey, selectable, exitSelection])
+
+  // 监测表头上方 1px 哨兵是否滚出滚动容器顶部，驱动透明 → 全宽贴边吸顶无缝切换
+  useEffect(() => {
+    if (embedded) {
+      setIsStuck(false)
+      return
+    }
+    const sentinel = sentinelRef.current
+    if (sentinel == null || typeof IntersectionObserver === 'undefined') {
+      setIsStuck(false)
+      return
+    }
+    const root = findScrollContainer(sentinel)
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0]
+        if (entry == null) return
+        const rootTop = entry.rootBounds?.top ?? 0
+        setIsStuck(isStickySentinelStuck(entry.boundingClientRect.top, rootTop, entry.isIntersecting))
+      },
+      { root, threshold: 0 },
+    )
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [embedded, selectionScopeKey, songs.length > 0])
+
+  // 紧凑栏隐藏时置 inert，避免键盘 Tab 聚焦到不可见按钮；纳入 remount 条件防止新节点保留 inert=false
+  useEffect(() => {
+    const el = compactBarRef.current
+    if (el != null) {
+      el.inert = !isStuck
+    }
+  }, [embedded, isStuck, songs.length > 0, stickyHeader != null])
 
   const selectedSongs = useMemo(
     () => resolveSelectedSongs(selectedIds, songs),
@@ -274,7 +400,7 @@ export function SongTable({
         exitSelection()
       })
       .catch((e: unknown) => {
-        showNotice(`批量喜欢失败：${e instanceof Error ? e.message : String(e)}`)
+        showNotice(`批量喜欢失败：${formatUserError(e, '请稍后重试')}`)
       })
       .finally(() => {
         setBatchBusy(false)
@@ -304,64 +430,121 @@ export function SongTable({
     )
   }
 
+  const headerColumns = (
+    <>
+      <div className="flex items-center justify-center">
+        {selectable ? (
+          <button
+            type="button"
+            data-testid="song-table-select-all"
+            aria-label={
+              selectionMode ? (allSelected ? '取消全选' : '全选') : '进入批量选择'
+            }
+            title={selectionMode ? (allSelected ? '取消全选' : '全选') : '批量选择'}
+            onClick={handleHeaderSelectClick}
+            className="group/select flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover"
+          >
+            {selectionMode ? (
+              <span
+                className={`flex h-4 w-4 items-center justify-center rounded border transition-colors ${
+                  allSelected
+                    ? 'border-accent bg-accent text-white'
+                    : someSelected
+                      ? 'border-accent bg-accent/15 text-accent'
+                      : 'border-subtle bg-card/70 text-transparent'
+                }`}
+              >
+                {allSelected ? (
+                  <Check size={11} strokeWidth={2.5} />
+                ) : someSelected ? (
+                  <Minus size={11} strokeWidth={2.5} />
+                ) : null}
+              </span>
+            ) : (
+              <>
+                <span className="group-hover/select:hidden">#</span>
+                <span className="hidden h-4 w-4 items-center justify-center rounded border border-subtle bg-card/70 group-hover/select:flex" />
+              </>
+            )}
+          </button>
+        ) : (
+          <div className="text-center">#</div>
+        )}
+      </div>
+      {/* 「喜欢」列表头留空占位，保持与行内红心按钮列宽对齐，不在标题行画多余心形 */}
+      <div aria-hidden="true" />
+      <div>标题</div>
+      <div>歌手</div>
+      {showAlbum && <div>专辑</div>}
+      <div className="text-right">{timeOf != null ? '播放时间' : '时长'}</div>
+      {/* 「更多」按钮列（始终渲染，保持列宽固定） */}
+      <div aria-hidden="true" />
+    </>
+  )
+
   return (
     <div className="pb-2">
-      {/* 表头 */}
-      <div
-        className={`grid ${grid} items-center gap-4 border-b px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-secondary ${
-          embedded
-            ? 'border-subtle/60 bg-transparent'
-            : 'sticky top-0 z-10 border-subtle bg-card/85 backdrop-blur-xl'
-        }`}
-      >
-        <div className="flex items-center justify-center">
-          {selectable ? (
-            <button
-              type="button"
-              data-testid="song-table-select-all"
-              aria-label={
-                selectionMode ? (allSelected ? '取消全选' : '全选') : '进入批量选择'
-              }
-              title={selectionMode ? (allSelected ? '取消全选' : '全选') : '批量选择'}
-              onClick={handleHeaderSelectClick}
-              className="group/select flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover"
-            >
-              {selectionMode ? (
-                <span
-                  className={`flex h-4 w-4 items-center justify-center rounded border transition-colors ${
-                    allSelected
-                      ? 'border-accent bg-accent text-white'
-                      : someSelected
-                        ? 'border-accent bg-accent/15 text-accent'
-                        : 'border-subtle bg-card/70 text-transparent'
-                  }`}
-                >
-                  {allSelected ? (
-                    <Check size={11} strokeWidth={2.5} />
-                  ) : someSelected ? (
-                    <Minus size={11} strokeWidth={2.5} />
-                  ) : null}
-                </span>
-              ) : (
-                <>
-                  <span className="group-hover/select:hidden">#</span>
-                  <span className="hidden h-4 w-4 items-center justify-center rounded border border-subtle bg-card/70 group-hover/select:flex" />
-                </>
-              )}
-            </button>
-          ) : (
-            <div className="text-center">#</div>
-          )}
+      {/* 1px 哨兵：判定表头触顶吸顶，位于表头上方避免展开高度反向触发抖动 */}
+      {!embedded && (
+        <div
+          ref={sentinelRef}
+          aria-hidden="true"
+          className="pointer-events-none h-px w-full"
+        />
+      )}
+
+      {/* 表头：未吸顶透明融入画布；吸顶后 -mx-8 px-8 全宽贴边铺满并与可选紧凑顶栏融为一体 */}
+      {embedded ? (
+        <div
+          data-testid="song-table-header"
+          data-stuck="false"
+          className={`grid ${grid} h-[40px] items-center gap-4 border-b border-subtle/60 bg-transparent px-3 text-[11px] font-semibold uppercase tracking-wider text-secondary`}
+        >
+          {headerColumns}
         </div>
-        {/* 「喜欢」列表头留空占位，保持与行内红心按钮列宽对齐，不在标题行画多余心形 */}
-        <div aria-hidden="true" />
-        <div>标题</div>
-        <div>歌手</div>
-        {showAlbum && <div>专辑</div>}
-        <div className="text-right">{timeOf != null ? '播放时间' : '时长'}</div>
-        {/* 「更多」按钮列（始终渲染，保持列宽固定） */}
-        <div aria-hidden="true" />
-      </div>
+      ) : (
+        <div
+          data-testid="song-table-header"
+          data-stuck={isStuck ? 'true' : 'false'}
+          className={`sticky top-0 z-10 ${stickyHeader != null ? 'h-[40px]' : ''}`}
+        >
+          <div
+            data-testid="song-table-header-surface"
+            className={`${
+              stickyHeader != null ? 'absolute inset-x-0 top-0' : ''
+            } transition-[background-color,box-shadow,border-color] duration-200 ${
+              isStuck
+                ? '-mx-8 border-b border-subtle/80 bg-bg-main/95 px-8 shadow-[0_6px_18px_rgba(0,0,0,0.06)] backdrop-blur-xl dark:shadow-[0_8px_24px_rgba(0,0,0,0.42)]'
+                : 'border-b border-subtle/60 bg-transparent'
+            }`}
+          >
+            {stickyHeader != null && (
+              <div
+                ref={compactBarRef}
+                data-testid="song-table-compact-bar"
+                data-visible={isStuck ? 'true' : 'false'}
+                aria-hidden={!isStuck}
+                className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+                  isStuck
+                    ? 'grid-rows-[1fr] opacity-100'
+                    : 'pointer-events-none grid-rows-[0fr] opacity-0'
+                }`}
+              >
+                <div className="overflow-hidden">
+                  <div className="flex h-[52px] items-center justify-between gap-4 border-b border-subtle/45 px-3">
+                    {stickyHeader}
+                  </div>
+                </div>
+              </div>
+            )}
+            <div
+              className={`grid ${grid} h-[40px] items-center gap-4 px-3 text-[11px] font-semibold uppercase tracking-wider text-secondary`}
+            >
+              {headerColumns}
+            </div>
+          </div>
+        </div>
+      )}
 
       {songs.map((song, index) => {
         const isCurrent = currentId != null && song.id === currentId

@@ -41,6 +41,7 @@ import {
   removeQueueEntry,
 } from '../state/queueTransitions'
 import { toSong } from '../state/songUtils'
+import { describeAudioMediaError, formatUserError } from '../state/errorMessage'
 
 // ---------------- 断点记忆 ----------------
 
@@ -151,11 +152,11 @@ function fadeVolume(
 
 // ---------------- 超时工具 ----------------
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
   return Promise.race([
     promise,
     new Promise<T>((_resolve, reject) =>
-      setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms),
+      setTimeout(() => reject(new Error(timeoutMessage)), ms),
     ),
   ])
 }
@@ -165,7 +166,7 @@ function waitForMetadata(audio: HTMLAudioElement, timeoutMs: number): Promise<vo
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup()
-      reject(new Error(`waitForMetadata timeout (${timeoutMs}ms)`))
+      reject(new Error('音频加载超时，请稍后重试'))
     }, timeoutMs)
     const onLoaded = () => {
       cleanup()
@@ -173,7 +174,7 @@ function waitForMetadata(audio: HTMLAudioElement, timeoutMs: number): Promise<vo
     }
     const onError = () => {
       cleanup()
-      reject(new Error('audio metadata error'))
+      reject(new Error(describeAudioMediaError(audio.error)))
     }
     const cleanup = () => {
       clearTimeout(timer)
@@ -414,6 +415,8 @@ const STALL_WATCHDOG_MS = 12000
 const MAX_RECOVER_PER_SONG = 2
 const METADATA_TIMEOUT_MS = 20000
 const PLAY_TIMEOUT_MS = 12000
+/** 单次 startSource 候选节点探测总预算（避免多备用节点连环挂死导致长时间 loading） */
+const CANDIDATE_TOTAL_BUDGET_MS = 45000
 
 function songKey(song: RawSong): string {
   return song['id']?.toString() ?? ''
@@ -429,6 +432,8 @@ function rawSongIdentity(song: RawSong): string {
 export function PlayerProvider({ children }: { children: ReactNode }) {
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const sourceCtlRef = useRef<AbortController | null>(null)
+  /** startSource 正在加载/探测候选流期间置 true，避免全局 audio error 事件与候选流切换/recover 双重触发 */
+  const isLoadingSourceRef = useRef(false)
   const trackSerialRef = useRef(0)
   const recoverCountRef = useRef(0)
   const stallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -701,6 +706,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const ctl = new AbortController()
       sourceCtlRef.current?.abort()
       sourceCtlRef.current = ctl
+      isLoadingSourceRef.current = true
       const trackSerial = ++trackSerialRef.current
       const audio = getAudio()
 
@@ -709,13 +715,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       try {
         const id = songKey(song)
         const songModel = toSong(song)
+        const candidateUrls: string[] = []
 
         // 离线优先：命中本地缓存直接播 imusic-audio://（断网可播、可 seek），跳过取链。
         const hit = (await window.imusicAPI?.cacheLookup(id).catch(() => null)) ?? null
         if (ctl.signal.aborted) return // 晚到的命中检查结果不得生效
 
         if (hit != null) {
-          audio.src = hit.url
+          candidateUrls.push(hit.url)
           // 命中缓存时没有内联歌词，交给异步补取；离线拉取失败由 loadLyrics 自己兜底，不挡播放
           void loadLyrics(song, '', trackSerial)
           void backfillCover(song, ctl.signal, trackSerial)
@@ -753,24 +760,89 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             void getServices().library.updateStoredSong(storedPatch).catch(() => {})
           }
 
-          audio.src = playUrl.url
+          candidateUrls.push(playUrl.url)
+          if (Array.isArray(playUrl.fallbackUrls)) {
+            for (const backup of playUrl.fallbackUrls) {
+              const trimmed = backup.trim()
+              if (trimmed !== '' && !candidateUrls.includes(trimmed)) {
+                candidateUrls.push(trimmed)
+              }
+            }
+          }
           void loadLyrics(enrichedSong, playUrl.lyrics ?? '', trackSerial)
           if (rawFieldText(enrichedSong, 'coverUrl') === '') {
             void backfillCover(enrichedSong, ctl.signal, trackSerial)
           }
         }
 
-        await waitForMetadata(audio, METADATA_TIMEOUT_MS)
-        if (ctl.signal.aborted) return
-
-        if (resumeAt > 0 && resumeAt < (audio.duration || Infinity) - 3) {
-          audio.currentTime = resumeAt
+        if (candidateUrls.length === 0) {
+          throw new Error('未获取到可用的播放地址')
         }
 
-        // play() 在 CDN 挂死时可能永远 pending —— 12s 超时交给看门狗 recover
-        await withTimeout(audio.play(), PLAY_TIMEOUT_MS, 'startPlayback')
-        if (ctl.signal.aborted) return
+        // 依次尝试主链与同曲备用流（如 B 站其他镜像 CDN），单节点异常时无缝切换
+        let lastCandidateError: unknown = null
+        let started = false
+        const probeDeadline = Date.now() + CANDIDATE_TOTAL_BUDGET_MS
+        for (let idx = 0; idx < candidateUrls.length; idx++) {
+          const targetUrl = candidateUrls[idx]
+          if (targetUrl == null || targetUrl === '') continue
+          const remainingBudgetMs = probeDeadline - Date.now()
+          if (idx > 0 && remainingBudgetMs <= 1000) {
+            lastCandidateError = lastCandidateError ?? new Error('音频加载超时，请稍后重试')
+            break
+          }
+          // 清掉上一个候选触发的等待看门狗，避免其在备用流加载期间触发 recover 中止切换
+          clearStallWatchdog()
+          try {
+            audio.src = targetUrl
+            const metaBudget = Math.max(1000, Math.min(METADATA_TIMEOUT_MS, remainingBudgetMs))
+            await waitForMetadata(audio, metaBudget)
+            if (ctl.signal.aborted) return
 
+            if (resumeAt > 0 && resumeAt < (audio.duration || Infinity) - 3) {
+              audio.currentTime = resumeAt
+            }
+
+            // play() 在 CDN 挂死时可能永远 pending —— 12s 超时（且受总预算约束）交给下一节点/看门狗
+            const playBudget = Math.max(1000, Math.min(PLAY_TIMEOUT_MS, probeDeadline - Date.now()))
+            await withTimeout(audio.play(), playBudget, '音频起播超时，请检查网络或重试')
+            if (ctl.signal.aborted) return
+            started = true
+            break
+          } catch (candidateErr) {
+            if (ctl.signal.aborted) return
+            const errName = candidateErr instanceof Error ? candidateErr.name : ''
+            // 用户在起播等待期间主动暂停导致 play() 抛 AbortError：尊重用户意图，不切节点也不重播
+            if (errName === 'AbortError' && audio.paused) {
+              isLoadingSourceRef.current = false
+              clearStallWatchdog()
+              setIsPlaying(false)
+              return
+            }
+            // 自动播放策略受限与节点无关，直接报错而不遍历镜像或进入 recover 重试
+            if (errName === 'NotAllowedError') {
+              isLoadingSourceRef.current = false
+              clearStallWatchdog()
+              setError(formatUserError(candidateErr, '播放受限，请点击播放按钮重试'))
+              setIsPlaying(false)
+              return
+            }
+            lastCandidateError = candidateErr
+            if (idx + 1 < candidateUrls.length) {
+              const rawDetail =
+                candidateErr instanceof Error ? candidateErr.message : String(candidateErr)
+              console.warn(
+                `[Player] 音频节点 #${idx + 1} 加载失败，切换备用节点 (${idx + 2}/${candidateUrls.length}): ${rawDetail}`,
+              )
+            }
+          }
+        }
+
+        if (!started) {
+          throw lastCandidateError ?? new Error('音频源不可用或暂不支持播放')
+        }
+
+        isLoadingSourceRef.current = false
         const resolvedDuration = Number.isFinite(audio.duration) ? audio.duration : 0
         setDuration(resolvedDuration)
         setIsPlaying(true)
@@ -786,15 +858,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         })
       } catch (e) {
         if (ctl.signal.aborted) return
-        const message = e instanceof Error ? e.message : String(e)
-        console.warn(`[Player] startSource failed: ${message}`)
+        isLoadingSourceRef.current = false
+        const rawMessage = e instanceof Error ? e.message : String(e)
+        const userReason = formatUserError(e, '无法加载音频流')
+        console.warn(`[Player] startSource failed: ${rawMessage}`)
         // 交给统一恢复路径（会计数，超限才报错到 UI）
-        recoverRef.current('start-failed')
+        recoverRef.current(userReason)
       } finally {
-        if (!ctl.signal.aborted) setIsLoading(false)
+        if (!ctl.signal.aborted) {
+          isLoadingSourceRef.current = false
+          setIsLoading(false)
+        }
       }
     },
-    [backfillCover, getAudio, loadLyrics, patchSongInState],
+    [backfillCover, clearStallWatchdog, getAudio, loadLyrics, patchSongInState],
   )
 
   /** 重取链续播恢复：最多 MAX_RECOVER_PER_SONG 次/首 */
@@ -805,7 +882,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       clearStallWatchdog()
       clearNextTrackPrefetch()
       if (recoverCountRef.current >= MAX_RECOVER_PER_SONG) {
-        setError(`播放失败（已重试 ${MAX_RECOVER_PER_SONG} 次）：${reason}`)
+        sourceCtlRef.current?.abort()
+        sourceCtlRef.current = null
+        isLoadingSourceRef.current = false
+        const displayReason = formatUserError(reason, '音频加载失败')
+        setError(`播放失败（已重试 ${MAX_RECOVER_PER_SONG} 次）：${displayReason}`)
         setIsPlaying(false)
         setIsLoading(false)
         getServices().listeningTelemetry.onPlaybackStateChange(false, { buffering: false })
@@ -825,7 +906,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const armStallWatchdog = useCallback(() => {
     clearStallWatchdog()
     stallTimerRef.current = setTimeout(() => {
-      recoverRef.current('stalled 12s')
+      recoverRef.current('网络缓冲超时')
     }, STALL_WATCHDOG_MS)
   }, [clearStallWatchdog])
 
@@ -836,6 +917,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const audio = getAudio()
     sourceCtlRef.current?.abort()
     sourceCtlRef.current = null
+    isLoadingSourceRef.current = false
     trackSerialRef.current += 1
     lyricsSerialRef.current += 1
     fadeCancelRef.current?.()
@@ -962,7 +1044,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const { currentSong: song } = stateRef.current
     if (song == null) return
     if (audio.paused) {
-      void audio.play().catch((e) => recoverRef.current(`resume: ${e}`))
+      void audio.play().catch((e) => recoverRef.current(formatUserError(e, '恢复播放失败')))
       setIsPlaying(true)
     } else {
       const from = audio.volume
@@ -1356,7 +1438,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       armStallWatchdog()
       getServices().listeningTelemetry.onPlaybackStateChange(false, { buffering: true })
     }
-    const onError = () => recoverRef.current('audio error event')
+    const onError = () => {
+      // startSource 加载/切换候选流期间由 waitForMetadata 直接处理错误，避免重复触发 recover
+      if (isLoadingSourceRef.current) return
+      recoverRef.current(describeAudioMediaError(audio.error))
+    }
     const onEnded = () => {
       const { currentSong: song, queue: q, currentIndex: idx, playMode: mode } = stateRef.current
       if (song != null) clearBookmark(songKey(song))

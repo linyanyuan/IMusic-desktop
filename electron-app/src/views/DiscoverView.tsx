@@ -33,6 +33,7 @@ import {
 } from '../state/discoverState'
 import { useAuth, useFollowedArtists, useLibrary } from '../state/hooks'
 import { toggleLikeGuarded } from '../state/likeAction'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { DeskRoute, useRoute } from '../state/route'
 import {
@@ -342,7 +343,7 @@ function DiscoverFeaturedOverview() {
       setNewSongs(mapped)
     } catch (e) {
       if (serial !== newSongReqRef.current) return
-      setNewSongsError(e instanceof Error ? e.message : String(e))
+      setNewSongsError(formatUserError(e, '请稍后重试'))
       setNewSongs([])
     } finally {
       if (serial === newSongReqRef.current) {

@@ -1133,6 +1133,7 @@ export class HybridMusicProvider implements MusicProvider {
         coverUrl: direct.coverUrl.trim() !== ''
           ? direct.coverUrl
           : httpsUrlOf(cached?.['coverUrl']),
+        fallbackUrls: direct.fallbackUrls,
       })
     } catch (e) {
       opts.onError?.(e)
@@ -1451,6 +1452,7 @@ export class HybridMusicProvider implements MusicProvider {
         lyrics: playUrl.lyrics,
         resolvedId,
         coverUrl: cached['coverUrl']?.toString().trim() ?? '',
+        fallbackUrls: playUrl.fallbackUrls,
       })
     } catch (e) {
       throw new Error(`${opts.errorPrefix}: ${e}`)
@@ -1490,6 +1492,7 @@ export class HybridMusicProvider implements MusicProvider {
         lyrics: lyrics !== '' ? lyrics : playUrl.lyrics,
         resolvedId,
         coverUrl: detail['coverUrl']?.toString().trim() ?? '',
+        fallbackUrls: playUrl.fallbackUrls,
       })
     } catch (e) {
       throw new Error(`${opts.errorPrefix}: ${e}`)
@@ -1560,6 +1563,7 @@ export class HybridMusicProvider implements MusicProvider {
           lyrics: playUrl.lyrics,
           resolvedId,
           coverUrl: cached['coverUrl']?.toString().trim() ?? '',
+          fallbackUrls: playUrl.fallbackUrls,
         })
       })(), Math.min(remainingMs, ChkszMusicClient.fallbackTimeout))
     } catch (e) {
@@ -1708,6 +1712,7 @@ export class HybridMusicProvider implements MusicProvider {
         headers: playUrl.headers,
         lyrics: playUrl.lyrics,
         resolvedId: playUrl.resolvedId,
+        fallbackUrls: playUrl.fallbackUrls,
       })
     }
 

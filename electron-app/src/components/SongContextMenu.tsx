@@ -29,6 +29,7 @@ import {
   removeCompletedDownload,
   useDownloadManager,
 } from '../state/downloadManager'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 
 export interface SongContextMenuProps {
@@ -261,7 +262,7 @@ export function SongContextMenu({
           showNotice('未找到对应的本地文件')
         }
       } catch (e: unknown) {
-        showNotice(`打开文件位置失败：${e instanceof Error ? e.message : String(e)}`)
+        showNotice(`打开文件位置失败：${formatUserError(e, '请稍后重试')}`)
       }
     })()
   }
@@ -273,7 +274,7 @@ export function SongContextMenu({
         await removeCompletedDownload(resolvedCachedId)
         showNotice(`已删除《${activeSong.title}》的本地文件`)
       } catch (e: unknown) {
-        showNotice(`删除本地文件失败：${e instanceof Error ? e.message : String(e)}`)
+        showNotice(`删除本地文件失败：${formatUserError(e, '请稍后重试')}`)
       }
     })()
   }

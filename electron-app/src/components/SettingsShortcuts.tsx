@@ -13,7 +13,6 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Crosshair,
   Mic2,
-  Pencil,
   Play,
   RotateCcw,
   SkipBack,
@@ -53,25 +52,25 @@ function bindingButtonClass(isRecording: boolean, bound: boolean): string {
 }
 
 function ActionIcon({ action }: { action: ShortcutAction }) {
-  const size = 15
+  const size = 16
   switch (action) {
     case 'playPauseInApp':
     case 'playPauseGlobal':
-      return <Play size={size} strokeWidth={1.9} />
+      return <Play size={size} strokeWidth={1.75} />
     case 'previousTrack':
-      return <SkipBack size={size} strokeWidth={1.9} />
+      return <SkipBack size={size} strokeWidth={1.75} />
     case 'nextTrack':
-      return <SkipForward size={size} strokeWidth={1.9} />
+      return <SkipForward size={size} strokeWidth={1.75} />
     case 'volumeUp':
-      return <Volume2 size={size} strokeWidth={1.9} />
+      return <Volume2 size={size} strokeWidth={1.75} />
     case 'volumeDown':
-      return <Volume1 size={size} strokeWidth={1.9} />
+      return <Volume1 size={size} strokeWidth={1.75} />
     case 'mute':
-      return <VolumeX size={size} strokeWidth={1.9} />
+      return <VolumeX size={size} strokeWidth={1.75} />
     case 'toggleDesktopLyrics':
-      return <Mic2 size={size} strokeWidth={1.9} />
+      return <Mic2 size={size} strokeWidth={1.75} />
     case 'toggleFocusMode':
-      return <Crosshair size={size} strokeWidth={1.9} />
+      return <Crosshair size={size} strokeWidth={1.75} />
   }
 }
 
@@ -124,11 +123,9 @@ export function SettingsShortcuts() {
   useEffect(() => () => setShortcutCaptureActive(false), [])
 
   const renderGroup = (title: string, actions: ShortcutAction[]) => (
-    <div className="overflow-hidden rounded-xl border border-subtle bg-card/60">
-      <div className="border-b border-subtle px-3.5 py-2 text-[11px] font-bold tracking-wide text-secondary">
-        {title}
-      </div>
-      <ul className="divide-y divide-subtle">
+    <div className="space-y-1">
+      <div className="px-1 text-[12px] font-medium text-secondary">{title}</div>
+      <ul className="divide-y divide-subtle/70 rounded-lg border border-subtle bg-bg-main">
         {actions.map((action) => {
           const def = definitionFor(action)
           const binding = value.shortcutFor(action)
@@ -136,15 +133,15 @@ export function SettingsShortcuts() {
           const failed = failures.includes(action)
           const isRecording = recording === action
           return (
-            <li key={action} className="flex items-center gap-3 px-3.5 py-2.5">
+            <li key={action} className="flex items-center gap-3 px-3 py-2.5">
               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-fill text-secondary">
                 <ActionIcon action={action} />
               </span>
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 text-[12.5px] font-medium text-primary">
-                  {def.title}
+                <div className="flex items-center gap-2 text-[13px] font-medium text-primary">
+                  <span className="truncate">{def.title}</span>
                   <span
-                    className={`rounded px-1.5 py-0.5 text-[10.5px] font-normal ${
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-normal ${
                       def.scope === 'global'
                         ? 'bg-accent/10 text-accent'
                         : 'text-secondary ring-1 ring-subtle'
@@ -153,15 +150,14 @@ export function SettingsShortcuts() {
                     {def.scope === 'inApp' ? '应用内' : '全局'}
                   </span>
                 </div>
-                <div className="truncate text-[11.5px] text-secondary">{def.description}</div>
                 {conflicts.length > 0 && (
-                  <div className="mt-0.5 text-[11.5px] text-red-500">
-                    已与 {conflicts.map((a) => definitionFor(a).title).join('、')} 冲突
+                  <div className="mt-0.5 text-[12px] text-accent">
+                    与 {conflicts.map((a) => definitionFor(a).title).join('、')} 冲突
                   </div>
                 )}
                 {failed && (
-                  <div className="mt-0.5 text-[11.5px] text-red-500" data-shortcut-unavailable={action}>
-                    该组合已被其他程序占用，未生效
+                  <div className="mt-0.5 text-[12px] text-accent" data-shortcut-unavailable={action}>
+                    已被其他程序占用
                   </div>
                 )}
               </div>
@@ -169,21 +165,14 @@ export function SettingsShortcuts() {
                 type="button"
                 data-shortcut-action={action}
                 aria-label={`编辑快捷键 ${def.title}`}
+                title={`${def.description}（点击录制新快捷键）`}
                 onClick={() => setRecording(action)}
-                className={`w-[132px] shrink-0 rounded-md border px-3 py-1 text-center font-mono text-[11px] shadow-sm transition-colors ${bindingButtonClass(
+                className={`h-8 w-[136px] shrink-0 rounded-lg border px-3 text-center font-mono text-[12px] tabular-nums transition-colors ${bindingButtonClass(
                   isRecording,
                   binding != null,
                 )}`}
               >
-                {isRecording ? '按下新的快捷键' : binding != null ? shortcutDisplayLabel(binding) : '未设置'}
-              </button>
-              <button
-                type="button"
-                aria-label={`编辑快捷键 ${def.title}`}
-                onClick={() => setRecording(action)}
-                className="shrink-0 rounded-md p-1 text-secondary hover:bg-hover hover:text-primary"
-              >
-                <Pencil size={14} strokeWidth={1.75} />
+                {isRecording ? '按下快捷键…' : binding != null ? shortcutDisplayLabel(binding) : '未设置'}
               </button>
             </li>
           )
@@ -195,14 +184,14 @@ export function SettingsShortcuts() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-3">
-        <label className="flex items-center gap-2 text-[12.5px] text-primary">
+        <label className="flex items-center gap-2 text-[13px] text-primary">
           <input
             type="checkbox"
             data-testid="shortcut-global-toggle"
             aria-label="启用全局热键"
             checked={value.globalHotkeysEnabled}
             onChange={(e) => settings.setGlobalHotkeysEnabled(e.target.checked)}
-            className="h-4 w-4 accent-[#FA233B]"
+            className="h-4 w-4 accent-accent"
           />
           启用全局热键
         </label>
@@ -213,7 +202,7 @@ export function SettingsShortcuts() {
             setRecording(null)
             settings.setShortcutSettings(ShortcutSettings.defaults())
           }}
-          className="ml-auto flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] text-secondary hover:bg-accent/8 hover:text-primary"
+          className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12px] text-secondary transition-colors hover:bg-hover hover:text-primary"
         >
           <RotateCcw size={14} strokeWidth={1.75} />
           恢复默认
@@ -221,13 +210,8 @@ export function SettingsShortcuts() {
       </div>
       {renderGroup('播放控制', PLAYBACK_ACTIONS)}
       {renderGroup('窗口与歌词', WINDOW_ACTIONS)}
-      <p className="text-[11.5px] text-secondary">
-        点键帽进入录制：Esc 取消、Backspace 解除绑定。全局热键被其他程序占用时不会生效，可改绑
-        Ctrl + Alt + Shift + 键 等组合（部分系统会占用 Ctrl + Alt + 字母）。
-      </p>
-      <p className="text-[11.5px] text-secondary">
-        「显示/隐藏桌面歌词」切换 Electron 的独立桌面歌词窗口（`electron/lyricsWindow.ts`，全局热键
-        Ctrl + Alt + D）。
+      <p className="text-[12px] text-secondary">
+        点击键帽录制，Esc 取消，Backspace 清除
       </p>
     </div>
   )

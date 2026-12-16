@@ -250,7 +250,12 @@ function mount(setup: Setup): Mounted {
       case 'lucide-react':
         return LUCIDE_STUB
       case '../components/SongTable':
-        return { SongTable: STUBS.SongTable }
+        return {
+          SongTable: STUBS.SongTable,
+          CollectionStickyHeader: function CollectionStickyHeaderStub() {
+            return null
+          },
+        }
       case '../components/AddToPlaylistModal':
         return { AddToPlaylistModal: STUBS.AddToPlaylistModal }
       case '../components/Cover':
@@ -288,6 +293,11 @@ function mount(setup: Setup): Mounted {
         return songUtils
       case '../state/notice':
         return { showNotice: (message: string) => notices.push(message) }
+      case '../state/errorMessage':
+        return {
+          formatUserError: (err: unknown, fallback = '操作失败') =>
+            err instanceof Error && err.message ? err.message : fallback,
+        }
       default:
         assert.fail(`PlaylistDetailView 新增了测试未桩接的 import「${specifier}」，请同步更新本测试`)
     }

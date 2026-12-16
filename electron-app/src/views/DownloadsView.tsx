@@ -21,6 +21,8 @@ import { Cover } from '../components/Cover'
 import { usePlayer } from '../contexts/PlayerContext'
 import { useLibrary, useSettings } from '../state/hooks'
 import { formatBytes } from '../state/format'
+import { formatUserError } from '../state/errorMessage'
+import { formatCacheDirectorySwitchMessage } from '../state/offlineCache'
 import { showNotice } from '../state/notice'
 import { songCover } from '../state/songUtils'
 import {
@@ -132,7 +134,7 @@ export function DownloadsView() {
       const nextStats = await api.cacheStats()
       setStats(nextStats)
     } catch (e) {
-      showNotice(`读取下载目录信息失败：${e instanceof Error ? e.message : String(e)}`)
+      showNotice(`读取下载目录信息失败：${formatUserError(e, '请稍后重试')}`)
     }
   }, [])
 
@@ -151,21 +153,33 @@ export function DownloadsView() {
 
   const applyDirectory = useCallback(
     async (nextDir: string) => {
+      if (downloads.activeCount > 0) {
+        showNotice('存在进行中的下载任务，请等待完成或取消后再切换下载目录')
+        return
+      }
       const trimmed = nextDir.trim()
-      settings.setCacheDirectory(trimmed)
       try {
-        const effective = await window.imusicAPI?.cacheSetDirectory(trimmed === '' ? null : trimmed)
-        await refreshAll()
-        showNotice(
-          effective != null && effective !== ''
-            ? `下载目录已切换至 ${effective}`
-            : '下载目录已更新',
-        )
+        const api = window.imusicAPI
+        if (api?.cacheSwitchDirectory != null) {
+          const result = await api.cacheSwitchDirectory(trimmed === '' ? null : trimmed)
+          settings.setCacheDirectory(trimmed)
+          await refreshAll()
+          showNotice(formatCacheDirectorySwitchMessage(result))
+        } else {
+          const effective = await api?.cacheSetDirectory(trimmed === '' ? null : trimmed)
+          settings.setCacheDirectory(trimmed)
+          await refreshAll()
+          showNotice(
+            effective != null && effective !== ''
+              ? `下载目录已切换至 ${effective}`
+              : '下载目录已更新',
+          )
+        }
       } catch (e) {
-        showNotice(`切换下载目录失败：${e instanceof Error ? e.message : String(e)}`)
+        showNotice(`切换下载目录失败：${formatUserError(e, '请稍后重试')}`)
       }
     },
-    [refreshAll, settings],
+    [downloads.activeCount, refreshAll, settings],
   )
 
   const handleChangeDirectory = async () => {
@@ -177,7 +191,7 @@ export function DownloadsView() {
         await applyDirectory(picked)
       }
     } catch (e) {
-      showNotice(`选择下载目录失败：${e instanceof Error ? e.message : String(e)}`)
+      showNotice(`选择下载目录失败：${formatUserError(e, '请稍后重试')}`)
     } finally {
       setPickingDir(false)
     }
@@ -211,7 +225,7 @@ export function DownloadsView() {
         showNotice('打开下载目录失败')
       }
     } catch (e) {
-      showNotice(`打开下载目录失败：${e instanceof Error ? e.message : String(e)}`)
+      showNotice(`打开下载目录失败：${formatUserError(e, '请稍后重试')}`)
     }
   }
 
@@ -232,7 +246,7 @@ export function DownloadsView() {
       }
       await refreshStats()
     } catch (e) {
-      showNotice(`清理失败：${e instanceof Error ? e.message : String(e)}`)
+      showNotice(`清理失败：${formatUserError(e, '请稍后重试')}`)
     } finally {
       setBusy(false)
     }
@@ -248,7 +262,7 @@ export function DownloadsView() {
         removed ? `已删除《${track.title}》的本地文件` : '未找到本地文件或已被删除',
       )
     } catch (e) {
-      showNotice(`删除失败：${e instanceof Error ? e.message : String(e)}`)
+      showNotice(`删除失败：${formatUserError(e, '请稍后重试')}`)
     } finally {
       setBusy(false)
     }
@@ -261,7 +275,7 @@ export function DownloadsView() {
         showNotice('未找到对应的本地文件')
       }
     } catch (e) {
-      showNotice(`打开文件位置失败：${e instanceof Error ? e.message : String(e)}`)
+      showNotice(`打开文件位置失败：${formatUserError(e, '请稍后重试')}`)
     }
   }
 

@@ -11,6 +11,13 @@ declare global {
       cacheClear: () => Promise<{ removed: number; freedBytes: number }>
       /** 下发缓存目录；null/空串表示恢复默认。resolve 生效后的绝对路径 */
       cacheSetDirectory: (dir: string | null) => Promise<string>
+      cacheSwitchDirectory?: (dir: string | null) => Promise<{
+        directory: string
+        previousDirectory?: string
+        moved: number
+        skipped: number
+        failed: number
+      }>
       /** 按 mtime 清理超过 maxAgeMs 的缓存条目 */
       cacheClearExpired: (maxAgeMs: number) => Promise<{ removed: number }>
       /** 播放前的轻量命中检查（只 stat，不做 sha256）；未命中 resolve null */

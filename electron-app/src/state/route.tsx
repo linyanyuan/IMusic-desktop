@@ -216,3 +216,8 @@ export function useRoute(): RouteApi {
   if (ctx == null) throw new Error('useRoute must be used within RouteProvider')
   return ctx
 }
+
+/** 可选读取路由（供脱离 RouteProvider 独立渲染的测试安全回退） */
+export function useOptionalRoute(): RouteApi | null {
+  return useContext(RouteContext)
+}

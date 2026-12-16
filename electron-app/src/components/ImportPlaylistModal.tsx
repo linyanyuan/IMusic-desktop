@@ -28,13 +28,13 @@ import { Cover } from './Cover'
 import {
   IMPORT_PLATFORM_LABELS,
   PLAYLIST_IMPORT_MAX_SONGS,
-  PlaylistImportError,
   parsePlaylistImportInput,
   type ImportPlatform,
   type ImportedPlaylistPreview,
   type PlaylistImportProgress,
 } from '../services/playlistImport'
 import { useAuth, useLibrary } from '../state/hooks'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { DeskRoute, useRoute } from '../state/route'
 import { durationSeconds, formatTime, playlistCover, songCover } from '../state/songUtils'
@@ -257,10 +257,8 @@ export function ImportPlaylistModal() {
       if (abortRef.current !== controller) return
       if (controller.signal.aborted) {
         setErrorMessage(null)
-      } else if (error instanceof PlaylistImportError) {
-        setErrorMessage(error.message)
       } else {
-        setErrorMessage(error instanceof Error ? error.message : '解析失败，请稍后重试')
+        setErrorMessage(formatUserError(error, '解析失败，请稍后重试'))
       }
     } finally {
       if (abortRef.current === controller) {
@@ -356,7 +354,7 @@ export function ImportPlaylistModal() {
         route.go(DeskRoute.PlaylistDetail, { playlistId: savedId })
       }
     } catch (error) {
-      showNotice(error instanceof Error ? error.message : '导入失败，请稍后重试')
+      showNotice(formatUserError(error, '导入失败，请稍后重试'))
     } finally {
       setImporting(false)
     }

@@ -17,6 +17,7 @@ import {
 import { getServices } from '../../services/runtime'
 import { setDiscoverState, useDiscoverState } from '../../state/discoverState'
 import { useFollowedArtists } from '../../state/hooks'
+import { formatUserError } from '../../state/errorMessage'
 import { showNotice } from '../../state/notice'
 import { useRoute } from '../../state/route'
 
@@ -108,7 +109,7 @@ export function DiscoverArtistsSection() {
         setHasMore(res.hasMore)
       } catch (e) {
         if (serial !== reqSerialRef.current) return
-        setError(e instanceof Error ? e.message : String(e))
+        setError(formatUserError(e, '请稍后重试'))
         if (append) {
           showNotice('加载更多歌手失败，请点击重试')
         } else {

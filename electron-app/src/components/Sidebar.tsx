@@ -14,6 +14,8 @@ import {
   Home,
   ListMusic,
   ListPlus,
+  Loader2,
+  LogOut,
   Plus,
   Search,
   Settings,
@@ -28,6 +30,7 @@ import { DeskRoute, useRoute } from '../state/route'
 import { useDownloadManager } from '../state/downloadManager'
 import { useHasPendingUpdateBadge } from '../state/update'
 import { openImportPlaylistModal } from '../state/playlistImportModal'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { useAuth, useFollowedArtists, useLibrary } from '../state/hooks'
 import { playlistCover } from '../state/songUtils'
@@ -154,6 +157,8 @@ export function Sidebar() {
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
   const [busy, setBusy] = useState(false)
+  const [confirmLogout, setConfirmLogout] = useState(false)
+  const [logoutBusy, setLogoutBusy] = useState(false)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [createdCollapsed, setCreatedCollapsed] = useState(() =>
     readCollapsed(SIDEBAR_CREATED_COLLAPSED_KEY),
@@ -165,6 +170,7 @@ export function Sidebar() {
     readCollapsed(SIDEBAR_MY_MORE_EXPANDED_KEY),
   )
   const addMenuRef = useRef<HTMLDivElement | null>(null)
+  const logoutPopoverRef = useRef<HTMLDivElement | null>(null)
 
   const playlists = library.userPlaylists
   const createdPlaylists = useMemo(
@@ -194,6 +200,33 @@ export function Sidebar() {
       window.removeEventListener('keydown', onKeyDown)
     }
   }, [addMenuOpen])
+
+  // 点击外部或 Esc 关闭退出登录确认气泡
+  useEffect(() => {
+    if (!confirmLogout) return
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        !logoutBusy &&
+        logoutPopoverRef.current != null &&
+        !logoutPopoverRef.current.contains(e.target as Node)
+      ) {
+        setConfirmLogout(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !logoutBusy) setConfirmLogout(false)
+    }
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [confirmLogout, logoutBusy])
+
+  useEffect(() => {
+    if (auth.user == null && confirmLogout) setConfirmLogout(false)
+  }, [auth.user, confirmLogout])
 
   const toggleCreatedCollapsed = () => {
     setCreatedCollapsed((prev) => {
@@ -247,6 +280,20 @@ export function Sidebar() {
       setCreating(false)
     } finally {
       setBusy(false)
+    }
+  }
+
+  const submitLogout = async () => {
+    if (logoutBusy) return
+    setLogoutBusy(true)
+    try {
+      await auth.logout()
+      setConfirmLogout(false)
+      showNotice('已退出登录')
+    } catch (e) {
+      showNotice(`退出登录失败：${formatUserError(e, '请稍后重试')}`)
+    } finally {
+      setLogoutBusy(false)
     }
   }
 
@@ -313,18 +360,18 @@ export function Sidebar() {
             onClick={() => route.go(DeskRoute.Home)}
           />
           <NavItem
-            active={route.route === DeskRoute.Discover}
-            icon={<Compass size={16} strokeWidth={1.75} />}
-            label="精选"
-            testid="nav-discover"
-            onClick={() => route.go(DeskRoute.Discover)}
-          />
-          <NavItem
             active={route.route === DeskRoute.Search}
             icon={<Search size={16} strokeWidth={1.75} />}
             label="搜索"
             testid="nav-search"
             onClick={() => route.go(DeskRoute.Search)}
+          />
+          <NavItem
+            active={route.route === DeskRoute.Discover}
+            icon={<Compass size={16} strokeWidth={1.75} />}
+            label="精选"
+            testid="nav-discover"
+            onClick={() => route.go(DeskRoute.Discover)}
           />
         </div>
 
@@ -517,7 +564,7 @@ export function Sidebar() {
                       if (window.confirm(`删除歌单「${name}」？此操作不可恢复。`)) {
                         void library.deletePlaylist(id).catch((err) => {
                           showNotice(
-                            `删除歌单失败：${err instanceof Error && err.message ? err.message : String(err)}`,
+                            `删除歌单失败：${formatUserError(err, '请稍后重试')}`,
                           )
                         })
                       }
@@ -585,7 +632,7 @@ export function Sidebar() {
                       if (window.confirm(`取消收藏歌单「${name}」？`)) {
                         void library.collectPlaylist(pl).catch((err) => {
                           showNotice(
-                            `取消收藏失败：${err instanceof Error ? err.message : String(err)}`,
+                            `取消收藏失败：${formatUserError(err, '请稍后重试')}`,
                           )
                         })
                       }
@@ -625,28 +672,101 @@ export function Sidebar() {
             ) : undefined
           }
         />
-        {/* 我的主页（登录态入口，对应 Flutter DesktopUserLoginArea） */}
-        <button
-          type="button"
-          data-testid="nav-profile"
-          onClick={() => route.go(DeskRoute.Profile)}
-          className={`mt-0.5 flex w-full items-center gap-3 rounded-lg px-3 py-[7px] text-left text-[13.5px] transition-colors ${
-            route.route === DeskRoute.Profile
-              ? 'bg-accent/10 font-medium text-accent'
-              : 'text-primary hover:bg-hover'
-          }`}
-        >
-          {auth.user != null ? (
-            <UserAvatar user={auth.user} size={20} />
-          ) : (
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-hover text-[9px] font-semibold text-secondary">
-              ·
+        {/* 我的主页（登录态入口）+ 快捷退出登录 / 登录 */}
+        <div className="mt-0.5 flex items-center gap-1">
+          <button
+            type="button"
+            data-testid="nav-profile"
+            onClick={() => route.go(DeskRoute.Profile)}
+            className={`flex min-w-0 flex-1 items-center gap-3 rounded-lg px-3 py-[7px] text-left text-[13.5px] transition-colors ${
+              route.route === DeskRoute.Profile
+                ? 'bg-accent/10 font-medium text-accent'
+                : 'text-primary hover:bg-hover'
+            }`}
+          >
+            {auth.user != null ? (
+              <UserAvatar user={auth.user} size={20} />
+            ) : (
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-hover text-[9px] font-semibold text-secondary">
+                ·
+              </span>
+            )}
+            <span className="truncate">
+              {auth.user != null ? auth.user.nickname || auth.user.username : '未登录'}
             </span>
+          </button>
+          {auth.user != null ? (
+            <div ref={logoutPopoverRef} className="relative shrink-0">
+              <button
+                type="button"
+                data-testid="sidebar-logout"
+                aria-label="退出登录"
+                aria-haspopup="dialog"
+                aria-expanded={confirmLogout}
+                title="退出登录"
+                disabled={logoutBusy}
+                onClick={() => setConfirmLogout((prev) => !prev)}
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors disabled:opacity-40 ${
+                  confirmLogout
+                    ? 'bg-accent/10 text-accent'
+                    : 'text-secondary hover:bg-accent/10 hover:text-accent'
+                }`}
+              >
+                {logoutBusy ? (
+                  <Loader2 size={14} strokeWidth={1.85} className="animate-spin" />
+                ) : (
+                  <LogOut size={15} strokeWidth={1.75} />
+                )}
+              </button>
+              {confirmLogout && (
+                <div
+                  role="dialog"
+                  aria-label="确认退出登录"
+                  data-testid="sidebar-logout-popover"
+                  className="absolute bottom-full right-0 z-50 mb-2 w-[216px] rounded-xl border border-subtle bg-card p-3 shadow-[0_12px_32px_rgba(0,0,0,0.16)]"
+                >
+                  <p className="truncate text-[13px] font-medium text-primary">
+                    退出「{auth.user.nickname || auth.user.username}」？
+                  </p>
+                  <div className="mt-2.5 flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      disabled={logoutBusy}
+                      onClick={() => setConfirmLogout(false)}
+                      className="rounded-lg px-2.5 py-1 text-[12px] text-secondary transition-colors hover:bg-hover hover:text-primary disabled:opacity-40"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="sidebar-logout-confirm"
+                      disabled={logoutBusy}
+                      onClick={() => void submitLogout()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-40"
+                    >
+                      {logoutBusy ? <Loader2 size={12} className="animate-spin" /> : null}
+                      退出
+                    </button>
+                  </div>
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -bottom-[5px] right-[11px] h-2.5 w-2.5 rotate-45 border-b border-r border-subtle bg-card"
+                  />
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="sidebar-login"
+              aria-label="去登录"
+              onClick={() => route.go(DeskRoute.Settings)}
+              className="shrink-0 rounded-md px-2 py-1 text-[12px] font-medium text-accent transition-colors hover:bg-accent/10"
+            >
+              登录
+            </button>
           )}
-          <span className="truncate">
-            {auth.user != null ? auth.user.nickname || auth.user.username : '未登录'}
-          </span>
-        </button>
+        </div>
       </div>
 
       <Modal open={creating} title="新建歌单" onClose={() => setCreating(false)}>

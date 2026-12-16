@@ -14,6 +14,7 @@
 
 import type { DownloadQuality, Song } from '../services/models'
 import { getServices } from '../services/runtime'
+import { formatUserError } from './errorMessage'
 
 /** 与 PlayerContext.songKey 同款：播放与缓存必须用同一把 key 才能命中 */
 function songKey(song: Song): string {
@@ -110,9 +111,41 @@ export async function cacheSongsSequentially(
       await cacheSong(song, quality)
       ok += 1
     } catch (e) {
-      failed.push({ song, error: e instanceof Error ? e.message : String(e) })
+      failed.push({ song, error: formatUserError(e, '缓存失败') })
     }
   }
 
   return { ok, failed }
+}
+
+export interface CacheDirectorySwitchSummary {
+  directory: string
+  previousDirectory?: string
+  moved: number
+  skipped: number
+  failed: number
+}
+
+/** 统一格式化切换下载目录后的迁移结果提示（供设置页与本地下载页共用，避免文案漂移） */
+export function formatCacheDirectorySwitchMessage(result: CacheDirectorySwitchSummary): string {
+  const prevNote =
+    result.previousDirectory != null && result.previousDirectory !== ''
+      ? `，原目录（${result.previousDirectory}）已保留`
+      : '，原目录已保留'
+  const skipNote =
+    result.skipped > 0 ? `，另有 ${result.skipped} 首在目标目录已存在（仍保留在原目录）` : ''
+
+  if (result.moved > 0 && result.failed === 0) {
+    return `下载目录已切换至 ${result.directory}，已自动迁移 ${result.moved} 首歌曲${skipNote}`
+  }
+  if (result.moved > 0 && result.failed > 0) {
+    return `下载目录已切换至 ${result.directory}，已迁移 ${result.moved} 首，${result.failed} 首迁移失败${prevNote}${skipNote}`
+  }
+  if (result.failed > 0) {
+    return `下载目录已切换至 ${result.directory}，有 ${result.failed} 首迁移失败${prevNote}${skipNote}`
+  }
+  if (result.skipped > 0) {
+    return `下载目录已切换至 ${result.directory}，${result.skipped} 首在目标目录已存在（原目录仍保留）`
+  }
+  return `下载目录已切换至 ${result.directory}`
 }

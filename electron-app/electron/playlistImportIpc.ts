@@ -94,7 +94,7 @@ function withResponseUrl(res: Response, url: string): Response {
 
 function createAbortError(signal?: AbortSignal | null): Error {
   if (signal?.reason instanceof Error) return signal.reason
-  const err = new Error('The operation was aborted.')
+  const err = new Error('请求已取消')
   err.name = 'AbortError'
   return err
 }

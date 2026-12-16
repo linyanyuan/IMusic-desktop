@@ -9,12 +9,13 @@ import { useEffect, useMemo, useState } from 'react'
 import { Check, Loader2, Mic2, Play, Plus, RotateCw, Shuffle } from 'lucide-react'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { Cover } from '../components/Cover'
-import { SongTable } from '../components/SongTable'
+import { CollectionStickyHeader, SongTable } from '../components/SongTable'
 import { usePlayer } from '../contexts/PlayerContext'
 import { MAX_FOLLOWED_ARTISTS, normalizeFollowedArtistName } from '../services/followedArtists'
 import type { Song } from '../services/models'
 import { getServices } from '../services/runtime'
 import { useFollowedArtists } from '../state/hooks'
+import { formatUserError } from '../state/errorMessage'
 import { showNotice } from '../state/notice'
 import { useRoute } from '../state/route'
 import {
@@ -85,7 +86,7 @@ export function ArtistView() {
       } catch (e) {
         if (!alive) return
         setArtist(null)
-        setError(e instanceof Error ? e.message : String(e))
+        setError(formatUserError(e, '请稍后重试'))
         setLoading(false)
       }
     })()
@@ -161,6 +162,24 @@ export function ArtistView() {
     )
   }
 
+  const handleToggleFollow = () => {
+    if (!canFollow) return
+    const res = followedArtists.toggle({
+      id: artist.id,
+      name: artist.name,
+      avatarUrl: artist.coverUrl ?? '',
+    })
+    if (res.action === 'followed' || (res.action === undefined && res.followed)) {
+      showNotice(`已关注 ${artist.name}`)
+    } else if (res.action === 'unfollowed') {
+      showNotice(`已取消关注 ${artist.name}`)
+    } else if (res.action === 'limit_reached') {
+      showNotice(`最多关注 ${MAX_FOLLOWED_ARTISTS} 位歌手`)
+    } else {
+      showNotice('暂时无法关注该歌手')
+    }
+  }
+
   return (
     <div data-testid="artist-view" className="space-y-7">
       <div className="flex items-end gap-7">
@@ -207,23 +226,7 @@ export function ArtistView() {
               type="button"
               data-testid="artist-follow-btn"
               disabled={!canFollow}
-              onClick={() => {
-                if (!canFollow) return
-                const res = followedArtists.toggle({
-                  id: artist.id,
-                  name: artist.name,
-                  avatarUrl: artist.coverUrl ?? '',
-                })
-                if (res.action === 'followed' || (res.action === undefined && res.followed)) {
-                  showNotice(`已关注 ${artist.name}`)
-                } else if (res.action === 'unfollowed') {
-                  showNotice(`已取消关注 ${artist.name}`)
-                } else if (res.action === 'limit_reached') {
-                  showNotice(`最多关注 ${MAX_FOLLOWED_ARTISTS} 位歌手`)
-                } else {
-                  showNotice('暂时无法关注该歌手')
-                }
-              }}
+              onClick={handleToggleFollow}
               className={
                 followed
                   ? 'group/follow flex items-center gap-1.5 rounded-full bg-accent/10 px-5 py-2 text-[13.5px] font-medium text-accent transition-colors hover:bg-accent/15 disabled:opacity-40'
@@ -252,6 +255,55 @@ export function ArtistView() {
       <SongTable
         songs={songs}
         selectionScopeKey={`artist:${artistId}`}
+        stickyHeader={
+          <CollectionStickyHeader
+            artwork={
+              artist.coverUrl != null ? (
+                <Cover
+                  src={artist.coverUrl}
+                  size={32}
+                  radius="rounded-full"
+                  className="shadow-sm"
+                  iconSize={15}
+                  seed={artist.name}
+                />
+              ) : (
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-fill text-secondary">
+                  <Mic2 size={15} strokeWidth={1.6} />
+                </div>
+              )
+            }
+            title={artist.name}
+            songCount={songs.length}
+            totalSeconds={totalSeconds}
+            onPlayAll={() => playAll(false)}
+            onShuffle={() => playAll(true)}
+            extraActions={
+              <button
+                type="button"
+                disabled={!canFollow}
+                onClick={handleToggleFollow}
+                className={
+                  followed
+                    ? 'flex items-center gap-1 rounded-full bg-accent/10 px-3 py-1.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent/15 disabled:opacity-40'
+                    : 'flex items-center gap-1 rounded-full border border-subtle bg-bg-main/80 px-3 py-1.5 text-[12px] font-medium text-primary transition-colors hover:border-accent/40 hover:text-accent disabled:opacity-40'
+                }
+              >
+                {followed ? (
+                  <>
+                    <Check size={12} strokeWidth={2} />
+                    已关注
+                  </>
+                ) : (
+                  <>
+                    <Plus size={12} strokeWidth={2} />
+                    关注
+                  </>
+                )}
+              </button>
+            }
+          />
+        }
         onPlay={(song, index) => {
           const queue = songs.map((s) => s.extra)
           player.playSong(queue[index] ?? song.extra, queue)

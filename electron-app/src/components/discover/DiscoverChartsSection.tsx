@@ -24,6 +24,7 @@ import {
 } from '../../services/hotCharts'
 import type { Song } from '../../services/models'
 import { getServices } from '../../services/runtime'
+import { formatUserError } from '../../state/errorMessage'
 import { showNotice } from '../../state/notice'
 import { usePlayPlaylist } from '../../state/playPlaylist'
 import { DeskRoute, useRoute } from '../../state/route'
@@ -358,7 +359,7 @@ export function DiscoverChartsSection() {
       .catch((e) => {
         if (!alive) return
         setExtraToplists([])
-        setExtraError(e instanceof Error ? e.message : String(e))
+        setExtraError(formatUserError(e, '请稍后重试'))
         setExtraLoading(false)
         showNotice('扩展榜单加载失败，请稍后重试')
       })

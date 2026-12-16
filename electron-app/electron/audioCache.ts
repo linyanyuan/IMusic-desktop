@@ -18,8 +18,8 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { open, readFile, stat, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { copyFile, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, extname, join, resolve } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { enqueueDownload } from './downloadQueue'
 
@@ -42,7 +42,269 @@ export const AUDIO_SCHEME = 'imusic-audio'
 /** 用户可在设置页指定缓存目录；为 null 时用 userData/audio-cache */
 let directoryOverride: string | null = null
 
-/** 设置页下发缓存目录（空串/null 表示恢复默认）。返回最终生效的目录 */
+export interface CacheDirectorySwitchResult {
+  directory: string
+  previousDirectory?: string
+  moved: number
+  skipped: number
+  failed: number
+}
+
+/** 防止并发切换下载目录引发两次迁移竞争 */
+let activeDirectorySwitch: Promise<CacheDirectorySwitchResult> | null = null
+/** 切换迁移进行中时的旧/新目录对，供读路径双目录回退，避免已搬走歌曲返回 410 */
+let activeMigrationDirs: { from: string; to: string } | null = null
+
+function assertNotSwitchingDirectory(): void {
+  if (activeDirectorySwitch != null) {
+    throw new Error('正在切换下载目录，请稍后重试')
+  }
+}
+
+function isSameDirectoryPath(a: string, b: string): boolean {
+  const ra = resolve(a)
+  const rb = resolve(b)
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
+}
+
+function pickAvailableDestFileName(
+  toDir: string,
+  desiredName: string,
+  reservedLower: Set<string>,
+): string {
+  const safeName = isSafeRelativeFileName(desiredName) ? desiredName : basename(desiredName)
+  if (!reservedLower.has(safeName.toLowerCase()) && !existsSync(join(toDir, safeName))) {
+    reservedLower.add(safeName.toLowerCase())
+    return safeName
+  }
+  const ext = extname(safeName)
+  const stem = ext !== '' ? safeName.slice(0, -ext.length) : safeName
+  for (let n = 2; n < 10_000; n++) {
+    const candidate = `${stem} (${n})${ext}`
+    if (!reservedLower.has(candidate.toLowerCase()) && !existsSync(join(toDir, candidate))) {
+      reservedLower.add(candidate.toLowerCase())
+      return candidate
+    }
+  }
+  const fallback = `${stem}-${Date.now()}${ext}`
+  reservedLower.add(fallback.toLowerCase())
+  return fallback
+}
+
+async function moveFileSafe(srcPath: string, destPath: string): Promise<void> {
+  try {
+    await rename(srcPath, destPath)
+    return
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EBUSY') {
+      throw err
+    }
+  }
+
+  // 跨盘（EXDEV）或目标分区无法直接 rename 时，先复制到临时文件并校验字节数再原子替换
+  const tmpDest = `${destPath}.moving.tmp`
+  try {
+    const srcStat = await stat(srcPath)
+    await copyFile(srcPath, tmpDest)
+    const tmpStat = await stat(tmpDest)
+    if (tmpStat.size !== srcStat.size) {
+      throw new Error('迁移文件大小校验不一致')
+    }
+    await rename(tmpDest, destPath)
+  } catch (err) {
+    await rm(tmpDest, { force: true }).catch(() => undefined)
+    throw err
+  }
+
+  // 新目录已原子落盘后再删除源文件；若旧文件正被播放器占用（EBUSY），仅告警不回滚新副本
+  try {
+    await rm(srcPath, { force: true })
+  } catch (err) {
+    console.warn(`[audioCache] 源文件已复制到新目录但暂无法删除旧文件 (${srcPath}):`, err)
+  }
+}
+
+/**
+ * 将本应用托管的已下载歌曲文件与 `cache-index.json` 从 `fromDir` 安全迁移到 `toDir`：
+ * - 仅搬迁索引登记或旧版 64 位哈希命名的本应用音频文件，绝不触碰用户自有文件；
+ * - 支持跨磁盘搬迁（EXDEV 回退临时文件复制 + 字节校验 + 原子 rename）；
+ * - 若目标目录已有其他已下载歌曲，自动合并索引且遇同名文件自动编号避让；
+ * - 先原子写目标索引，再清理源索引，确保中途异常不丢元数据。
+ */
+export async function migrateCacheDirectoryIn(
+  fromDir: string,
+  toDir: string,
+): Promise<Omit<CacheDirectorySwitchResult, 'directory'>> {
+  const normFrom = resolve(fromDir)
+  const normTo = resolve(toDir)
+  if (isSameDirectoryPath(normFrom, normTo)) {
+    return { moved: 0, skipped: 0, failed: 0 }
+  }
+
+  await mkdir(normTo, { recursive: true })
+  if (!existsSync(normFrom)) {
+    return { moved: 0, skipped: 0, failed: 0 }
+  }
+
+  const fromIndex = readCacheIndex(normFrom)
+  const toIndex = readCacheIndex(normTo)
+  const reservedLower = new Set<string>()
+  try {
+    for (const name of readdirSync(normTo)) {
+      reservedLower.add(name.toLowerCase())
+    }
+  } catch {
+    /* ignore */
+  }
+
+  const remainingFromIndex: CacheIndex = {}
+  const movedSourceNamesLower = new Set<string>()
+  let moved = 0
+  let skipped = 0
+  let failed = 0
+  let toIndexDirty = false
+
+  for (const [key, entry] of Object.entries(fromIndex)) {
+    const srcPath = resolveCacheFileIn(normFrom, key, fromIndex)
+    if (srcPath == null || !fileHasContent(srcPath)) continue
+
+    const srcName = basename(srcPath)
+    const existingTargetPath = resolveCacheFileIn(normTo, key, toIndex)
+    if (existingTargetPath != null && fileHasContent(existingTargetPath)) {
+      remainingFromIndex[key] = entry
+      skipped += 1
+      continue
+    }
+
+    const desiredName =
+      entry.fileName != null && isSafeRelativeFileName(entry.fileName) ? entry.fileName : srcName
+    const destFileName = pickAvailableDestFileName(normTo, desiredName, reservedLower)
+    const destPath = join(normTo, destFileName)
+
+    try {
+      await moveFileSafe(srcPath, destPath)
+      const oldReceipt = receiptPathFor(srcPath)
+      if (existsSync(oldReceipt)) {
+        await moveFileSafe(oldReceipt, receiptPathFor(destPath)).catch(() => undefined)
+      }
+      toIndex[key] = { ...entry, fileName: destFileName }
+      toIndexDirty = true
+      // 每完成一首即原子更新目标索引：既防中途异常产生孤儿文件，也让迁移期间播放双目录查找立刻命中
+      writeCacheIndex(normTo, toIndex)
+      movedSourceNamesLower.add(srcName.toLowerCase())
+      moved += 1
+    } catch (err) {
+      console.warn(`[audioCache] 迁移音频文件失败 (${srcName}):`, err)
+      remainingFromIndex[key] = entry
+      failed += 1
+    }
+  }
+
+  // 兼容极早期未入索引的 64 位哈希音频文件（排除已搬走及留在源索引中的条目，含无 fileName 的旧版条目）
+  const remainingFromNames = new Set<string>()
+  for (const [key, entry] of Object.entries(remainingFromIndex)) {
+    if (entry.fileName != null) remainingFromNames.add(entry.fileName.toLowerCase())
+    const remainingPath = resolveCacheFileIn(normFrom, key, fromIndex)
+    if (remainingPath != null) remainingFromNames.add(basename(remainingPath).toLowerCase())
+  }
+  let sourceNames: string[] = []
+  try {
+    sourceNames = readdirSync(normFrom)
+  } catch {
+    sourceNames = []
+  }
+  for (const name of sourceNames) {
+    if (!LEGACY_HASH_AUDIO_RE.test(name)) continue
+    const lower = name.toLowerCase()
+    if (movedSourceNamesLower.has(lower) || remainingFromNames.has(lower)) continue
+    const srcPath = join(normFrom, name)
+    if (!fileHasContent(srcPath)) continue
+    const destPath = join(normTo, name)
+    if (reservedLower.has(lower) || existsSync(destPath)) {
+      skipped += 1
+      continue
+    }
+    try {
+      await moveFileSafe(srcPath, destPath)
+      reservedLower.add(lower)
+      const oldReceipt = receiptPathFor(srcPath)
+      if (existsSync(oldReceipt)) {
+        await moveFileSafe(oldReceipt, receiptPathFor(destPath)).catch(() => undefined)
+      }
+      moved += 1
+    } catch (err) {
+      console.warn(`[audioCache] 迁移旧版缓存文件失败 (${name}):`, err)
+      failed += 1
+    }
+  }
+
+  if (toIndexDirty) {
+    writeCacheIndex(normTo, toIndex)
+  }
+
+  if (Object.keys(remainingFromIndex).length > 0) {
+    writeCacheIndex(normFrom, remainingFromIndex)
+  } else if (existsSync(cacheIndexPathIn(normFrom))) {
+    try {
+      rmSync(cacheIndexPathIn(normFrom), { force: true })
+    } catch {
+      /* ignore */
+    }
+    try {
+      rmSync(cacheIndexTmpPathIn(normFrom), { force: true })
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { moved, skipped, failed }
+}
+
+/**
+ * 用户主动切换下载目录：先校验无进行中下载，再将旧目录已下载歌曲迁移至新目录并切换生效路径。
+ */
+export async function switchCacheDirectory(
+  dir: string | null,
+): Promise<CacheDirectorySwitchResult> {
+  if (activeDirectorySwitch != null) {
+    throw new Error('正在迁移下载目录，请稍候完成')
+  }
+  if (collectActiveDownloadKeys().size > 0) {
+    throw new Error('存在进行中的下载任务，请等待完成或取消后再切换下载目录')
+  }
+
+  const fromDir = cacheDir()
+  const trimmed = dir?.trim() ?? ''
+  const nextOverride = trimmed === '' ? null : trimmed
+  const targetDir = nextOverride ?? join(app.getPath('userData'), 'audio-cache')
+
+  activeMigrationDirs = { from: fromDir, to: targetDir }
+  const run = (async (): Promise<CacheDirectorySwitchResult> => {
+    const stats = await migrateCacheDirectoryIn(fromDir, targetDir)
+    if (stats.moved === 0 && stats.failed > 0) {
+      throw new Error(
+        `有 ${stats.failed} 首歌曲迁移失败，已保留原下载目录（${fromDir}），请检查磁盘空间或文件占用后重试`,
+      )
+    }
+    directoryOverride = nextOverride
+    return {
+      directory: cacheDir(),
+      previousDirectory: fromDir,
+      ...stats,
+    }
+  })()
+
+  activeDirectorySwitch = run
+  try {
+    return await run
+  } finally {
+    activeMigrationDirs = null
+    activeDirectorySwitch = null
+  }
+}
+
+/** 设置页下发缓存目录（仅同步生效路径、不搬迁文件，供冷启动初始化使用）。返回最终生效的目录 */
 export function setCacheDirectory(dir: string | null): string {
   const trimmed = dir?.trim() ?? ''
   directoryOverride = trimmed === '' ? null : trimmed
@@ -221,7 +483,13 @@ export function cachePathFor(id: string): string {
 /** 已经是 cache key（token）时直接解析真实路径；协议层用它，保证与 getOrDownload 同目录 */
 export function cachePathForToken(token: string): string {
   const dir = cacheDir()
-  return resolveCacheFileIn(dir, token) ?? cachePathForTokenIn(dir, token)
+  const primary = resolveCacheFileIn(dir, token)
+  if (primary != null) return primary
+  if (activeMigrationDirs != null && !isSameDirectoryPath(dir, activeMigrationDirs.to)) {
+    const migrated = resolveCacheFileIn(activeMigrationDirs.to, token)
+    if (migrated != null) return migrated
+  }
+  return cachePathForTokenIn(dir, token)
 }
 
 /** 纯函数版：显式给缓存目录的旧版哈希路径，便于单测兼容 */
@@ -360,10 +628,16 @@ export async function resolveVerifiedAudioByTokenIn(
   return { path: filePath, kind: report.kind }
 }
 
-export function resolveVerifiedAudioByToken(
+export async function resolveVerifiedAudioByToken(
   token: string,
 ): Promise<{ path: string; kind: AudioContainerKind } | null> {
-  return resolveVerifiedAudioByTokenIn(cacheDir(), token)
+  const dir = cacheDir()
+  const primary = await resolveVerifiedAudioByTokenIn(dir, token)
+  if (primary != null) return primary
+  if (activeMigrationDirs != null && !isSameDirectoryPath(dir, activeMigrationDirs.to)) {
+    return resolveVerifiedAudioByTokenIn(activeMigrationDirs.to, token)
+  }
+  return null
 }
 
 // ---------------- 下载 + 入库 ----------------
@@ -474,6 +748,9 @@ export function getOrDownload(
   headers: Record<string, string>,
   meta?: CacheTrackMeta,
 ): Promise<CacheEntry> {
+  if (activeDirectorySwitch != null) {
+    return Promise.reject(new Error('正在切换下载目录，请稍后重试'))
+  }
   const existing = inflight.get(id)
   if (existing != null) return existing
   const task = performDownload(id, url, headers, meta).finally(() => {
@@ -609,7 +886,7 @@ async function performDownload(
     }
     if (result.bytes <= 0) {
       rmSync(partPath, { force: true })
-      throw new Error('downloaded empty file')
+      throw new Error('下载的音频文件为空')
     }
 
     broadcastCacheProgress({
@@ -622,7 +899,7 @@ async function performDownload(
     const kind = await sniffContainerKind(partPath)
     if (kind === 'unknown') {
       rmSync(partPath, { force: true })
-      throw new Error('downloaded file failed container-header check')
+      throw new Error('下载的音频文件格式校验失败')
     }
 
     const digest = await sha256File(partPath)
@@ -925,7 +1202,13 @@ export function lookupCachedIn(
 }
 
 export function lookupCached(id: string): { url: string; bytes: number } | null {
-  return lookupCachedIn(cacheDir(), id)
+  const dir = cacheDir()
+  const primary = lookupCachedIn(dir, id)
+  if (primary != null) return primary
+  if (activeMigrationDirs != null && !isSameDirectoryPath(dir, activeMigrationDirs.to)) {
+    return lookupCachedIn(activeMigrationDirs.to, id)
+  }
+  return null
 }
 
 /** 离线缓存列表，按入库时间倒序；文件已不在的项顺手从索引剔除且不返回 */
@@ -950,6 +1233,7 @@ export function removeCachedIn(dir: string, id: string): boolean {
 }
 
 export function removeCached(id: string): boolean {
+  assertNotSwitchingDirectory()
   return removeCachedIn(cacheDir(), id)
 }
 
@@ -1130,6 +1414,7 @@ export function clearCacheIn(
 }
 
 export function clearCache(): { removed: number; freedBytes: number } {
+  assertNotSwitchingDirectory()
   return clearCacheIn(cacheDir(), collectActiveDownloadKeys())
 }
 
@@ -1173,6 +1458,7 @@ export function clearExpiredIn(dir: string, maxAgeMs: number): { removed: number
 }
 
 export function clearExpired(maxAgeMs: number): { removed: number } {
+  assertNotSwitchingDirectory()
   return clearExpiredIn(cacheDir(), maxAgeMs)
 }
 
@@ -1253,6 +1539,9 @@ export function registerAudioCacheHandlers(): void {
   ipcMain.handle('imusic:cacheSetDirectory', (_e, dir: string | null) =>
     setCacheDirectory(dir),
   )
+  ipcMain.handle('imusic:cacheSwitchDirectory', (_e, dir: string | null) =>
+    switchCacheDirectory(dir),
+  )
   ipcMain.handle('imusic:cacheClear', () => clearCache())
   ipcMain.handle('imusic:cacheClearExpired', (_e, maxAgeMs: number) =>
     clearExpired(maxAgeMs),
@@ -1281,7 +1570,7 @@ export function registerAudioCacheHandlers(): void {
   ipcMain.handle('imusic:cachePickDirectory', async () => {
     const result = await dialog.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
-      title: '选择下载与缓存目录',
+      title: '选择下载目录',
     })
     if (result.canceled || result.filePaths.length === 0) return null
     return result.filePaths[0]

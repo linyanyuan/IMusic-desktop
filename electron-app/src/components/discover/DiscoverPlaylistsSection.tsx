@@ -18,6 +18,7 @@ import {
   BROWSE_CATEGORY_GROUPS,
   genreByKey,
 } from '../../state/genres'
+import { formatUserError } from '../../state/errorMessage'
 import { showNotice } from '../../state/notice'
 import { usePlayPlaylist } from '../../state/playPlaylist'
 import { DeskRoute, useRoute } from '../../state/route'
@@ -217,7 +218,7 @@ export function DiscoverPlaylistsSection() {
         setHasMore(mapped.length >= PAGE_SIZE)
       } catch (e) {
         if (serial !== reqSerialRef.current) return
-        setError(e instanceof Error ? e.message : String(e))
+        setError(formatUserError(e, '请稍后重试'))
         if (append) {
           showNotice('加载更多歌单失败，请点击重试')
         } else {

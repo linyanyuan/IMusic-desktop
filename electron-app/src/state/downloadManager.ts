@@ -18,6 +18,7 @@ import {
   normalizeSearchDedupeText,
 } from '../services/unifiedSearch'
 import { chainDownloadHeaders } from './offlineCache'
+import { formatUserError } from './errorMessage'
 import { showNotice } from './notice'
 
 export type DownloadTaskStage =
@@ -252,9 +253,7 @@ export function findActiveDownloadMatch(
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim().length > 0) return error.message.trim()
-  const raw = String(error ?? '').trim()
-  return raw.length > 0 ? raw : '下载失败'
+  return formatUserError(error, '下载失败')
 }
 
 function handleCacheProgress(progress: CacheDownloadProgress): void {

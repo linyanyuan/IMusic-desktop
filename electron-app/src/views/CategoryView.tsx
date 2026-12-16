@@ -22,6 +22,7 @@ import {
 } from '../state/categoryTab'
 import { usePlayPlaylist } from '../state/playPlaylist'
 import { getServices } from '../services/runtime'
+import { formatUserError } from '../state/errorMessage'
 import { toSongs, songCover } from '../state/songUtils'
 import type { Song } from '../services/models'
 
@@ -139,7 +140,7 @@ export function CategoryView() {
         setPlHasMore(mapped.length >= PLAYLIST_PAGE_SIZE)
       } catch (e) {
         if (requestId !== playlistReqRef.current) return
-        setPlError(e instanceof Error ? e.message : String(e))
+        setPlError(formatUserError(e, '请稍后重试'))
         if (!append) setPlaylists([])
         setPlHasMore(false)
       } finally {
@@ -166,7 +167,7 @@ export function CategoryView() {
         return mapped
       } catch (e) {
         if (requestId !== songReqRef.current) return []
-        setSongError(e instanceof Error ? e.message : String(e))
+        setSongError(formatUserError(e, '请稍后重试'))
         setSongs([])
         return []
       } finally {

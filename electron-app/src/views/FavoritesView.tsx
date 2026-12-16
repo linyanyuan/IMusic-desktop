@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import { Play, Shuffle, Heart } from 'lucide-react'
-import { SongTable } from '../components/SongTable'
+import { CollectionStickyHeader, SongTable } from '../components/SongTable'
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal'
 import { usePlayer } from '../contexts/PlayerContext'
 import { useLibrary } from '../state/hooks'
@@ -68,6 +68,20 @@ export function FavoritesView() {
       <SongTable
         songs={songs}
         selectionScopeKey="favorites"
+        stickyHeader={
+          <CollectionStickyHeader
+            artwork={
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-accent to-accent-hover text-white shadow-sm">
+                <Heart size={15} strokeWidth={2} fill="currentColor" />
+              </div>
+            }
+            title="我喜欢的音乐"
+            songCount={songs.length}
+            totalSeconds={totalSeconds}
+            onPlayAll={() => playAll(false)}
+            onShuffle={() => playAll(true)}
+          />
+        }
         onPlay={(song) => {
           const queue = songs.map((s) => s.extra)
           const index = songs.findIndex((s) => s.id === song.id)

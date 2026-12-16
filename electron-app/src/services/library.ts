@@ -550,12 +550,12 @@ export class LibraryService {
     const generation = this.libraryGeneration
     const operation = this.mutationTail.then(async () => {
       if (generation !== this.libraryGeneration || !this.isReady) {
-        throw new LibraryMutationCancelled('Account library changed')
+        throw new LibraryMutationCancelled('账号曲库状态已变更')
       }
       const candidate = buildCandidate(this.committedLibrary)
       await this.saveRemoteLibrary(candidate)
       if (generation !== this.libraryGeneration || !this.isReady) {
-        throw new LibraryMutationCancelled('Account library changed')
+        throw new LibraryMutationCancelled('账号曲库状态已变更')
       }
       this.committedLibrary = candidate
     })
@@ -657,7 +657,7 @@ export class LibraryService {
     generation: number,
   ): Promise<void> {
     if (generation !== this.libraryGeneration) {
-      throw new LibraryMutationCancelled('Account library changed')
+      throw new LibraryMutationCancelled('账号曲库状态已变更')
     }
     const rawSong = songToJson(song)
     const isLiked = this.state.likedSongs.some((item) =>
@@ -670,7 +670,7 @@ export class LibraryService {
     const resolved = isLiked ? song : await this.resolvePlaybackMetadata(song)
     if (generation !== this.libraryGeneration) {
       this.releaseEntity(entityKey, operationId)
-      throw new LibraryMutationCancelled('Account library changed')
+      throw new LibraryMutationCancelled('账号曲库状态已变更')
     }
     const resolvedMap = songToJson(resolved)
 
@@ -811,7 +811,7 @@ export class LibraryService {
       candidates.map((c) => c.entityKey),
       async () => {
         if (generation !== this.libraryGeneration) {
-          throw new LibraryMutationCancelled('Account library changed')
+          throw new LibraryMutationCancelled('账号曲库状态已变更')
         }
         const existingIdentities = this.collectIdentitySet(
           this.state.likedSongs.map((item) => songToJson(item)),
@@ -835,7 +835,7 @@ export class LibraryService {
             uniqueNew.map((entry) => this.resolvePlaybackMetadata(entry.song)),
           )
           if (generation !== this.libraryGeneration) {
-            throw new LibraryMutationCancelled('Account library changed')
+            throw new LibraryMutationCancelled('账号曲库状态已变更')
           }
           const latestIdentities = this.collectIdentitySet(
             this.state.likedSongs.map((item) => songToJson(item)),
@@ -934,7 +934,7 @@ export class LibraryService {
 
     return this.enqueueLikeBatch(prematchedKeys, async () => {
       if (generation !== this.libraryGeneration) {
-        throw new LibraryMutationCancelled('Account library changed')
+        throw new LibraryMutationCancelled('账号曲库状态已变更')
       }
       const removed: Array<{ index: number; song: Song; entityKey: string }> = []
       for (let index = 0; index < this.state.likedSongs.length; index++) {
@@ -1174,7 +1174,7 @@ export class LibraryService {
           )
         })
         if (!foundPlaylist) {
-          throw new Error('Playlist no longer exists')
+          throw new Error('歌单不存在或已被删除')
         }
         return this.candidateLibrary(committed, { userPlaylists })
       })
@@ -1335,7 +1335,7 @@ export class LibraryService {
       for (const key of entityKeys) {
         this.releaseEntity(key, operationId)
       }
-      throw new LibraryMutationCancelled('Song add was cancelled')
+      throw new LibraryMutationCancelled('添加歌曲已取消')
     }
     entityKeys.add(parentEntityKey)
     this.entityOwners.set(parentEntityKey, operationId)
@@ -1372,7 +1372,7 @@ export class LibraryService {
           )
         })
         if (!foundPlaylist) {
-          throw new Error('Playlist no longer exists')
+          throw new Error('歌单不存在或已被删除')
         }
         return this.candidateLibrary(committed, { userPlaylists })
       })
@@ -1430,14 +1430,14 @@ export class LibraryService {
       uniqueCandidates.map((song) => this.resolvePlaybackMetadata(song)),
     )
     if (generation !== this.libraryGeneration) {
-      throw new LibraryMutationCancelled('Account library changed')
+      throw new LibraryMutationCancelled('账号曲库状态已变更')
     }
 
     const currentPlaylist = this.state.userPlaylists.find(
       (playlist) => asString(playlist['id']) === playlistId,
     )
     if (currentPlaylist == null || currentPlaylist['isCollected'] === true) {
-      throw new LibraryMutationCancelled('Playlist no longer exists')
+      throw new LibraryMutationCancelled('歌单不存在或已被删除')
     }
 
     const latestIdentities = this.collectIdentitySet(listOfMaps(currentPlaylist['songs']))
@@ -1498,7 +1498,7 @@ export class LibraryService {
           )
         })
         if (!foundPlaylist) {
-          throw new Error('Playlist no longer exists')
+          throw new Error('歌单不存在或已被删除')
         }
         return this.candidateLibrary(committed, { userPlaylists })
       })

@@ -5,14 +5,40 @@
  */
 
 import { useEffect, useState } from 'react'
-import { ChevronDown, Minus, Square, X, Copy } from 'lucide-react'
+import { ChevronDown, Minus, Monitor, Moon, Square, Sun, X, Copy } from 'lucide-react'
+import type { ThemeMode } from '../services/appSettings'
+import { useSettings } from '../state/hooks'
+import { showNotice } from '../state/notice'
 import { DeskRoute, useRoute } from '../state/route'
 import { BrandMark } from './BrandMark'
 import { NavHistoryControls } from './NavHistoryControls'
 
+/** 主题三态循环顺序：浅色 → 深色 → 跟随系统 → 浅色 */
+export function nextThemeMode(current: ThemeMode): ThemeMode {
+  if (current === 'light') return 'dark'
+  if (current === 'dark') return 'system'
+  return 'light'
+}
+
+export function themeModeLabel(mode: ThemeMode): string {
+  if (mode === 'light') return '浅色模式'
+  if (mode === 'dark') return '深色模式'
+  return '跟随系统'
+}
+
+function ThemeModeIcon({ mode }: { mode: ThemeMode }) {
+  if (mode === 'light') return <Sun size={14} strokeWidth={1.85} />
+  if (mode === 'dark') return <Moon size={14} strokeWidth={1.85} />
+  return <Monitor size={14} strokeWidth={1.85} />
+}
+
 export function TitleBar({ immersive = false }: { immersive?: boolean }) {
   const [maximized, setMaximized] = useState(false)
   const route = useRoute()
+  const settings = useSettings()
+  const themeMode = settings.themeMode
+  const nextMode = nextThemeMode(themeMode)
+  const themeTooltip = `当前：${themeModeLabel(themeMode)}（点击切换为${themeModeLabel(nextMode)}）`
 
   useEffect(() => {
     void window.imusicAPI?.winIsMaximized().then((v) => setMaximized(v ?? false))
@@ -69,6 +95,25 @@ export function TitleBar({ immersive = false }: { immersive?: boolean }) {
         </div>
       )}
       <div className="no-drag flex h-full items-center">
+        {!immersive && (
+          <>
+            <button
+              type="button"
+              data-testid="titlebar-theme-toggle"
+              data-theme-mode={themeMode}
+              aria-label={themeTooltip}
+              title={themeTooltip}
+              onClick={() => {
+                settings.setThemeMode(nextMode)
+                showNotice(`已切换为${themeModeLabel(nextMode)}`, 1400)
+              }}
+              className="flex h-7 w-8 items-center justify-center rounded-md text-secondary transition-colors hover:bg-hover hover:text-primary"
+            >
+              <ThemeModeIcon mode={themeMode} />
+            </button>
+            <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-subtle/80" />
+          </>
+        )}
         <button
           type="button"
           aria-label="最小化"
