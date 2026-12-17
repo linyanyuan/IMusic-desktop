@@ -279,10 +279,15 @@ export class AuthService {
     }
   }
 
-  async register(username: string, password: string, nickname?: string): Promise<void> {
+  async register(
+    username: string,
+    password: string,
+    nickname?: string,
+    inviteCode?: string,
+  ): Promise<void> {
     this.setState({ ...this.state, isLoading: true, invalidated: undefined })
     try {
-      const result = await this.registerRequest(username, password, nickname)
+      const result = await this.registerRequest(username, password, nickname, inviteCode)
       this.storage.setString(AUTH_TOKEN_KEY, result.token)
       this.sessionGeneration += 1
       this.setState({ user: result.user, token: result.token, isLoading: false })
@@ -352,12 +357,15 @@ export class AuthService {
     username: string,
     password: string,
     nickname?: string,
+    inviteCode?: string,
   ): Promise<AuthResult> {
     const trimmed = nickname?.trim() ?? ''
+    const trimmedInviteCode = inviteCode?.trim() ?? ''
     const json = await this.request('POST', '/auth/register', {
       username,
       password,
       ...(trimmed !== '' ? { nickname: trimmed } : {}),
+      ...(trimmedInviteCode !== '' ? { inviteCode: trimmedInviteCode } : {}),
     })
     return this.authResultFromJson(json)
   }

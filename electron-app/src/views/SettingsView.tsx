@@ -205,6 +205,8 @@ function Button({
 function accountErrorMessage(error: unknown, mode: 'login' | 'register'): string {
   if (error instanceof ApiError) {
     if (error.code === 'ACCOUNT_DISABLED') return '账号已被禁用，请联系管理员解封'
+    if (error.code === 'INVITE_CODE_REQUIRED') return '请填写邀请码'
+    if (error.code === 'INVALID_INVITE_CODE') return '邀请码无效、名额已满或已过期'
     if (error.status === 401) return '账号或密码不正确，请重新输入'
     if (error.status === 409) return '该账号已注册，请直接登录'
     if (error.status === 400) return '账号需为 2–32 位字母、数字、下划线或短横线，密码需为 6–128 位'
@@ -293,6 +295,7 @@ export function SettingsView() {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [nickname, setNickname] = useState('')
+  const [inviteCode, setInviteCode] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
   const [authMessage, setAuthMessage] = useState<string | null>(null)
   const [authError, setAuthError] = useState<string | null>(null)
@@ -309,6 +312,7 @@ export function SettingsView() {
     setMode('login')
     setPassword('')
     setNickname('')
+    setInviteCode('')
     setAuthMessage(null)
     setAuthError(null)
     setAvatarMessage(null)
@@ -361,6 +365,8 @@ export function SettingsView() {
   }, [])
 
   const submitAuth = useCallback(async () => {
+    if (authBusy) return
+    setAuthMessage(null)
     if (username.trim() === '' || password === '') {
       setAuthError('请填写账号与密码')
       return
@@ -369,15 +375,24 @@ export function SettingsView() {
       setAuthError('昵称不能超过 18 个字符')
       return
     }
+    if (mode === 'register' && inviteCode.trim() === '') {
+      setAuthError('请填写邀请码')
+      return
+    }
     setAuthBusy(true)
     setAuthError(null)
-    setAuthMessage(null)
     try {
       if (mode === 'login') {
         await auth.login(username.trim(), password)
       } else {
-        await auth.register(username.trim(), password, nickname.trim() || undefined)
+        await auth.register(
+          username.trim(),
+          password,
+          nickname.trim() || undefined,
+          inviteCode.trim(),
+        )
       }
+      setInviteCode('')
       setPassword('')
       const session = auth.sessionVersion
 
@@ -400,21 +415,23 @@ export function SettingsView() {
     } finally {
       setAuthBusy(false)
     }
-  }, [auth, library, mode, nickname, password, username])
+  }, [auth, authBusy, inviteCode, library, mode, nickname, password, username])
 
   const logout = useCallback(async () => {
+    if (authBusy) return
     setAuthBusy(true)
     setAuthError(null)
     setAuthMessage(null)
     try {
       await auth.logout()
+      setInviteCode('')
       setAuthMessage('已退出登录')
     } catch {
       setAuthError('退出登录失败，请重试')
     } finally {
       setAuthBusy(false)
     }
-  }, [auth])
+  }, [auth, authBusy])
 
   // ---- ChKSz Key 池 ----
   const [apiKeyInput, setApiKeyInput] = useState('')
@@ -578,6 +595,54 @@ export function SettingsView() {
   }
 
   const lyricsPreviewColor = argbToCss(snapshot.lyricsColorValue)
+  const authInputClassName = mode === 'register' ? 'w-full min-w-0' : 'min-w-[160px] flex-1'
+  const renderAuthInputs = () => (
+    <>
+      <TextInput
+        value={username}
+        onChange={setUsername}
+        placeholder="账号"
+        ariaLabel="账号"
+        className={authInputClassName}
+      />
+      <TextInput
+        value={password}
+        onChange={setPassword}
+        type="password"
+        placeholder="密码"
+        ariaLabel="密码"
+        className={authInputClassName}
+      />
+      {mode === 'register' && (
+        <>
+          <TextInput
+            value={nickname}
+            onChange={setNickname}
+            placeholder="昵称（可选）"
+            ariaLabel="昵称"
+            className={authInputClassName}
+          />
+          <TextInput
+            value={inviteCode}
+            onChange={setInviteCode}
+            placeholder="邀请码（XXXX-XXXX-XXXX）"
+            ariaLabel="邀请码"
+            className={authInputClassName}
+          />
+        </>
+      )}
+    </>
+  )
+  const renderAuthSubmitButton = () => (
+    <Button
+      variant="primary"
+      type="submit"
+      disabled={authBusy}
+      ariaLabel="提交账号表单"
+    >
+      {authBusy ? '处理中…' : mode === 'login' ? '登录' : '注册'}
+    </Button>
+  )
 
   return (
     <div ref={containerRef} className="mx-auto w-full max-w-[880px] space-y-6 px-2 py-2">
@@ -693,12 +758,14 @@ export function SettingsView() {
                           key={m}
                           type="button"
                           aria-label={m === 'login' ? '登录' : '注册'}
+                          disabled={authBusy}
                           onClick={() => {
+                            if (authBusy) return
                             setMode(m)
                             setAuthError(null)
                             setAuthMessage(null)
                           }}
-                          className={`rounded-md px-4 py-1 text-[13px] font-medium transition-colors ${
+                          className={`rounded-md px-4 py-1 text-[13px] font-medium transition-colors disabled:opacity-40 ${
                             mode === m ? 'bg-card text-primary shadow-sm' : 'text-secondary hover:text-primary'
                           }`}
                         >
@@ -706,40 +773,21 @@ export function SettingsView() {
                         </button>
                       ))}
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      <TextInput
-                        value={username}
-                        onChange={setUsername}
-                        placeholder="账号"
-                        ariaLabel="账号"
-                        className="min-w-[160px] flex-1"
-                      />
-                      <TextInput
-                        value={password}
-                        onChange={setPassword}
-                        type="password"
-                        placeholder="密码"
-                        ariaLabel="密码"
-                        className="min-w-[160px] flex-1"
-                      />
-                      {mode === 'register' && (
-                        <TextInput
-                          value={nickname}
-                          onChange={setNickname}
-                          placeholder="昵称（可选）"
-                          ariaLabel="昵称"
-                          className="min-w-[160px] flex-1"
-                        />
-                      )}
-                      <Button
-                        variant="primary"
-                        type="submit"
-                        disabled={authBusy}
-                        ariaLabel="提交账号表单"
-                      >
-                        {authBusy ? '处理中…' : mode === 'login' ? '登录' : '注册'}
-                      </Button>
-                    </div>
+                    {mode === 'register' ? (
+                      <>
+                        <div className="grid grid-cols-2 gap-2">
+                          {renderAuthInputs()}
+                        </div>
+                        <div className="flex justify-end">
+                          {renderAuthSubmitButton()}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {renderAuthInputs()}
+                        {renderAuthSubmitButton()}
+                      </div>
+                    )}
                   </form>
                 )}
                 {authError != null && <p role="alert" className="text-[12px] text-accent">{authError}</p>}
